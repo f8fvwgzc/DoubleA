@@ -1,0 +1,38 @@
+# MinIO: the official minio/minio image is no longer published.
+# We use Chainguard's free, maintained build (cgr.dev/chainguard/minio).
+apiVersion: v1
+kind: Service
+metadata: { name: minio, namespace: doublea }
+spec:
+  selector: { app: minio }
+  ports:
+    - { name: s3, port: 9000 }
+    - { name: console, port: 9001 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: minio, namespace: doublea }
+spec:
+  serviceName: minio
+  replicas: 1
+  selector: { matchLabels: { app: minio } }
+  template:
+    metadata: { labels: { app: minio } }
+    spec:
+      securityContext: { fsGroup: 65532 }
+      containers:
+        - name: minio
+          image: cgr.dev/chainguard/minio:latest
+          args: ["server", "/data", "--console-address", ":9001"]
+          ports: [{ containerPort: 9000 }, { containerPort: 9001 }]
+          env:
+            - { name: MINIO_ROOT_USER, valueFrom: { secretKeyRef: { name: doublea-minio, key: access_key } } }
+            - { name: MINIO_ROOT_PASSWORD, valueFrom: { secretKeyRef: { name: doublea-minio, key: secret_key } } }
+          readinessProbe: { httpGet: { path: /minio/health/ready, port: 9000 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 384Mi }
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }

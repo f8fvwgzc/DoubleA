@@ -1,0 +1,12 @@
+[project]
+name = "context-svc"
+version = "0.1.0"
+requires-python = ">=3.15"
+dependencies = [
+  "doublea-common",
+  "fastapi>=0.120",
+  "uvicorn[standard]>=0.38",
+  "pydantic>=2.12",
+  "neo4j>=6.0",
+  "httpx>=0.28",
+]

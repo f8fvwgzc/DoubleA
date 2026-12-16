@@ -1,0 +1,13 @@
+[project]
+name = "oce-svc"
+version = "0.1.0"
+requires-python = ">=3.15"
+dependencies = [
+  "doublea-common",
+  "fastapi>=0.120",
+  "uvicorn[standard]>=0.38",
+  "pydantic>=2.12",
+  "sqlalchemy[asyncio]>=2.0.44",
+  "asyncpg>=0.31",
+  "httpx>=0.28",
+]

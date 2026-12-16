@@ -1,0 +1,24 @@
+# One Dockerfile for all FastAPI services. Build context: repo root.
+#   docker build -f services/Dockerfile.python --build-arg SVC=work-svc -t doublea/work-svc:dev .
+FROM python:3.15.2-slim AS build
+ARG SVC
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential && rm -rf /var/lib/apt/lists/*
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_CACHE_DIR=/root/.cache/uv
+WORKDIR /src
+COPY libs/common /src/libs/common
+COPY services/${SVC}/pyproject.toml /src/svc/pyproject.toml
+RUN python -c "import tomllib;d=tomllib.load(open('/src/svc/pyproject.toml','rb'))['project']['dependencies'];open('/tmp/req.txt','w').write('\n'.join(x for x in d if x!='doublea-common'))" \
+ && uv venv /venv \
+ && VIRTUAL_ENV=/venv uv pip install /src/libs/common -r /tmp/req.txt
+
+FROM python:3.15.2-slim
+ARG SVC
+RUN useradd -u 10001 -m app
+COPY --from=build /venv /venv
+WORKDIR /srv
+COPY services/${SVC}/app /srv/app
+ENV PATH=/venv/bin:$PATH PYTHONUNBUFFERED=1
+USER 10001
+EXPOSE 8000
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

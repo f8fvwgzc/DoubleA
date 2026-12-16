@@ -1,0 +1,105 @@
+# DoubleA app services. Images are built locally (make build) -> imagePullPolicy: IfNotPresent.
+apiVersion: v1
+kind: Service
+metadata: { name: work-svc, namespace: doublea }
+spec:
+  selector: { app: work-svc }
+  ports: [{ name: http, port: 8000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: work-svc, namespace: doublea }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: work-svc } }
+  template:
+    metadata: { labels: { app: work-svc } }
+    spec:
+      containers:
+        - name: work-svc
+          image: doublea/work-svc:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8000 }]
+          envFrom: [{ configMapRef: { name: doublea-flags } }]   # NON_AGENTIC
+          env:
+            - { name: DB_USER, valueFrom: { secretKeyRef: { name: doublea-db, key: username } } }
+            - { name: DB_PASS, valueFrom: { secretKeyRef: { name: doublea-db, key: password } } }
+            - { name: DATABASE_URL, value: "postgresql+asyncpg://$(DB_USER):$(DB_PASS)@postgres:5432/doublea" }
+            - { name: REDIS_URL, value: "redis://redis:6379/0" }
+            - { name: JWT_SECRET, valueFrom: { secretKeyRef: { name: doublea-jwt, key: secret } } }
+            - { name: ADMIN_EMAIL, valueFrom: { secretKeyRef: { name: doublea-admin, key: email } } }
+            - { name: ADMIN_PASSWORD, valueFrom: { secretKeyRef: { name: doublea-admin, key: password } } }
+            - { name: AUTH_PROVIDERS, value: "local" }
+            - { name: CONTEXT_SVC_URL, value: "http://context-svc:8000" }
+            - { name: OCE_SVC_URL, value: "http://oce-svc:8000" }
+            - { name: MINIO_ENDPOINT, value: "minio:9000" }
+            - { name: MINIO_ACCESS_KEY, valueFrom: { secretKeyRef: { name: doublea-minio, key: access_key } } }
+            - { name: MINIO_SECRET_KEY, valueFrom: { secretKeyRef: { name: doublea-minio, key: secret_key } } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 5 }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 384Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: context-svc, namespace: doublea }
+spec:
+  selector: { app: context-svc }
+  ports: [{ name: http, port: 8000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: context-svc, namespace: doublea }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: context-svc } }
+  template:
+    metadata: { labels: { app: context-svc } }
+    spec:
+      containers:
+        - name: context-svc
+          image: doublea/context-svc:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8000 }]
+          env:
+            - { name: NEO4J_URI, value: "bolt://neo4j:7687" }
+            - { name: NEO4J_AUTH, valueFrom: { secretKeyRef: { name: doublea-neo4j, key: auth } } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: oce-svc, namespace: doublea }
+spec:
+  selector: { app: oce-svc }
+  ports: [{ name: http, port: 8000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: oce-svc, namespace: doublea }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: oce-svc } }
+  template:
+    metadata: { labels: { app: oce-svc } }
+    spec:
+      containers:
+        - name: oce-svc
+          image: doublea/oce-svc:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8000 }]
+          envFrom: [{ configMapRef: { name: doublea-flags } }]   # NON_AGENTIC
+          env:
+            - { name: DB_USER, valueFrom: { secretKeyRef: { name: doublea-db, key: username } } }
+            - { name: DB_PASS, valueFrom: { secretKeyRef: { name: doublea-db, key: password } } }
+            - { name: DATABASE_URL, value: "postgresql+asyncpg://$(DB_USER):$(DB_PASS)@postgres:5432/doublea" }
+            - { name: OPENCLAW_URL, value: "http://openclaw:18789" }
+            - { name: OPENCLAW_GATEWAY_TOKEN, valueFrom: { secretKeyRef: { name: doublea-openclaw, key: gateway_token } } }
+            # Only used to tell whether a key is set; the key itself is used by OpenClaw.
+            - { name: OPENAI_API_KEY, valueFrom: { secretKeyRef: { name: doublea-openai, key: api_key, optional: true } } }
+          readinessProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 5 }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 256Mi }

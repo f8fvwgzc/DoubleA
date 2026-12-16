@@ -1,0 +1,9 @@
+# One switch shared by work-svc, oce-svc (and the UI, through work-svc /api/v1/config).
+# NON_AGENTIC="true"  -> every agentic flow is off (API + UI).
+# NON_AGENTIC="false" -> agents, chat, task proposals are on.
+# After a change: make agentic-on / make agentic-off (they restart the pods).
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: doublea-flags, namespace: doublea }
+data:
+  NON_AGENTIC: "true"

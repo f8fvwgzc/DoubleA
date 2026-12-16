@@ -1,0 +1,38 @@
+# Neo4j Community (single instance). Small memory for Docker Desktop.
+apiVersion: v1
+kind: Service
+metadata: { name: neo4j, namespace: doublea }
+spec:
+  selector: { app: neo4j }
+  ports:
+    - { name: bolt, port: 7687 }
+    - { name: http, port: 7474 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: neo4j, namespace: doublea }
+spec:
+  serviceName: neo4j
+  replicas: 1
+  selector: { matchLabels: { app: neo4j } }
+  template:
+    metadata: { labels: { app: neo4j } }
+    spec:
+      enableServiceLinks: false  # NEO4J_* service env vars break Neo4j's strict config
+      containers:
+        - name: neo4j
+          image: neo4j:2026-community
+          ports: [{ containerPort: 7687 }, { containerPort: 7474 }]
+          env:
+            - { name: NEO4J_AUTH, valueFrom: { secretKeyRef: { name: doublea-neo4j, key: auth } } }
+            - { name: NEO4J_server_memory_heap_initial__size, value: 256m }
+            - { name: NEO4J_server_memory_heap_max__size, value: 512m }
+            - { name: NEO4J_server_memory_pagecache_size, value: 128m }
+          readinessProbe: { tcpSocket: { port: 7687 }, periodSeconds: 10, initialDelaySeconds: 15 }
+          resources:
+            requests: { cpu: 100m, memory: 512Mi }
+            limits: { memory: 1Gi }
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 5Gi } } }
