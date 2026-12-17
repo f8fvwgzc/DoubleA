@@ -1,14 +1,27 @@
 """Settings from the environment (repo-root .env, passed by `uv run --env-file`)."""
 
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 from doublea_common import non_agentic
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEV_JWT_SECRET = "dev-only-change-me-please"  # noqa: S105 - refused outside local dev (_refuse_dev_secrets)
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+MIN_SECRET_LEN = 32
+
+
+def is_local_url(url: str) -> bool:
+    """True for loopback hosts and *.localhost (local dev and the compose ingress)."""
+    host = (urlsplit(url).hostname or "").lower()
+    return host in _LOCAL_HOSTS or host.endswith(".localhost")
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=None, extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=None, extra="ignore", hide_input_in_errors=True
+    )  # never log secrets
 
     pg_host: str = "127.0.0.1"
     pg_port: int = 5442
@@ -20,7 +33,9 @@ class Settings(BaseSettings):
     redis_host: str = "127.0.0.1"
     redis_port: int = 6389
 
-    jwt_secret: str = Field(default="dev-only-change-me-please", min_length=16)
+    jwt_secret: str = Field(default=DEV_JWT_SECRET, min_length=16)
+    # Read here only to refuse a missing token outside local dev; libs/common jsonrpc sends and checks it.
+    service_rpc_token: SecretStr = SecretStr("")
     jwt_issuer: str = "doublea-work-svc"
     access_token_minutes: int = 60 * 8
     role_selection_minutes: int = 5
@@ -43,6 +58,33 @@ class Settings(BaseSettings):
     minio_access_key: str | None = None
     minio_secret_key: str | None = None
     minio_bucket: str = "doublea-attachments"
+
+    # Local dev opt-in (`make env` copies DOUBLEA_DEV=TRUE from .env.example). Without it, dev defaults fail closed.
+    doublea_dev: bool = False
+
+    @model_validator(mode="after")
+    def _refuse_dev_secrets(self) -> Settings:
+        """Dev defaults (the public built-in JWT_SECRET, no SERVICE_RPC_TOKEN) are allowed only with DOUBLEA_DEV=TRUE
+        and a local PUBLIC_URL (loopback or *.localhost). Every other start needs real secrets: /rpc hands out
+        GitHub and OpenAI credentials."""
+        if self.doublea_dev and is_local_url(self.public_url):
+            return self
+        problems = []
+        if self.jwt_secret == DEV_JWT_SECRET or len(self.jwt_secret) < MIN_SECRET_LEN:
+            problems.append(f"JWT_SECRET must be a random value of {MIN_SECRET_LEN}+ characters")
+        if len(self.service_rpc_token.get_secret_value().strip()) < MIN_SECRET_LEN:
+            problems.append(f"SERVICE_RPC_TOKEN must be set ({MIN_SECRET_LEN}+ characters)")
+        if problems:
+            why = (
+                f"PUBLIC_URL {self.public_url} is not local"
+                if self.doublea_dev
+                else "DOUBLEA_DEV is not TRUE"
+            )
+            raise ValueError(
+                f"refusing to start ({why}): {'; '.join(problems)}. "
+                "Generate values with `openssl rand -hex 32`; for local dev run `make env`."
+            )
+        return self
 
     @property
     def database_url(self) -> str:

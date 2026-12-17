@@ -14,9 +14,7 @@ One switch, `NON_AGENTIC`, turns the whole agent layer off. Read [spec.md](spec.
 Needs Docker, uv 0.13.8+, Node.js with npm, and openssl. Full guide, env vars and troubleshooting: [SETUP.md](SETUP.md).
 
 ```bash
-make env && UV_PYTHON_INSTALL_BIN=0 make setup   # .env with random dev passwords, Python venv, npm packages
-# SECRETS_KEY (Fernet key for Organization settings), SETUP.md Path A step 4. Prints nothing.
-grep -q '^SECRETS_KEY=.' .env || .venv/bin/python -c 'import pathlib; from cryptography.fernet import Fernet; p = pathlib.Path(".env"); keep = [l for l in p.read_text().splitlines() if l != "SECRETS_KEY="]; p.write_text("\n".join(keep + ["SECRETS_KEY=" + Fernet.generate_key().decode()]) + "\n")'
+make env && UV_PYTHON_INSTALL_BIN=0 make setup   # .env with random dev secrets, Python venv, npm packages
 make infra-up              # Postgres, Redis, Neo4j, MinIO, ingress (Docker Compose)
 # Wait for Postgres over TCP (SETUP.md Path A step 6); prints "accepting connections".
 for i in $(seq 60); do docker exec doublea-postgres pg_isready -q -h 127.0.0.1 && break; sleep 2; done; docker exec doublea-postgres pg_isready -h 127.0.0.1

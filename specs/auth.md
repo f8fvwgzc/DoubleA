@@ -6,6 +6,9 @@
   `/api/v1/auth/providers`, `/rpc` (internal, never routed by the ingress), `/api/v1/ws` (first-frame auth).
 - Valid token → `request.state.principal`. Missing/bad/revoked → 401 before any route runs.
 - JWT (HS256) now; providers are pluggable (`local`, `entra`: see below). Agents cannot log in.
+- Secrets at start (work-svc `config.py`): the built-in `JWT_SECRET` and an empty `SERVICE_RPC_TOKEN` are allowed
+  only with `DOUBLEA_DEV=TRUE` and a local `PUBLIC_URL` (loopback, `*.localhost`); otherwise work-svc refuses to start
+  until both are 32+ random chars. `make env` sets `DOUBLEA_DEV=TRUE` and fills `JWT_SECRET` and `SECRETS_KEY`.
 - Also public: `/api/v1/auth/entra/{start,callback,redeem}` (each checks its own cookie, state or ticket).
 - Claims: `sub` user id, `role` (active login role), `ws` (workspace id or null), `jti`.
   Logout and role switch revoke the `jti` in Redis.

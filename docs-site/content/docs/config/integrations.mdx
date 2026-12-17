@@ -41,8 +41,7 @@ Every save writes an activity row (who changed which setting) **without** the se
 <Status value="built" />
 
 - Secrets go into table `workspace_secrets`, one row per workspace and kind, as Fernet ciphertext.
-- The Fernet key is `SECRETS_KEY` from the root `.env`. `make env` does not create it; `.env.example` shows the
-  command that does.
+- The Fernet key is `SECRETS_KEY` from the root `.env`. `make env` creates it once and never replaces it.
 - Missing key → saving returns `503 "SECRETS_KEY is not set: workspace secrets cannot be stored"`.
 - Changed key → old rows cannot be opened ("secret cannot be decrypted (SECRETS_KEY changed?)").
 - Hints show the first 3 and last 4 characters of a key (or just `set` for a short one), and `app <id>` for the
@@ -184,7 +183,9 @@ context-svc uses the same workspace key for embeddings, through the same RPC.
 
 <Status value="built" />
 
-- Empty (local dev default): `/rpc` has no service check. The fence is that the ingress never routes `/rpc`.
+- Empty: allowed only in local dev (`DOUBLEA_DEV=TRUE` and a local `PUBLIC_URL`); then `/rpc` has no service check
+  and the fence is that the ingress never routes `/rpc`. Anywhere else work-svc refuses to start without a token of
+  32+ characters.
 - Set: every `POST /rpc` must carry `x-service-token` with the same value, else
   `-32003 "service token required"`. oce-svc's run event stream checks it too.
 - The shared `JsonRpcClient` sends the header on its own, so all services must get the same value. Locally they

@@ -67,7 +67,8 @@ Infra runs in Docker Compose. Services run on the host with uv and npm. This giv
    git clone https://github.com/f8fvwgzc/DoubleA.git && cd DoubleA
    ```
 2. Make `.env` from `.env.example`. It fills random dev values for `PG_PASSWORD`, `NEO4J_PASSWORD`,
-   `MINIO_SECRET_KEY`, `JWT_SECRET`, `SEED_PASSWORD` and `OCE_PG_PASSWORD`. It keeps an existing `.env`.
+   `MINIO_SECRET_KEY`, `JWT_SECRET`, `SEED_PASSWORD`, `OCE_PG_PASSWORD` and `SECRETS_KEY` (a Fernet key), and sets
+   `DOUBLEA_DEV=TRUE`. It keeps an existing `.env` and only adds missing keys (never replaces a value), owner-only.
    ```bash
    make env
    ```
@@ -76,10 +77,10 @@ Infra runs in Docker Compose. Services run on the host with uv and npm. This giv
    ```bash
    UV_PYTHON_INSTALL_BIN=0 make setup
    ```
-4. Add `SECRETS_KEY` (a Fernet key). `make env` does not make it; without it, saving Organization settings fails
-   with 503. This adds it only when it is empty, edits `.env` in place (no backup copy) and prints nothing.
+4. Check that `SECRETS_KEY` is set (`make env` fills it once; without it, saving Organization settings fails
+   with 503). Prints `ok`; if not, run `make env` again.
    ```bash
-   grep -q '^SECRETS_KEY=.' .env || .venv/bin/python -c 'import pathlib; from cryptography.fernet import Fernet; p = pathlib.Path(".env"); keep = [l for l in p.read_text().splitlines() if l != "SECRETS_KEY="]; p.write_text("\n".join(keep + ["SECRETS_KEY=" + Fernet.generate_key().decode()]) + "\n")'
+   grep -q '^SECRETS_KEY=.' .env && echo ok
    ```
 5. Start the infra (Postgres, Redis, Neo4j, MinIO, ingress).
    ```bash
@@ -209,7 +210,7 @@ All values live in the repo-root `.env` (git-ignored). [.env.example](.env.examp
 | Variable | Default | Required | Secret | Meaning |
 |---|---|---|---|---|
 | `NON_AGENTIC` | TRUE when unset | no | no | The one switch ([section 7](#7-non_agentic)). `1/true/yes/on` = TRUE, anything else = FALSE. |
-| `SERVICE_RPC_TOKEN` | empty (off) | no | yes | Header `x-service-token` on internal `/rpc` calls. Set it outside local dev. |
+| `SERVICE_RPC_TOKEN` | empty (off) | outside local dev | yes | Header `x-service-token` on internal `/rpc` calls. work-svc refuses to start without 32+ chars unless `DOUBLEA_DEV=TRUE` and `PUBLIC_URL` is local. |
 | `REDIS_HOST` / `REDIS_PORT` | 127.0.0.1 / 6389 | no | no | Redis. |
 | `MINIO_HOST` / `MINIO_PORT` | 127.0.0.1 / 9100 | no | no | MinIO (work-svc, context-svc). |
 | `MINIO_ACCESS_KEY` | `doublea` in example | yes | no | MinIO user. |
@@ -228,12 +229,13 @@ All values live in the repo-root `.env` (git-ignored). [.env.example](.env.examp
 | `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_DB` | 127.0.0.1, 5442, doublea, doublea | no | no | Postgres. |
 | `PG_PASSWORD` | made by `make env` | yes | yes | Postgres password (also sets the container's password on first start). |
 | `DATABASE_URL` | unset | no | yes | Full URL instead of `PG_*`. |
-| `JWT_SECRET` | weak built-in | yes | yes | Signs access tokens and agent run tokens. Min 16 chars. |
+| `JWT_SECRET` | built-in dev value | yes | yes | Signs access tokens and agent run tokens. `make env` fills it; outside local dev work-svc needs 32+ random chars and refuses the built-in value. |
+| `DOUBLEA_DEV` | `FALSE` | local dev only | no | `TRUE` (set by `make env`) allows the dev defaults above on a local `PUBLIC_URL` (loopback or `*.localhost`). Never set it in a deployment. |
 | `JWT_ISSUER`, `ACCESS_TOKEN_MINUTES`, `ROLE_SELECTION_MINUTES` | doublea-work-svc, 480, 5 | no | no | Token settings. |
 | `AUTH_PROVIDERS` | local | no | no | `local`, or `local,entra` once the `ENTRA_*` values are set. |
 | `PUBLIC_URL` | http://doublea.localhost:8080 | no | no | The app's URL through the ingress. |
 | `CONTEXT_SYNC` | true | no | no | Push work events to context-svc. |
-| `SECRETS_KEY` | unset | yes, for Organization settings | yes | Fernet key that encrypts workspace secrets. |
+| `SECRETS_KEY` | unset | yes, for Organization settings | yes | Fernet key that encrypts workspace secrets. `make env` fills it once and never replaces it. |
 | `OCE_SVC_URL` | http://127.0.0.1:8102 | no | no | Where oce-svc is. |
 | `OPENAI_TRANSCRIBE_MODEL`, `OPENAI_REALTIME_MODEL` | gpt-transcribe, gpt-realtime-2.1 | no | no | Voice models. |
 | `MINIO_BUCKET` | doublea-attachments | no | no | Attachment bucket. |
@@ -403,7 +405,8 @@ When signed in, `GET /api/v1/agentic/status` (agentic mode) shows OCE health, sl
 | `make setup`: no download found for Python 3.15.2 | uv too old to know that Python | Upgrade uv to 0.13.8 or newer (a global tool: ask first). |
 | Postgres or Neo4j refuse the password | `.env` was remade after the volumes were created; they keep the password from their first start | Restore the old `.env`. Never delete volumes to "fix" it. |
 | oce-svc stops at start: "database not reachable" | `oce` role or schema missing | `make oce-migrate` (runs `oce-db` first). |
-| Saving Organization settings returns 503 | `SECRETS_KEY` not set | Add it (Path A), restart work-svc. |
+| work-svc exits with "refusing to start (DOUBLEA_DEV is not TRUE)" | `.env` from before this check, or a deploy without secrets | Local: `make env` (adds `DOUBLEA_DEV=TRUE`), restart work-svc. Deploy: set `JWT_SECRET` and `SERVICE_RPC_TOKEN` (32+ random chars each). |
+| Saving Organization settings returns 503 | `SECRETS_KEY` not set | Run `make env`, restart work-svc. |
 | "secret cannot be decrypted (SECRETS_KEY changed?)" | `SECRETS_KEY` changed | Restore it, or save the settings again. |
 | Agent buttons missing, or agentic routes 403 | Running process has `NON_AGENTIC=TRUE` | Compare `/api/v1/config` with `.env` and your shell; restart the three services. |
 | `make oce-up` refuses | `NON_AGENTIC` is TRUE | `make agentic-on` (or edit `.env`). |
@@ -417,8 +420,8 @@ When signed in, `GET /api/v1/agentic/status` (agentic mode) shows OCE health, sl
 | `doublea.localhost` does not resolve (Safari, old curl) | No `*.localhost` support | Use `curl -H 'Host: doublea.localhost' http://127.0.0.1:8080/`, or add a hosts line (system file: ask first). |
 | `make docs` fails on the Node version | Node below 22.18 | Use Node 24.18.0 (nvm). |
 
-Linux notes: `make agentic-on`, `make agentic-off` and the `.env` back-fill in `scripts/dev-env.sh` use BSD
-`sed -i ''`; on GNU sed edit `.env` by hand. The ingress and the Codex sandbox reach host services through
+Linux notes: `make agentic-on` and `make agentic-off` use BSD `sed -i ''`; on GNU sed edit `.env` by hand
+(`scripts/dev-env.sh` is portable). The ingress and the Codex sandbox reach host services through
 `host.docker.internal`; with services bound to 127.0.0.1 this is untested on Linux Docker.
 
 ## 11. Prompt for Codex
@@ -451,7 +454,7 @@ Steps:
    Report versions.
 2. Run `make env`.
 3. Run `UV_PYTHON_INSTALL_BIN=0 make setup`.
-4. Add SECRETS_KEY with the exact one-line command in SETUP.md Path A step 4 (it prints nothing).
+4. Check SECRETS_KEY with SETUP.md Path A step 4 (`make env` fills it).
 5. No OpenAI key is needed for Path A: do not ask for one. Leave NON_AGENTIC as it is unless I say so.
 6. Run `make infra-up`, then the Postgres wait in Path A step 6. Go on only when it prints "accepting connections".
 7. Run `make migrate`, then `make seed`.

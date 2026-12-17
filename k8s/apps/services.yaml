@@ -27,6 +27,7 @@ spec:
             - { name: DATABASE_URL, value: "postgresql+asyncpg://$(DB_USER):$(DB_PASS)@postgres:5432/doublea" }
             - { name: REDIS_URL, value: "redis://redis:6379/0" }
             - { name: JWT_SECRET, valueFrom: { secretKeyRef: { name: doublea-jwt, key: secret } } }
+            - { name: SERVICE_RPC_TOKEN, valueFrom: { secretKeyRef: { name: doublea-rpc, key: token } } }   # required: work-svc refuses to start without it
             - { name: ADMIN_EMAIL, valueFrom: { secretKeyRef: { name: doublea-admin, key: email } } }
             - { name: ADMIN_PASSWORD, valueFrom: { secretKeyRef: { name: doublea-admin, key: password } } }
             - { name: AUTH_PROVIDERS, value: "local" }
@@ -62,6 +63,7 @@ spec:
           imagePullPolicy: IfNotPresent
           ports: [{ containerPort: 8000 }]
           env:
+            - { name: SERVICE_RPC_TOKEN, valueFrom: { secretKeyRef: { name: doublea-rpc, key: token } } }   # same value in every service
             - { name: NEO4J_URI, value: "bolt://neo4j:7687" }
             - { name: NEO4J_AUTH, valueFrom: { secretKeyRef: { name: doublea-neo4j, key: auth } } }
           readinessProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 10 }
@@ -92,6 +94,7 @@ spec:
           ports: [{ containerPort: 8000 }]
           envFrom: [{ configMapRef: { name: doublea-flags } }]   # NON_AGENTIC
           env:
+            - { name: SERVICE_RPC_TOKEN, valueFrom: { secretKeyRef: { name: doublea-rpc, key: token } } }   # same value in every service
             - { name: DB_USER, valueFrom: { secretKeyRef: { name: doublea-db, key: username } } }
             - { name: DB_PASS, valueFrom: { secretKeyRef: { name: doublea-db, key: password } } }
             - { name: DATABASE_URL, value: "postgresql+asyncpg://$(DB_USER):$(DB_PASS)@postgres:5432/doublea" }

@@ -41,8 +41,7 @@ OpenAI のカード、リポジトリの一覧があります（コンポーネ�
 <Status value="built" />
 
 - シークレットはテーブル `workspace_secrets` に、ワークスペースと種類ごとに 1 行ずつ、Fernet の暗号文として保存されます。
-- Fernet キーは、ルートの `.env` にある `SECRETS_KEY` です。`make env` はこれを作りません。作り方のコマンドは `.env.example` に
-  書かれています。
+- Fernet キーは、ルートの `.env` にある `SECRETS_KEY` です。`make env` が一度だけ作り、置き換えることはありません。
 - キーがない → 保存すると `503 "SECRETS_KEY is not set: workspace secrets cannot be stored"` が返ります。
 - キーが変わった → 古い行は開けなくなります（「secret cannot be decrypted (SECRETS_KEY changed?)」）。
 - ヒントには、キーの最初の 3 文字と最後の 4 文字が表示されます（短いキーの場合は `set` のみ）。GitHub App の場合は `app <id>` です。
@@ -183,7 +182,8 @@ context-svc も同じ RPC を通じて、埋め込みに同じワークスペー
 
 <Status value="built" />
 
-- 空（ローカル開発のデフォルト）: `/rpc` にサービスのチェックはありません。防御線は、イングレスが `/rpc` をルーティングしないことです。
+- 空: ローカル開発（`DOUBLEA_DEV=TRUE` かつローカルの `PUBLIC_URL`）でのみ許されます。このとき `/rpc` にサービスのチェックはなく、
+  防御線はイングレスが `/rpc` をルーティングしないことです。それ以外では、32 文字以上のトークンがないと work-svc は起動を拒否します。
 - 設定済み: すべての `POST /rpc` は同じ値の `x-service-token` を付ける必要があり、そうでなければ
   `-32003 "service token required"` になります。oce-svc のランイベントストリームもこれをチェックします。
 - 共有の `JsonRpcClient` は自動でヘッダーを送るため、すべてのサービスに同じ値を渡す必要があります。ローカルでは

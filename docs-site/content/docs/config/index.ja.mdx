@@ -36,14 +36,15 @@ flowchart TD
 ### `.env` ファイルを作る
 
 `make env` は <Src path="scripts/dev-env.sh" /> を実行します。`.env.example` をリポジトリルートの git 管理外の `.env` にコピーし、
-`PG_PASSWORD`、`NEO4J_PASSWORD`、`MINIO_SECRET_KEY`、`JWT_SECRET`、`SEED_PASSWORD`、`OCE_PG_PASSWORD` にランダムな
-開発用の値を入れます。`.env` がすでにある場合はそのまま残し、`OCE_PG_PASSWORD` が欠けているときだけ追記します。ほとんどのターゲットは `make env` を自動で実行します。
+`PG_PASSWORD`、`NEO4J_PASSWORD`、`MINIO_SECRET_KEY`、`JWT_SECRET`、`SEED_PASSWORD`、`OCE_PG_PASSWORD`、`SECRETS_KEY`（Fernet キー）に
+ランダムな開発用の値を入れ、`DOUBLEA_DEV=TRUE` を設定します。`.env` がすでにある場合はそのまま残し、欠けている `DOUBLEA_DEV`、
+`OCE_PG_PASSWORD`、`JWT_SECRET`、`SECRETS_KEY` だけを追記します。既存の値を置き換えることはありません。ほとんどのターゲットは `make env` を自動で実行します。
 
 `.env.example` の変数グループ（名前のみ）:
 
 | グループ | 名前 |
 |---|---|
-| フラグ | `NON_AGENTIC` |
+| フラグ | `NON_AGENTIC`, `DOUBLEA_DEV` |
 | インフラ | `PG_USER`, `PG_PASSWORD`, `PG_DB`, `PG_PORT`, `REDIS_PORT`, `NEO4J_PASSWORD`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_PORT`, `MINIO_CONSOLE_PORT` |
 | work-svc | `JWT_SECRET`, `AUTH_PROVIDERS`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `ENTRA_REDIRECT_BASE`, `INGRESS_PORT`, `PUBLIC_URL`, `CONTEXT_SVC_URL`, `OCE_SVC_URL` |
 | シードユーザー | `SEED_PASSWORD`, `SEED_DUAL_EMAIL`, `SEED_OWNER_EMAIL`, `SEED_MEMBER_EMAIL`, `SEED_GUEST_EMAIL` |
@@ -53,9 +54,10 @@ flowchart TD
 | context-svc | `WORK_SVC_URL`, `REPO_LOCAL_ROOTS`, `REPO_CACHE_DIR`, `CODE_BUCKET`, `EMBEDDINGS_PROVIDER` |
 | 内部 RPC | `SERVICE_RPC_TOKEN` |
 
-<Callout type="info" title="SECRETS_KEY は生成されない">
-`dev-env.sh` は `SECRETS_KEY` を埋めません。これがないと、「Organization」設定で何かを保存すると `503` が返ります。
-`.env.example` のこの変数の上にあるコメントに、Fernet キーの作り方が書かれています。[連携](/ja/docs/config/integrations) を参照してください。
+<Callout type="info" title="開発用のデフォルトには DOUBLEA_DEV が必要">
+work-svc が組み込みの `JWT_SECRET` と空の `SERVICE_RPC_TOKEN` を許すのは、`DOUBLEA_DEV=TRUE` で、かつ `PUBLIC_URL` が
+ローカル（ループバックまたは `*.localhost`）のときだけです。それ以外では、両方を 32 文字以上のランダムな値にするまで起動を拒否します。
+`SECRETS_KEY` は `make env` が一度だけ埋め、置き換えることはありません。[連携](/ja/docs/config/integrations) を参照してください。
 </Callout>
 
 </Step>

@@ -37,14 +37,15 @@ flowchart TD
 
 `make env` runs <Src path="scripts/dev-env.sh" />. It copies `.env.example` to a git-ignored `.env` at the repo
 root and fills random dev values for `PG_PASSWORD`, `NEO4J_PASSWORD`, `MINIO_SECRET_KEY`, `JWT_SECRET`,
-`SEED_PASSWORD` and `OCE_PG_PASSWORD`. If `.env` already exists it is kept; only a missing `OCE_PG_PASSWORD` is
-appended. Most targets run `make env` for you.
+`SEED_PASSWORD`, `OCE_PG_PASSWORD` and `SECRETS_KEY` (a Fernet key), and sets `DOUBLEA_DEV=TRUE`. If `.env` already
+exists it is kept: missing `DOUBLEA_DEV`, `OCE_PG_PASSWORD`, `JWT_SECRET` and `SECRETS_KEY` are appended, and no
+value is ever replaced. Most targets run `make env` for you.
 
 The variable groups in `.env.example` (names only):
 
 | Group | Names |
 |---|---|
-| Flag | `NON_AGENTIC` |
+| Flags | `NON_AGENTIC`, `DOUBLEA_DEV` |
 | Infra | `PG_USER`, `PG_PASSWORD`, `PG_DB`, `PG_PORT`, `REDIS_PORT`, `NEO4J_PASSWORD`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_PORT`, `MINIO_CONSOLE_PORT` |
 | work-svc | `JWT_SECRET`, `AUTH_PROVIDERS`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `ENTRA_REDIRECT_BASE`, `INGRESS_PORT`, `PUBLIC_URL`, `CONTEXT_SVC_URL`, `OCE_SVC_URL` |
 | Seed users | `SEED_PASSWORD`, `SEED_DUAL_EMAIL`, `SEED_OWNER_EMAIL`, `SEED_MEMBER_EMAIL`, `SEED_GUEST_EMAIL` |
@@ -54,9 +55,10 @@ The variable groups in `.env.example` (names only):
 | context-svc | `WORK_SVC_URL`, `REPO_LOCAL_ROOTS`, `REPO_CACHE_DIR`, `CODE_BUCKET`, `EMBEDDINGS_PROVIDER` |
 | Internal RPC | `SERVICE_RPC_TOKEN` |
 
-<Callout type="info" title="SECRETS_KEY is not generated">
-`dev-env.sh` does not fill `SECRETS_KEY`. Without it, saving anything in Organization settings returns `503`.
-The comment above it in `.env.example` shows how to make a Fernet key. See [Integrations](/en/docs/config/integrations).
+<Callout type="info" title="Dev defaults need DOUBLEA_DEV">
+work-svc allows its built-in `JWT_SECRET` and an empty `SERVICE_RPC_TOKEN` only when `DOUBLEA_DEV=TRUE` and
+`PUBLIC_URL` is local (loopback or `*.localhost`). Anywhere else it refuses to start until both are random values of
+32+ characters. `SECRETS_KEY` is filled once by `make env` and never replaced. See [Integrations](/en/docs/config/integrations).
 </Callout>
 
 </Step>
