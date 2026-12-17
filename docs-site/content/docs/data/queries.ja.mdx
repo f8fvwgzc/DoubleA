@@ -1,0 +1,153 @@
+---
+title: クエリとインデックス
+description: work-svc が現在持つインデックスと制約、リストの読み込みと Cedar による絞り込み、sort_order とページネーション、R48・R49・R52 の目標。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/models/" />
+  <Src path="services/work-svc/migrations/versions/" />
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+</Sources>
+
+このページでは次の問いに答えます。work-svc は現在どのようにリストを読み込み、どのインデックスがその読み取りを支え、何がまだ目標なのか。
+前半は現在のコードのとおりです。後半（R48、R49、R52）はほとんどが計画中です。
+
+## 現在のインデックスと制約 <Status value="built" />
+
+すべてのテーブルは `id`（UUIDv7）に主キーを持ちます。例外は `activity_log`（`BIGINT` の identity）と 2 つのリンクテーブル
+（複合キー）です。キーのほかに、マイグレーションは次のものを作成します。
+
+| テーブル | インデックス（特記がなければ単一カラム） | 一意 |
+|---|---|---|
+| `users` | `email`（一意インデックス） | `agent_key` |
+| `workspaces` | – | `slug` |
+| `workspace_members` | `workspace_id`, `user_id` | `(workspace_id, user_id)` |
+| `teams` | `workspace_id` | `(workspace_id, key)` |
+| `team_members` | `team_id`, `user_id` | `(team_id, user_id)` |
+| `projects` | `team_id` | – |
+| `project_members` | `project_id`, `user_id` | `(project_id, user_id)` |
+| `milestones` | `project_id` | – |
+| `cycles` | `team_id` | `(team_id, number)` |
+| `labels` | `workspace_id` | – |
+| `issues` | `team_id`, `project_id`, `cycle_id`, `identifier`, `status`, `assignee_id` | `(team_id, number)` |
+| `issue_labels` | – | 主キー `(issue_id, label_id)` |
+| `tasks`, `comments` | `issue_id` | – |
+| `attachments` | `issue_id`, `ix_attachments_issue_sha256 (issue_id, sha256)` | – |
+| `issue_relations` | `issue_id`, `related_issue_id` | `(issue_id, related_issue_id, type)` |
+| `views` | `workspace_id` | – |
+| `favorites` | `user_id` | `(user_id, target_type, target_id)` |
+| `notifications` | `user_id` | – |
+| `issue_subscriptions` | – | 主キー `(issue_id, user_id)` |
+| `activity_log` | `ix_activity_ws_id (workspace_id, id)` | – |
+| `artifacts` | `team_id`, `project_id`, `issue_id` | – |
+| `repositories` | `workspace_id` | `(workspace_id, provider, full_name)` |
+| `workspace_secrets` | – | `(workspace_id, kind)` |
+
+一意制約ではない複合インデックスが 2 つあります。`ix_activity_ws_id` はキャッチアップ用です。
+`WHERE workspace_id = ? AND id > ? ORDER BY id`。`ix_attachments_issue_sha256` は、同じ Issue への同一アップロードを見つけます
+（2026-12-17 に追加）。**部分インデックス、カバリングインデックス、BRIN インデックスはありません**。
+
+## 現在のリストの読み込み方 <Status value="built" />
+
+### ワークスペースの Issue リスト
+
+`GET /api/v1/workspaces/{ws_id}/issues` は、ワークスペースの未完了の Issue をすべて返します。UI はこれを一度キャッシュし、
+メモリ上で絞り込みます。Issue の件数にかかわらず、コストは Cedar のチェック 1 回と SQL 文 3 つです。
+
+```mermaid
+flowchart LR
+  A["GET /workspaces/:ws/issues"] --> B{"Cedar<br/>workspace.read"}
+  B -- deny --> X["403"]
+  B -- allow --> Q1["Q1: issues JOIN teams<br/>ワークスペース、未アーカイブ<br/>ORDER BY priority, LIMIT 5000"]
+  Q1 --> Q2["Q2: それらの Issue のラベル<br/>selectin、IN クエリ 1 つ"]
+  Q2 --> Q3["Q3: タスク数<br/>GROUP BY issue_id"]
+  Q3 --> R["IssueOut のリスト"]
+```
+
+`issues` には `workspace_id` カラムがないため、Q1 は `team_id` で `teams` を結合します。同じコードが
+`POST /api/v1/workspaces/{ws_id}/issues/search` も処理します。フィルター（チーム、プロジェクト、マイルストーン、サイクル、ステータス、優先度、
+担当者、ラベル、テキストの `ILIKE`）と、並び順（`priority`、`updated`、`created`、`estimate`、`due_date`）を受け取ります。
+
+### 1 回の呼び出しで Cedar による絞り込み
+
+行ごとに個別の判断が必要な場合、ルートは `authz.keep(db, p, action, rows, to_entity)` を使います。行ごとに
+(action, resource) のペアを 1 つ作り、`is_authorized_batch` を **1 回**だけ呼びます。使っている場所：
+
+- Artifact のリスト（`artifact.read`、`app/features/files.py`）。
+- context-svc からの検索ヒット（`issue.read`、`project.read`、`artifact.read`、`app/features/search.py`）。
+- エージェント RPC の `issues.list`：上限の 3 倍まで読み込み（上限は最大 50）、読める行だけを残します。
+
+ワークスペース全体のリスト（Issue、チーム、ラベル）には行ごとの絞り込みは要りません。`workspace.read` のチェック 1 回で足ります。
+メンバーは全員ワークスペース全体を読めるためです（`member.cedar` の `workspace-read`）。
+
+### そのほかの読み込み
+
+- プロジェクトのマイルストーンと Issue のラベルは、SQLAlchemy の `selectin` ロードを使います。追加の `IN` クエリは行ごとではなく、リストごとに 1 つです。
+- Issue 番号は、チームの行に対する `SELECT … FOR UPDATE` の下で読んだ `teams.issue_seq` から得ます。
+
+## `sort_order` <Status value="built" />
+
+`sort_order` は **`Float` カラムで、デフォルトは 0** です。`issues`、`tasks`、`projects`、`milestones`、`favorites` にあります。
+
+- Issue：`IssueCreate` には `sort_order` がありません（0 のまま）。`IssueUpdate` は任意の float を受け付けます。
+- `priority` の並び順は `nullif(priority, 0) ASC NULLS LAST, sort_order, updated_at DESC` です。
+- タスクは `sort_order, created_at` の順、プロジェクトは `sort_order, name` の順で並びます。
+- 承認されたエージェントのタスク提案には `sort_order = 0 … n-1` が付きます。
+- サーバーはクライアントが送った float をそのまま保存します。中間値の計算や再配置を行うサーバーコードはありません。
+
+float がドラッグ＆ドロップに使える理由と、精度が尽きるタイミングについては
+[分数インデックス](/ja/docs/math/fractional-indexing) を参照してください。
+
+## ページネーション <Status value="built" />
+
+REST のリストは、カーソルではなく上限を使います。
+
+| 読み取り | 上限 | ページング |
+|---|---|---|
+| ワークスペースの Issue、Issue 検索 | 5000 | なし |
+| 通知 | 200 | なし |
+| リアルタイムのキャッチアップ（`/sync`、SSE、WebSocket） | 1000 イベント | 1000 を超えると `reset`（全件再取得） |
+| RPC `sync.events` | `min(limit, 1000)` | `sync_id` 単位 |
+| RPC `sync.export` | `min(limit, 1000)` | **キーセット**：`id > after`、`id` の順（UUIDv7 は時刻順） |
+
+現在キーセットでページングする読み取りは `sync.export` だけで、それもサービス向けだけです。
+
+## 目標（R48、R49、R52）
+
+<Callout type="info" title="事実ではなく目標">
+以下は要件です。コードがすでに一部を満たしている場合は、その行に記載しています。
+</Callout>
+
+| 要件 | 求めていること | 現状 |
+|---|---|---|
+| R48 N+1 なし | 集合ベースの結合 | <Status value="in-progress" /> Issue リストはラベルとタスク数をまとめて取得。一般的なルールはまだない |
+| R48 | リクエストごとのバッチローダー（DataLoader） | <Status value="planned" /> なし |
+| R48 | 正確な無効化を伴う Redis キャッシュ | <Status value="planned" /> work-svc は Redis に何もキャッシュしていない |
+| R49 | クエリごとの複合・部分・カバリング・BRIN インデックス | <Status value="planned" /> 上記のインデックスのみ（複合 2 つ、部分・カバリング・BRIN なし） |
+| R49 | キーセットページネーション | <Status value="planned" /> `sync.export` のみ |
+| R49 | クエリプランの確認 | <Status value="planned" /> リポジトリにプランもプランのテストもない |
+| R49 | 非正規化したカウンター | <Status value="in-progress" /> `teams.issue_seq` のみ |
+| R52 | カンバンとリストの初回ロード：ステータス別の列、件数、メタデータを 1 リクエストで取得し、その後は差分 | <Status value="planned" /> ボード用エンドポイントはない。差分はある（リアルタイムの `sync` フレーム） |
+
+満たし方と測り方：
+
+1. **N+1**：テストでリクエストあたりの SQL 文の数を数え（たとえば SQLAlchemy のイベントフック）、リストのルートが
+   行数に応じて増えたら失敗させます。
+2. **インデックス**：先にクエリを書き、そのクエリ用のインデックスを作ります。シードしたデータで `EXPLAIN (ANALYZE, BUFFERS)` を使って確認します。
+   候補は現在のクエリから選びます。ワークスペースと `archived_at IS NULL` による Issue（部分）、`user_id` で `created_at` 順の通知
+   （複合）、時刻による `activity_log`（BRIN）です。
+3. **キーセットページネーション**：上限 5000 と 200 を、`(sort key, id) > (last sort key, last id)` のカーソルに置き換えます。
+4. **R52 の初回ロード**：ボードの列、ステータスごとの件数、カードに必要な人、ラベル、プロジェクト、
+   サイクル、マイルストーンを返すルートを 1 つ用意します。その後はリアルタイムのストリームで最新に保ちます。
+
+<Cards>
+  <Card title="Redis" href="/ja/docs/data/redis" description="Redis に現在あるものと、計画中のキャッシュ。" />
+  <Card title="分数インデックス" href="/ja/docs/math/fractional-indexing" description="sort_order の背後にある数学。" />
+  <Card title="リアルタイム" href="/ja/docs/api/realtime" description="sync フレーム、キャッチアップ、reset。" />
+  <Card title="Cedar ポリシー" href="/ja/docs/auth/cedar" description="authz.check と authz.keep。" />
+</Cards>

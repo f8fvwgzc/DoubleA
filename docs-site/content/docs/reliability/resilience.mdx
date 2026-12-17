@@ -1,0 +1,230 @@
+---
+title: Resilience
+description: Retries, timeouts, idempotency, backpressure and degradation in DoubleA, with the exact numbers from the code, and the planned transactional outbox.
+status: mixed
+---
+
+<Sources>
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="services/work-svc/app/utils/clients.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/repos.py" />
+  <Src path="services/work-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/graph/ingest.py" />
+  <Src path="services/context-svc/app/utils/openai_api.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/utils/events.py" />
+  <Src path="frontend/src/lib/realtime/index.ts" />
+  <Src path="frontend/src/lib/persist.ts" />
+</Sources>
+
+This page answers: what does DoubleA do when a part is slow, down, or gets the same request twice? Every number
+below is read from the code. Where the code has a gap, the page says so.
+
+## Timeouts
+
+A timeout turns "hangs forever" into a clear error. These are the ones in the code today.
+
+| Call | Timeout | Where |
+|---|---|---|
+| JSON-RPC client default | 30 s | `JsonRpcClient(timeout=30.0)` |
+| work-svc → context-svc | 30 s | `clients.context()` |
+| work-svc → oce-svc | 120 s; a call that tells oce-svc how long to wait (`timeout_s`, as `runs.wait` does): that time + 20 s | `clients.oce()`, `agents.oce` |
+| context-svc → work-svc | 60 s | context-svc `utils/work.py` |
+| work-svc relay of a run stream from oce-svc | connect 5 s, no read timeout (oce-svc sends `: ping` every 15 s) | `agent_runs.relay` |
+| WebSocket auth frame | 10 s, then close code `4401` | `realtime.websocket` |
+| Realtime heartbeat | `: ping` (SSE) or `{"type":"ping"}` (WS) after 15 s of quiet | `HEARTBEAT = 15` |
+| Agent run | harness `timeout_s`: 300 s (`chat-safe`), 600 s (`plan-safe`), 1 800 s (`code-sandboxed`) | oce-svc `execute` |
+| Approval wait | 900 s, then `decline` | `APPROVAL_TIMEOUT_S` |
+| `runs.wait` | default 120 s, at most 600 s | oce-svc `runs.py` |
+| oce-svc Redis client | socket 60 s, connect 5 s, health check every 30 s | oce-svc `utils/redis.py` |
+| Embeddings API call | 60 s per call | context-svc `openai_api.embed` |
+| Query embedding during search | 4 s, one try; on failure search runs without the vector leg | context-svc `search.py` |
+
+<Callout type="info" title="Propose tasks waits 180 s">
+`POST /api/v1/agentic/issues/{id}/propose-tasks` asks oce-svc `runs.wait` with `timeout_s: 180`, and work-svc's
+client for that call waits 200 s, so the client no longer gives up first. A run that is not done after 180 s
+answers `504 the agent is still starting or working: try again in a minute`; the run keeps going in oce-svc. A run
+that failed answers 502.
+</Callout>
+
+## Retries
+
+A retry helps only when the failure is short and the operation is safe to repeat. DoubleA retries in a few chosen places.
+
+| Who retries | Attempts | Wait between attempts | After the last failure |
+|---|---|---|---|
+| work-svc graph sync push (`graph.ingest`) | 3 | 0.5 s, 1 s, 2 s (`0.5 · 2^attempt`; the 2 s sleep also follows the third failure) | batch dropped with a warning; context-svc's catch-up pulls it from `activity_log` |
+| context-svc catch-up loop | every 30 s, forever | 30 s | logged; next tick tries again |
+| Embeddings (context-svc → OpenAI) | 5 | 1 s doubling, at most 30 s, plus 0–25 % random jitter; `Retry-After` honoured up to 60 s | `EmbeddingError`; only 408, 409, 429, 500, 502, 503, 504 and transport errors are retried |
+| Browser realtime stream | forever | 1 s doubling to 30 s, back to 1 s after `ready`; **no jitter** | keeps trying; the sidebar shows offline |
+| Browser queries (TanStack) | 1 retry | library default | error shown; mutations are not retried |
+| oce-svc worker without a free slot | until a slot frees | run goes to the back of the queue, worker sleeps 0.5 s | – |
+| oce-svc worker crash in a loop | forever | 1 s | the worker never dies |
+| oce-svc startup database check | 30 | 2 s | start fails with "database not reachable" |
+| oce-svc run stream (`EventSource` hint) | client side | `retry: 2000` (2 s) | client resumes with `Last-Event-ID` |
+
+Calls **without** a retry: every user-facing work-svc call to oce-svc or context-svc. One try, then `502` or `503`.
+
+### Worst case for one graph sync batch
+
+$$
+t_\text{drop} \le n \cdot t_\text{call} + \sum_{k=0}^{n-1} 0.5 \cdot 2^{k}
+= 3 \cdot 30 + (0.5 + 1 + 2) = 93.5\ \text{s}
+$$
+
+where:
+- $t_\text{drop}$ is the longest time from the first try until the batch is dropped;
+- $n = 3$ is the number of attempts;
+- $t_\text{call} = 30\ \text{s}$ is the work-svc → context-svc client timeout;
+- $0.5 \cdot 2^{k}$ is the sleep after failure $k$ (0.5 s, 1 s, 2 s).
+
+Dropping is safe because the data is not lost: the events stay in `activity_log`, and context-svc pulls them within 30 s
+of coming back.
+
+### Embedding backoff
+
+$$
+d_k = \min\left(\max(2^{k}, r),\ 30\right) \cdot (1 + u_k), \qquad u_k \sim U[0,\ 0.25]
+$$
+
+where:
+- $d_k$ is the wait after failed try $k$ (only 4 waits: there are 5 tries);
+- $2^{k}$ is the base wait in seconds (1, 2, 4, 8);
+- $r$ is the provider's `Retry-After` in seconds, capped at 60 (0 when absent); it raises the base;
+- $u_k$ is a random jitter between 0 and 0.25, so many workers do not retry at the same instant.
+
+Without `Retry-After` the four waits add up to 15 s, or at most 18.75 s with full jitter.
+
+### A retry, step by step
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User request
+  participant W as work-svc events.commit
+  participant Q as context-sync worker
+  participant C as context-svc
+  participant L as work-svc sync.events
+  U->>W: PATCH issue
+  W->>W: insert activity_log row 42, commit
+  W->>Q: push envelope 42
+  W-->>U: 200 with the updated issue
+  Q->>Q: wait up to 200 ms, batch up to 200
+  Q-xC: graph.ingest fails
+  Q->>Q: sleep 0.5 s
+  Q-xC: graph.ingest fails
+  Q->>Q: sleep 1 s
+  Q-xC: graph.ingest fails
+  Q->>Q: sleep 2 s, drop batch, log warning
+  Note over C: context-svc is back
+  C->>L: catch-up every 30 s, since last
+  L-->>C: events 42 and later from activity_log
+  C->>C: apply in order, move watermark to 42
+```
+
+## Idempotency
+
+An operation is idempotent when doing it twice leaves the same state as doing it once. That is what makes a retry safe.
+
+| Operation | Idempotent? | Why |
+|---|---|---|
+| `PATCH` on issues, tasks, projects … | Same final row: **yes**. Same log: no. | The body holds only the changed fields (`exclude_unset`) and the response is the full object. A repeat writes the same values again, but adds another `activity_log` row and event. Notifications fire only on a real change (status differs, assignee changes), so a repeat does not notify twice. No version check: the last writer wins. |
+| `POST` create (issue, comment, task) | **No** | No idempotency key. A client that retries after a timeout can create a duplicate. The browser does not retry mutations. |
+| `graph.ingest` | **Yes, per `sync_id`** | The watermark `(:DxSync {id:'work-svc'})` only moves up. `fresh()` drops ids at or below it and repeats in the batch. A batch that starts after a gap is deferred to catch-up. Activity edges are written with `MERGE … {sync_id}`. Snapshot rows (`sync_id` 0) are upserts by id. |
+| Realtime frames | **Yes** | The server drops a live `sync` frame whose `sync_id` is not above the last one sent; the client resumes with `since=<last sync_id>`. |
+| `runs.start` | **No double run** | work-svc mints the run id. A second start with the same id fails with `-32009 run id already used`. |
+| oce-svc enqueue | **Yes** | `SADD oce:queued` before `RPUSH oce:queue`: a run id is queued once. A worker skips a run whose status is no longer `queued`. |
+| Run event stream | **Yes** | Each event has a per-run `seq`. Reconnect with `Last-Event-ID` or `?since=` and get only what is newer. |
+| Logout / revoke | **Yes** | `SET revoked:<jti> EX …` twice is the same as once. |
+
+<Callout type="warn" title="Watch item: commit order is not id order (inference from the code)">
+`sync_id` is taken when the `activity_log` row is flushed, before the commit. Two writes running at the same time can
+commit in the other order (id 11 first, then id 10). The live stream drops a frame whose id is below the last one sent,
+and the context-svc watermark can move past 10 before 10 commits. The window is milliseconds and a full refetch or a
+graph rebuild repairs it, but it is not covered today. The planned outbox relay (R50) has to handle it too.
+</Callout>
+
+## Backpressure
+
+Backpressure means: when work arrives faster than it can be done, push back or shed load in a controlled way instead
+of running out of memory.
+
+| Where | Limit | What happens at the limit |
+|---|---|---|
+| Graph sync queue (per work-svc process) | 10 000 events | oldest event dropped; catch-up restores it |
+| Graph sync batch | 200 events or 200 ms | one `graph.ingest` call per batch |
+| `sync.events`, `sync.export` | at most 1 000 per call (context-svc asks 500) | caller pages |
+| Realtime catch-up | gap of 1 000 events | `{"type":"reset"}`: the client invalidates every query of the workspace and refetches |
+| Realtime catch-up frames | `data: null` | client invalidates the affected query instead of patching |
+| Agent runs | 4 per workspace; harness `max_concurrent` per agent; 5 workers per oce-svc instance | run waits in `oce:queue` |
+| Tool calls per run | harness `max_tool_calls` (20 / 30 / 60 seeded) | tool answers `tool call limit reached` |
+| Run event stream in Redis | about 20 000 entries per run, kept 7 days after the end | older entries read from Postgres (without live-only deltas) |
+| Lists | issues 5 000, notifications 200, agent `issues.list` 50, search asks context-svc for at most 50 | list is cut |
+| Uploads | 20 MB | `413` |
+| Agent message text | 20 000 characters | text cut |
+| Rate limiting (`429`) | none today | – |
+
+## Degradation: what users see when a part is down
+
+| Down | What still works | What fails, and how |
+|---|---|---|
+| **context-svc** | All work data: issues, tasks, comments, realtime. Writes never wait for it. | Repository overview and dependencies → `503 context-svc unavailable`; search → `503 search is unavailable`. The graph falls behind and catches up (every 30 s) when it returns. |
+| **OpenAI embeddings** | Search, without its vector leg (full-text and graph legs still run). | Embedding writes retry 5 times, then stop for that workspace until the next sweep (every 120 s when idle). |
+| **oce-svc** | Everything that is not agentic. | Agentic routes → `503 oce-svc unreachable`; oce-svc errors with code below -32000 → `502`. A run stream sends `event: error` "oce-svc unreachable; reconnect to resume". Disabling an agent still works: work-svc commits it, and oce-svc's reconcile disables the agent on its side when it is back. |
+| **oce-svc crash during a run** | Queued runs: re-queued at the next start. | Runs that were executing lose their 30 s lease; at the next start they are marked `failed` ("oce-svc restarted during the run") and their run slots are given back. oce-svc looks at start and once more 40 s later, because after a quick restart the old leases are still alive. |
+| **Redis** | Nothing that needs a login. | The token middleware's `EXISTS revoked:<jti>` is not guarded, so every authenticated request fails with a 500. Realtime streams end and the browser keeps reconnecting. Publish errors alone are caught and logged ("realtime is best effort"). In oce-svc the queue, slots, leases, events and run tokens are all in Redis, so runs cannot start or stream. |
+| **Neo4j** | work-svc as above. context-svc starts with only `/healthz` and its index worker. | `graph.ingest` fails, work-svc drops batches after 3 tries, catch-up repairs later. |
+| **Postgres** | Nothing in work-svc: it is the source of truth. | Requests fail. |
+
+<Callout type="info" title="Redis is a hard dependency today">
+The design calls realtime "best effort", but auth makes Redis required for every call. Before a 99.9 % target is
+realistic, Redis needs a replica with failover, or the revocation check needs an explicit rule for when Redis does not
+answer. See [reliability targets](/en/docs/reliability).
+</Callout>
+
+## The transactional outbox <Status value="planned" />
+
+R50 asks: every write stores its events in the same transaction, and a relay publishes them (notifications, realtime,
+context-svc sync), so nothing is lost if Redis or a consumer is down.
+
+**Today** <Status value="built" />: the entity row and its `activity_log` row commit in one transaction. That row is
+the durable record. After the commit, work-svc publishes to Redis and pushes to the context-sync queue, both best
+effort. If the process dies between the commit and the publish, open streams miss that frame until they reconnect
+(catch-up reads `activity_log`), and context-svc catches up from `activity_log` on its own. A notification row is saved,
+but its live push is lost.
+
+**Gap** (from the code): some writes commit without `events.commit`, so they produce no `activity_log` row, no
+realtime frame and no graph event. Examples: attachment upload, views, inbox actions (notifications, favorites), and
+platform-admin user changes. `specs/api.md` says "every write appends one row to `activity_log`"; the code does not yet.
+
+```mermaid
+flowchart LR
+  subgraph today["Today"]
+    T1["write + activity_log<br/>one transaction"] --> T2["PUBLISH ws:id<br/>best effort"]
+    T1 --> T3["in-memory queue<br/>to context-svc"]
+  end
+  subgraph planned["Planned R50"]
+    P1["write + outbox rows<br/>one transaction"] --> P2["relay reads outbox"]
+    P2 --> P3["Redis realtime"]
+    P2 --> P4["notifications"]
+    P2 --> P5["context-svc graph.ingest"]
+    P2 --> P6["mark sent, retry on error"]
+  end
+```
+
+context-svc is already ready for a relay that delivers twice: `graph.ingest` is idempotent per `sync_id`.
+
+<Cards>
+  <Card title="Avoiding bottlenecks" href="/en/docs/reliability/bottlenecks" description="Where load piles up first and how to see it." />
+  <Card title="Capacity math" href="/en/docs/reliability/capacity" description="Queue sizes, pools and fan-out with explicit assumptions." />
+  <Card title="Reliability targets" href="/en/docs/reliability" description="SLIs, the 99.9 % target and the error budget." />
+  <Card title="SLO math" href="/en/docs/math/slo" description="Why one copy of each part cannot reach 99.9 %." />
+</Cards>

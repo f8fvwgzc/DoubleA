@@ -1,0 +1,137 @@
+---
+title: 機能フラグ
+description: すべてのエージェントフローをオフにする唯一のスイッチ NON_AGENTIC と、各サービスでの動作。
+status: built
+---
+
+<Sources>
+  <Src path="libs/common/doublea_common/__init__.py" />
+  <Src path="services/work-svc/app/utils/flags.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/policies/guards.cedar" />
+  <Src path="services/oce-svc/app/features/rpc.py" />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="frontend/src/components/custom/common/Agentic.tsx" />
+  <Src path="specs/feature-flags.md" />
+</Sources>
+
+DoubleA の機能フラグは `NON_AGENTIC` の 1 つだけです。このページでは、このフラグが何をオフにするのか、各サービスがどう読み取るのか、
+どう切り替えるのかを説明します。`NON_AGENTIC=TRUE` のとき、DoubleA はシンプルな Linear 風アプリになります。エージェントのルートも、
+エージェントのボタンも、チャットサイドバーもなく、AI プロバイダーには何も送信されません。
+
+## 値の読み取り方
+
+すべてのサービスは、<Src path="libs/common/doublea_common/__init__.py" /> の関数 `non_agentic()` を通じて値を読みます。
+
+| `.env` の行 | 結果 | エージェント |
+|---|---|---|
+| `NON_AGENTIC` 行がない | `TRUE` | オフ |
+| `NON_AGENTIC=TRUE`（または `1`、`yes`、`on`。大文字小文字は問わない） | `TRUE` | オフ |
+| `NON_AGENTIC=FALSE` | `FALSE` | オン |
+
+<Callout type="warn" title="デフォルトで安全なのはフラグがない場合だけ">
+デフォルトの `TRUE` が適用されるのは、変数が **存在しない** 場合だけです。値が存在する場合、`TRUE` になるのはそれが
+`1`、`true`、`yes`、`on` のいずれかのときだけです。そのため、空の値（`NON_AGENTIC=`）やタイプミスがあると、エージェントは **オン** になります。
+行を手で編集する代わりに、`make agentic-on` と `make agentic-off` を使ってください。
+</Callout>
+
+設定場所:
+
+- **ローカル:** リポジトリルートの `.env`。すべてのサービスで共有します（`uv run --env-file ../../.env`）。
+- **Kubernetes（将来）:** ConfigMap `doublea-flags`。work-svc と oce-svc で共有します。保留中のコピーが
+  <Src path="k8s/flags.yaml" /> にあり、`NON_AGENTIC: "true"` になっています。<Status value="planned" />
+
+## 各サービスでの動作
+
+| 場所 | `NON_AGENTIC=TRUE` のとき |
+|---|---|
+| work-svc REST | すべての `/api/v1/agentic/*` ルートと OpenAI 設定のルートは `403 "agentic features are disabled (NON_AGENTIC=TRUE)"` を返します（依存関係 `agentic_enabled`）。 |
+| work-svc Cedar | Context に `agentic: false` が入ります。すると `guards.cedar` が、グループ `agentic` のすべてのアクションを全員に対して禁止し、エージェントにはすべてのアクションを禁止します。 |
+| work-svc config | `GET /api/v1/config`（公開）は `non_agentic: true` を返します。RPC `system.config` も同じ値を返します。 |
+| work-svc 設定 | `GET …/settings` は `openai` ブロックを含めません。 |
+| work-svc エージェント RPC | ラントークンは拒否されます（`-32003`）。そのため、エージェントのツールは動作できません。 |
+| oce-svc | `/rpc` は `-32003`（HTTP 200、JSON-RPC エラー）を返し、`/mcp` とランのストリームは `403` を返します。起動時には何もシードせず、ワーカーも起動しません。 |
+| context-svc | `agent_id` を含む呼び出しは拒否されます（`-32003 "agents are turned off (NON_AGENTIC)"`）。埋め込みはオフで、OpenAI にテキストは送られません。 |
+| frontend | `<Agentic>` は子要素を非表示にします。エージェント関連のボタン、パネル、ルート、チャットサイドバーはすべてこの中にあります。 |
+
+フロントエンドがエージェントの UI を表示するのは、`/api/v1/config` が応答済み **かつ** `non_agentic` が厳密に `false` の場合だけです
+（`useSession().agentic()`）。config の読み込み中は、エージェントの UI は非表示のままです。
+
+```tsx title="frontend/src/components/custom/common/Agentic.tsx"
+/** Renders children only when NON_AGENTIC=FALSE. Wrap every agentic button, panel and route. */
+export function Agentic(props: ParentProps) {
+  const s = useSession();
+  return <Show when={s.agentic()}>{props.children}</Show>;
+}
+```
+
+## Cedar のガード
+
+forbid はすべての permit に優先します。そのため、次の 2 つのルールは、ロールのファイルが何を許可していてもエージェントをオフにします。
+
+```cedar title="services/work-svc/policies/guards.cedar"
+// NON_AGENTIC=TRUE: no agentic action for anyone, and agents can do nothing at all.
+@id("non-agentic-actions")
+forbid (principal, action in DoubleA::Action::"agentic", resource)
+unless { context.agentic };
+
+@id("non-agentic-agents")
+forbid (principal in DoubleA::Role::"agent", action, resource)
+unless { context.agentic };
+```
+
+グループ `agentic` には、`artifact.read`、`artifact.create`、`agent.use`、`agent.manage`、`agent.create`、
+`tools` グループが含まれます。詳細は [Cedar](/ja/docs/auth/cedar) を参照してください。
+
+## 切り替える
+
+```mermaid
+stateDiagram-v2
+  [*] --> Off: NON_AGENTIC がない、または TRUE
+  Off --> Pending_on: make agentic-on
+  Pending_on --> On: work-svc と oce-svc を再起動
+  On --> Pending_off: make agentic-off
+  Pending_off --> Off: work-svc と oce-svc を再起動
+```
+
+<Steps>
+<Step>
+
+### 行を変更する
+
+`make agentic-on` は `.env` に `NON_AGENTIC=FALSE` を設定し、`make agentic-off` は `TRUE` を設定します。どちらも新しい行を表示します。
+変更するのはファイルだけです。
+
+</Step>
+<Step>
+
+### 再起動する
+
+各サービスは、`uv run --env-file` で起動されたときに一度だけ環境変数を受け取ります。コード変更後の `--reload` では
+`.env` は読み直されません。そのため、`make work` と `make oce` を停止して起動し直してください。`make context` も再起動してください。
+context-svc は埋め込みとエージェントの呼び出しに同じフラグを使っています。
+
+</Step>
+<Step>
+
+### 確認する
+
+`GET /api/v1/config` に `non_agentic` が表示されます。oce-svc の `GET /healthz` は `{"ok": true, "non_agentic": …}` を返します。
+ブラウザをリロードすると、Agents ページとチャットサイドバーが表示されるか、消えます。
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="仕様とコードの相違">
+- `specs/feature-flags.md` には、`TRUE` は「レスポンスにエージェントのデータを含めない」ことを意味すると書かれています。しかしフラグがオンでも、メンバー一覧は
+  エージェントユーザー（`kind = "agent"`、`agent_key`）を返します。たとえば `GET /api/v1/workspaces/{ws_id}/members` です。
+- oce-svc のドキュメントには、すべてのルートが拒否されると書かれています。実際には `GET /healthz`、`GET /rpc/methods`（メソッド名の一覧）、
+  `GET /mcp`（405）、`DELETE /mcp`（204）はガードされていません。
+- `k8s/flags.yaml` のコメントには、`make agentic-on` が Pod を再起動すると書かれています。現在、このターゲットは `.env` を編集するだけです。
+</Callout>
+
+<Cards>
+  <Card title="Cedar" href="/ja/docs/auth/cedar" description="ガードを含む、すべてのポリシー。" />
+  <Card title="連携" href="/ja/docs/config/integrations" description="エージェントをオンにしたら必要になる OpenAI と GitHub。" />
+  <Card title="エージェント" href="/ja/docs/agents" description="NON_AGENTIC=FALSE でオンになるもの。" />
+</Cards>

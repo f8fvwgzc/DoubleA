@@ -1,0 +1,199 @@
+---
+title: ライブ操作
+description: 実行中のランをその場で監視し、接続が切れても再開し、実行中に停止・一時停止・再開・メッセージ送信・承認を行います（R55）。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/features/stream.py" />
+  <Src path="services/oce-svc/app/utils/events.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/runners/base.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/runners/codex.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="frontend/src/lib/runs/" />
+  <Src path="frontend/src/components/custom/runs/" />
+</Sources>
+
+R55 が求めることは 2 つです。人がランをライブで監視できること（すべてのメッセージ、コマンド、ファイル変更）、そして停止、
+一時停止、再開、実行中のスレッドへのメッセージ送信ができることです。転送は、接続が切れても続けられる必要があります。
+oce-svc 側は実装済みです <Status value="built" />。work-svc のルート <Status value="in-progress" /> とフロントエンドの
+ランドロワー <Status value="in-progress" /> は現在実装中です。どれも実際のモデルに対してはまだ実行していません。
+
+## ランを監視する
+
+ランのイベントは、ブラウザ → work-svc → oce-svc の 3 ホップを通ります。各ホップは Server-Sent Events です。
+
+<Steps>
+<Step>
+### oce-svc がランをストリーミングする
+
+`GET /v1/runs/{run_id}/events` は `retry: 2000` から始まります。各イベントは 1 フレームで、`id:` がランの `seq`、
+`event:` が種類、`data:` が JSON ペイロードです。15 秒間何も起きないと（Redis `XREAD BLOCK 15000`）、`: ping` コメントを
+送ります。ストリームは `run.finished` のあとで終わります。エージェント機能が無効か、サービストークンが誤っていれば 403、
+未知のランなら 404 を返します。
+</Step>
+<Step>
+### 最後に見たイベントの次から始める
+
+開始位置は、`Last-Event-ID` ヘッダーがすべて数字ならその値、なければ `?since=`、それもなければ 0 です。Redis ストリームに
+次の `seq` がまだあれば、追いつき分は Redis から取り、欠けはありません。Redis が切り詰められたか期限切れなら、
+`oce.run_events` から取り（ライブ専用の `delta`、`command.output`、`diff`、`usage` は含まない）、そのあと Redis の末尾から
+取ります。その後はライブで追従し、すでに送った `seq` は飛ばします。
+</Step>
+<Step>
+### work-svc が中継する
+
+`GET /api/v1/agentic/runs/{id}/stream` は、まず Cedar をチェックします。ワークスペースに対する `agent.use`、ランがその
+ワークスペースにあること（なければ 404）、ランの Issue に対する `issue.read` です。`Last-Event-ID`（または `?since=`）を
+サービストークンとともに転送し、バイト列をそのまま流します。oce-svc が失敗した場合、中継は `id` なしの独自の `event: error`
+フレームを送ります。例えば "oce-svc unreachable; reconnect to resume" です。
+</Step>
+<Step>
+### ブラウザが再接続する
+
+`EventSource` は Bearer ヘッダーを送れないため、フロントエンドは `fetch` でストリームを追います。再接続のたびに、最後に
+適用した `seq` を `Last-Event-ID` として送ります。`run.finished` か 4xx の応答で止まります。それ以外の場合は 1 秒後に再試行し、
+間隔を倍にしながら最大 15 秒まで延ばします。このコードは新しく、まだ変わり続けています。
+</Step>
+</Steps>
+
+チャットサイドバーは代わりに `POST /api/v1/agentic/chat` を使います。同じ中継を単純なイベントに変換します。`started`、
+`delta`、`approval`、`done`（エージェントとラン ID）、`error` です。再開機能はありません。完全なストリームは上のルートです。
+chat のランは OpenClaw Enterprise（R88）で動きます。失敗したとき（例：OpenAI のクレジットがない）は、サイドバーに理由付きの `error` が届きます。
+
+## 切断と再開
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as ブラウザ
+  participant W as work-svc
+  participant O as oce-svc SSE
+  participant R as Redis ストリーム
+  B->>W: GET stream、Last-Event-ID 0
+  W->>W: Cedar agent.use と issue.read
+  W->>O: GET events、Last-Event-ID 0
+  O->>R: 追いついてから XREAD BLOCK 15 秒
+  O-->>B: 中継経由で id 1 から 41 のフレーム
+  Note over B,W: id 41 のあとで接続が切れる
+  B->>B: 1 秒待ち、最大 15 秒までバックオフ
+  B->>W: GET stream、Last-Event-ID 41
+  W->>W: Cedar を再チェック
+  W->>O: GET events、Last-Event-ID 41
+  O->>R: ストリームにまだ seq 42 があるか
+  alt Redis にまだある
+    R-->>O: seq 42 以降、差分も含む
+  else 切り詰め済みまたは期限切れ
+    O->>O: Postgres から 41 より後の run_events、次に Redis の末尾
+  end
+  O-->>B: id 42 以降、重複なし
+  O-->>B: run.finished、ストリーム終了
+```
+
+カーソルは `seq` だけです。同じものが 2 回送られることはありません。唯一の欠けは Postgres 経由の場合です。その区間の
+ライブ専用イベント（テキスト差分、コマンド出力、diff、使用量）は再送されません。最終的なテキストは `run.finished` に残ります。
+
+## 停止、一時停止、再開
+
+```mermaid
+flowchart LR
+  B["ブラウザ"] -- "POST /runs/id/control" --> W["work-svc<br/>開始した人または agent.manage"]
+  W -- "runs.control" --> O["任意の oce-svc インスタンス"]
+  O -- "PUBLISH oce:run:id:control" --> P[("Redis pub/sub")]
+  P --> I["ランを実行中のインスタンス"]
+  I --> X["Codex ランナー"]
+```
+
+ランを操作できるのは、そのランを開始した人か、ワークスペースに対する `agent.manage` を持つ人だけです。
+`runs.control` は `stop`、`pause`、`resume` を受け取り（`runs.cancel` は `stop` と同じ）、`sent` を返します。
+
+- 終了したランは `-32009` "run is …" になります。
+- キュー待ちのランは停止しかできません。どのインスタンスも関与せずに `canceled`（"canceled before start"）で終わります。
+  停止もワーカーの開始も条件付きの書き込みなので、キューの中で停止されたランが始まることはありません。一時停止や再開は
+  `-32009` "run has not started yet" になります。
+- 自分の Agent のデプロイや、エージェントの空きスロットを待っている `oce` のランも停止できます。待機は取り消され、
+  ランは `canceled` で終わります。
+- チャネルを購読しているインスタンスがなければ、応答は `-32010` "no oce-svc instance is running this run (lost lease)" です。
+
+ライブ操作の対象は Codex のランと、OpenClaw Enterprise 上の `oce` のラン（R88）です。
+
+| アクション | Codex のラン | `oce` のラン |
+|---|---|---|
+| stop | `turn/interrupt`（最大 15 秒待つ）、ランは `canceled` で終わり、コンテナーは削除され、コミットも PR もなし | 開いている OCC のリクエストを取り消し、ランは `canceled` で終わる。ネイティブのターンは OCE で最後まで進むことがあるが、ツールは動かない |
+| pause | `turn/interrupt`、スレッドは保持、ステータス `paused`、`run.paused` を発行 | 開いているリクエストを取り消し、ステータス `paused`、`run.paused` を発行。ツールの回では、まだ始まっていない呼び出しも待つ。実行中の呼び出しは最後まで進む |
+| resume | ステータス `running`、`run.resumed` を発行し、キューにあるメッセージか "Continue where you stopped." で新しいターンを始める | 同じ。ただし保留中のツールの回を先に処理する |
+
+### 待っている時間はランの時間を使わない [#waiting-does-not-use-up-the-runs-time]
+
+ハーネスの `timeout_s` が数えるのは、ランが `running` のあいだだけです。`paused` のあいだ、または承認を待つ `waiting` のあいだは
+時計が止まり、`running` に戻ると残りの時間が戻ります。人が考えている時間は、エージェントの時間に数えません。
+止めておけるのは最大 1 時間です（`HOLD_MAX_S`）。それより長く待ったランは "timed out" で失敗します。忘れられた一時停止が
+エージェントをずっと占有することはありません。
+
+<Callout type="warn" title="既知の制限：ラントークンのほうが短い">
+work-svc のラントークンの有効期間は 30 分です（code ランは 60 分）。それより長く待つと、ラン自体は続いても、work-svc はランの
+ツール呼び出しを "invalid or expired run token" として拒否します。
+</Callout>
+
+## メッセージを送る
+
+`text`（1 から 20000 文字）を付けた `POST /api/v1/agentic/runs/{id}/messages` は `runs.message` を呼びます。ランは
+`running`、`waiting`、`paused` のいずれかである必要があります（それ以外は `-32009`）。空のテキストは `-32602` です。各メッセージは
+`user.message` イベントとして表示されます。
+
+Codex のターンの実行中は、テキストを `turn/steer` で送り込みます。一時停止中、または実行中のターンがないときは、次のターンまで
+待ちます。`oce` のランは HTTP でステアリングできないため、メッセージは今の回答が終わるまで待ちます（`queued: true`）。
+
+## 承認 [#approvals]
+
+Codex のランは、ハーネスの `approval`（デフォルトは `every-write`）に従って承認を求めます。`oce` の chat ランは、チャットが
+「Ask before actions」（`input.approval: "ask"`、種別 `tool`）に設定されているとき、共有の作業を変えるツール（コメント、出力の保存、
+Issue・タスク・プロジェクト・チームの作成や変更）の前に承認を求めます。手順は同じです。
+
+<Steps>
+<Step>
+### Codex が求める
+
+`item/commandExecution/requestApproval` は種別 `command` に、`item/fileChange/requestApproval` は `file_change` になります。
+oce-svc は `oce.approvals` の行を保存し（リクエストはマスキング済み）、ランを `waiting` にして、`approval_id`、`kind`、`itemId`、
+`turnId`、`reason`、`command`、`cwd`、`grantRoot` を付けた `approval.needed` を発行します。`runs.get` も保留中の承認を
+一覧表示するので、再接続したページでもそれを表示できます。
+</Step>
+<Step>
+### 人が判断する
+
+`decision` に `accept`、`acceptForSession`、`decline`、`cancel` のいずれかを付けて
+`POST /api/v1/agentic/runs/{id}/approvals/{approval_id}` を送ります。work-svc は、開始した人か `agent.manage` を持つ人であること、
+加えてランの Issue に対する `issue.update` を求めます。oce-svc の `runs.approve` は、承認がそのランのものであること（`-32004`）と、
+まだ `pending` であること（`-32009`）をチェックします。
+</Step>
+<Step>
+### ランが続く
+
+ランナーは行を `decided` にし、判断を付けて `approval.resolved` を発行し、ランを `running`（または `paused`）に戻して、判断を
+Codex に送るか、`oce` のツール呼び出しを実行または拒否します。900 秒以内に回答がなければ `decline` になり、モデルにもそう伝えます。
+未知の値も `decline` になります。拒否された `oce` のツール呼び出しも、ほかの呼び出しと同じようにランのツール上限に数えられます
+（[ツール](/ja/docs/agents/tools#the-tool-limit)）。承認が開いたまま `oce` のランが終わると（停止、失敗、タイムアウト）、その承認は
+`approval.resolved` とともに `cancel` として閉じられます。終わったランにカードが開いたまま残ることはありません。Codex 自身の承認は、
+まだこの動きをしません。
+</Step>
+</Steps>
+
+<Callout type="warn" title="コードとドキュメントに細かな食い違いがある">
+`services/oce-svc/docs/runs.md` は `approval.needed` でリクエストを `request` の下に入れていますが、コードはフィールドをトップレベルに置き、
+`approval.resolved` には `by` がありません。`user.message` の `steered` フラグにも触れていますが、コードはフラグを設定しません。
+承認ステータス `expired` は宣言されていますが、設定されることはありません。タイムアウトは `decline` 付きの `decided` として保存されます。
+oce-svc は RPC 層で `action` と `decision` の許可値を強制していません。先に work-svc が検証します。
+</Callout>
+
+work-svc を通すと、`-32009` は HTTP 409、`-32010`（ランを保持するインスタンスがない）は 502 になります。
+
+<Cards>
+  <Card title="ラン" href="/ja/docs/agents/runs" description="ランの状態とイベントの全一覧。" />
+  <Card title="ツール" href="/ja/docs/agents/tools" description="イベントの合間にランが何をしているか。" />
+  <Card title="リアルタイム" href="/ja/docs/api/realtime" description="もう 1 つのライブチャネル：ワークスペースイベント。" />
+  <Card title="oce-svc JSON-RPC" href="/ja/docs/api/rpc-oce" description="runs.control、runs.message、runs.approve。" />
+</Cards>

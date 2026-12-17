@@ -1,0 +1,11 @@
+# MDX pages: Prettier's MDX support rewraps JSX blocks and Japanese prose; pages are reviewed by hand.
+content/
+# Generated (pnpm docs:sync) or CLI-managed
+openapi/
+data/
+components/ui/
+pnpm-lock.yaml
+.next/
+.source/
+out/
+next-env.d.ts

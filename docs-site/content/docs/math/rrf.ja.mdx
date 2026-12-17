@@ -1,0 +1,156 @@
+---
+title: Reciprocal Rank Fusion
+description: search.query が最大 6 つのランク付きリストを 1 つに統合する仕組みです。順位だけを使い、k = 60 とグループごとの正規化を適用します。
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="specs/rag-and-impact.md" />
+</Sources>
+
+このページは 1 つの問いに答えます。検索は複数のインデックスに同時に問い合わせ、各インデックスはそれぞれ異なる単位のスコアで答えます。
+DoubleA はそれらのリストをどうやって 1 つのランク付きリストにまとめるのでしょうか。答えは Reciprocal Rank Fusion (RRF) と、
+その後に行う結果の種類のグループごとの正規化です。
+
+## 考え方をひとことで
+
+検索の各「レッグ」はランク付きリストを返します。全文検索のレッグは上限のない Lucene スコアを返し、
+ベクトルのレッグは 0 から 1 のコサインスコアを返し、グラフのレッグは近傍の数を数えます。これらの数値を足し合わせても
+意味がありません。RRF はスコアを捨て、各リストにおける各アイテムの **位置** だけを残します。
+アイテムは登場するリストごとに少しずつ点を得て、上位にあるほど少し多く得ます。複数のレッグで一致したアイテムが上位に上がります。
+
+## 数式
+
+$$
+\mathrm{RRF}(d)=\sum_{r \in R} \frac{w_r}{k+\mathrm{rank}_r(d)}
+$$
+
+各記号の意味は次のとおりです。
+
+- $d$ は 1 つの結果です（Issue、ファイル、コメントなど）。
+- $R$ は $d$ を含むランク付きリスト（レッグ）の集合です。$d$ を含まないリストは何も加算しません。
+- $\mathrm{rank}_r(d)$ はリスト $r$ における $d$ の 1 始まりの位置です（最上位のヒットは順位 1）。DoubleA は
+  重複を除いたアイテムだけを数えます。1 つのファイルの複数のチャンクがマッチした場合、そのファイルは最良の位置を 1 つだけ占めます。
+- $k$ は曲線を平らにする定数です。元論文では $k = 60$ を使っています。
+- $w_r$ はリストごとの任意の重みです。DoubleA はすべてのレッグで $w_r = 1$ を使います。
+
+RRF は Cormack、Clarke、Büttcher による SIGIR 2009 の論文が出典です
+（[論文](https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf)）。彼らはパイロット実験で $k = 60$ に固定し、
+この値がほぼ最適だったものの、正確な値の選択は重要ではなかったと報告しています。
+
+## 生のスコアより順位が優れている理由
+
+- **単位が異なる。** Lucene スコアは珍しい語や長いクエリで大きくなります。コサインスコアは固定の
+  範囲に収まります。グラフのカウントは整数です。3 つすべてに合う単一の尺度はありません。
+- **クエリごとに分布が異なる。** スコアリストの min-max スケーリングは最良と最悪のヒットに依存するため、外れ値が 1 つあると
+  他のすべての値が変わります。順位は外れ値の影響を受けません。
+- **学習が不要。** RRF にはラベル付きデータもレッグごとのキャリブレーションも必要ありません。
+- **代償。** RRF は勝者がどれだけ差をつけていたかを忘れます。DoubleA はその一部をリランクの段階で取り戻します
+  （クエリとのコサイン。[コサイン類似度](/ja/docs/math/cosine) を参照）。
+
+## 定数 k の役割
+
+次の表は、$k = 60$ と、比較のための $k = 0$ について、いくつかの順位での 1 リスト分の寄与を示します。
+
+| 順位 | $\frac{1}{60+\mathrm{rank}}$ | $\frac{1}{0+\mathrm{rank}}$ |
+|---|---|---|
+| 1 | 0.016393 | 1.0000 |
+| 2 | 0.016129 | 0.5000 |
+| 5 | 0.015385 | 0.2000 |
+| 10 | 0.014286 | 0.1000 |
+| 30 | 0.011111 | 0.0333 |
+
+$k = 60$ では、1 位の価値は 10 位より約 15 % 高いだけなので、2 つのリストに登場するほうが 1 つのリストで
+1 位になるより有利です。$k = 0$ では、1 回の 1 位が他のすべてを上回ります。
+
+コードは $k$ を `search.rrf_k` (60) から読み取り、`1.0 / (rrf + rank + 1)` を計算します。`rank` は
+`enumerate` から得られ、0 から始まります。これは 1 始まりの順位で $\frac{1}{60 + \mathrm{rank}}$ と同じです。
+
+## グループ正規化
+
+ソースファイルは code レッグ、chunk レッグ、vector レッグ、graph レッグから、レッグごとに 1 回ずつ点を集められます。
+Issue は通常マッチするレッグが少ないため、素の RRF ではコードの下に埋もれてしまいます。
+DoubleA は各スコアをそのグループ内の最高スコアで割ります。
+
+$$
+s'(d) = \frac{\mathrm{RRF}(d)}{\max_{e \in g(d)} \mathrm{RRF}(e)}
+$$
+
+各記号の意味は次のとおりです。
+
+- $g(d)$ は $d$ のグループです。**work**（Issue、Task、Comment、Project、Milestone、Label、View、Artifact、
+  Document）、**knowledge**（Decision、Problem、Solution、Learning、Concept）、**code**（File や
+  Function など、それ以外のすべての種類）のいずれかです。
+- $s'(d)$ は 0 から 1 の間です。各グループの最良のヒットはちょうど 1.0 になります。
+
+## 計算例: 3 レッグ、4 件の結果
+
+work、code、vector の各レッグが次のリストを返したとします（$k = 60$）。
+
+| 結果（種類） | work レッグ | code レッグ | vector レッグ | RRF | グループ | $s'$ |
+|---|---|---|---|---|---|---|
+| ENG-12 (Issue) | 1 → 0.016393 | — | 2 → 0.016129 | 0.032522 | work | 1.00000 |
+| cm-7 (Comment) | 3 → 0.015873 | — | 1 → 0.016393 | 0.032266 | work | 0.99213 |
+| ENG-40 (Issue) | 2 → 0.016129 | — | 3 → 0.015873 | 0.032002 | work | 0.98400 |
+| auth.py (File) | — | 1 → 0.016393 | 4 → 0.015625 | 0.032018 | code | 1.00000 |
+
+ENG-12 を順に見ていきます。work レッグの順位 1 で $\frac{1}{61} = 0.016393$、vector レッグの順位 2 で
+$\frac{1}{62} = 0.016129$ となり、合計は 0.032522 です。これは work の中で最良のアイテムなので $s' = 1$ です。auth.py は
+code の唯一のアイテムなので、こちらも 1.0 になります。同点の場合は種類名で並べるため、`File` が `Issue` より先に来ます。
+この後、上位の候補はリランクの段階に進み、そこで順序がまだ変わる可能性があります。
+
+## 実際のコード
+
+```python title="services/context-svc/app/features/search.py"
+    fused: dict[str, dict] = {}
+    for leg, rows in legs.items():
+        rank = 0  # among distinct items: several chunks of one file or document count once, at the best
+        for r in rows:
+            item = {key: v for key, v in r["item"].items() if v is not None}
+            if kinds and r["kind"] not in kinds:
+                continue
+            hit = fused.setdefault(item["id"], {"kind": r["kind"], **item, "score": 0.0, "legs": []})
+            if leg in hit["legs"]:
+                continue
+            hit["score"] += 1.0 / (rrf + rank + 1)
+            hit["legs"].append(leg)
+            rank += 1
+            if r.get("snippet"):
+                hit.setdefault("snippet", r["snippet"])
+                hit.setdefault("line", r.get("line"))
+    # Group-normalised RRF: code hits appear in several legs (code, chunk, graph) and would bury work
+    # items; each group's best hit scores 1.0, so issues, code and knowledge interleave fairly.
+    top: dict[str, float] = {}
+    for h in fused.values():
+        top[_group(h["kind"])] = max(top.get(_group(h["kind"]), 0.0), h["score"])
+    for h in fused.values():
+        h["score"] = h["score"] / top[_group(h["kind"])] if top[_group(h["kind"])] else 0.0
+```
+
+## DoubleA での実装
+
+- <Status value="built" /> `search.query` はレッグ `work`、`code`、`knowledge`、`chunk`、`vector`、
+  `graph` を $k = 60$ と均等な重みで統合し、その後グループごとに正規化します。
+  <Src path="services/context-svc/app/features/search.py" />
+- <Status value="built" /> `kinds` フィルターは順位を割り当てる前に統合ループの中で実行されるため、
+  除外された行が位置を占めることはありません。
+- <Status value="built" /> 統合後の上位 `max(limit, 100)` 件がリランクに進みます
+  （`search.rerank`: 統合スコア 0.6 + コサイン 0.4、Done または Canceled の work は −0.1、その後 MMR）。
+  <Src path="services/context-svc/app/features/rerank.py" />
+- <Status value="in-progress" /> vector レッグはワークスペースで埋め込みが有効な場合にのみ加わります。実際の OpenAI
+  でのランはまだ検証されていません。vector レッグがない場合、RRF は残りの 5 つのレッグを統合します。
+
+<Callout type="warn" title="仕様とコードの相違">
+  specs/rag-and-impact.md では、各レッグは並列に取得されると書かれています。コードでは、vector レッグは
+  バックグラウンドで実行され、4 つの全文検索レッグは順番に実行されます。graph レッグは他のレッグの上位ヒットを
+  起点にするため、最後に実行されます。
+</Callout>
+
+<Cards>
+  <Card title="検索" href="/ja/docs/knowledge/search" description="すべての検索レッグを端から端まで解説します。" />
+  <Card title="BM25" href="/ja/docs/math/bm25" description="全文検索レッグがリストを順位付けする仕組みです。" />
+  <Card title="コサイン類似度" href="/ja/docs/math/cosine" description="vector レッグとリランクが意味を比較する仕組みです。" />
+</Cards>

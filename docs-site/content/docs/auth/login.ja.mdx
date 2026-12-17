@@ -1,0 +1,166 @@
+---
+title: ログインとトークン
+description: ログイン、ロール選択、使い捨ての選択トークン、アクセストークンのクレームと有効期間、Redis での失効、Entra ID、サインアップ、リフレッシュトークン。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/session.py" />
+  <Src path="services/work-svc/app/middleware/tokens.py" />
+  <Src path="services/work-svc/app/middleware/providers.py" />
+  <Src path="services/work-svc/app/features/entra_login.py" />
+  <Src path="services/work-svc/app/utils/entra.py" />
+  <Src path="services/work-svc/app/schemas/session.py" />
+  <Src path="services/work-svc/app/config.py" />
+  <Src path="frontend/src/stores/auth.ts" />
+</Sources>
+
+このページでは次の問いに答えます。人はどうやってアクセストークンを得るのか。中身は何か。どれくらい有効か。どうやって取り消すのか。
+1 人のユーザーが複数のログインロール（たとえばプラットフォーム管理者とワークスペース管理者）を持てるため、ログインにはロール選択があります。
+
+## ロール選択付きのログイン <Status value="built" />
+
+<Steps>
+<Step>
+### UI が有効なプロバイダーを問い合わせる
+
+`GET /api/v1/auth/providers` は `["local"]` のようなリストを返します。これは `AUTH_PROVIDERS`（デフォルトは `local`）を
+既知のプロバイダーで絞り込んだものです。`entra` は、`ENTRA_*` の設定もそろっている場合にだけ表示されます。
+</Step>
+<Step>
+### ユーザーがログインする
+
+`POST /api/v1/auth/login` に `{provider: "local", email, password}` を送ります。`local` プロバイダーはメールアドレスを小文字にし、
+argon2 ハッシュを検証します。ユーザーが存在しない、無効になっている、パスワードを持たない、またはエージェントである場合は、すべて同じ
+401 "invalid email or password" になります。エージェントはログインできません。
+</Step>
+<Step>
+### work-svc がユーザーのログインロールを列挙する
+
+`users.is_platform_admin` なら `platform_admin`、さらに `workspace_members` の行ごとに 1 つの選択肢を加えます。選択肢はランク順に
+並べます。platform_admin 100、workspace_admin 80、member 40、guest 10 です。
+
+- 選択肢なし：403 "no role granted; ask an admin to invite you"。
+- 選択肢が 1 つ：すぐにアクセストークンが返ります（`needs_role_selection: false`）。
+- 複数：**選択トークン**と選択肢が返ります（`needs_role_selection: true`）。
+</Step>
+<Step>
+### ユーザーがロールを選ぶ
+
+`POST /api/v1/auth/select-role` に `{selection_token, role, workspace_id?}` を送ります。work-svc はトークンをデコードし
+（`typ = role_selection`）、Redis で使用済みにし、ユーザーと選択肢を読み直してから、アクセストークンを発行します。
+ユーザーが持っていないロールなら 403 "role not granted" です。
+</Step>
+</Steps>
+
+```mermaid
+sequenceDiagram
+  participant UI as Browser
+  participant W as work-svc
+  participant DB as Postgres
+  UI->>W: POST /api/v1/auth/login (local, email, password)
+  W->>DB: メールアドレスで users の行を取得
+  W->>W: argon2 検証 (必要なら再ハッシュ)
+  W->>DB: ユーザーの workspace_members + workspaces
+  alt ロールが 1 つ
+    W-->>UI: token (access JWT) 付きの LoginOut
+  else ロールが複数
+    W-->>UI: selection_token + roles 付きの LoginOut
+  end
+```
+
+```mermaid
+sequenceDiagram
+  participant UI as Browser
+  participant W as work-svc
+  participant R as Redis
+  participant DB as Postgres
+  UI->>W: POST /api/v1/auth/select-role (selection_token, role, workspace_id)
+  W->>W: JWT をデコード、typ は role_selection であること
+  W->>R: SET used:jti 1 NX EX 600
+  alt キーがすでにある
+    W-->>UI: 401 selection already used, log in again
+  else 初回の使用
+    W->>DB: ユーザーは有効? ロールの選択肢
+    W-->>UI: TokenOut (access_token, expires_at, role, workspace_id)
+  end
+```
+
+## トークンの中身
+
+すべてのトークンは、HS256 と `JWT_SECRET`（16 文字以上）で署名された JWT です。どのトークンにも `iss`
+（`JWT_ISSUER`、デフォルトは `doublea-work-svc`）、`iat`、`exp`、`jti`（ランダムな `uuid4` の 16 進文字列）が入ります。`decode()` は
+署名、発行者、有効期限、`typ` クレームを検証します。
+
+| トークン | `typ` | ほかのクレーム | 有効期間 | 設定 |
+|---|---|---|---|---|
+| アクセス | `access` | `sub`（ユーザー ID）、`role`、`ws`（ワークスペース ID または null） | 480 分（8 時間） | `ACCESS_TOKEN_MINUTES` |
+| ロール選択 | `role_selection` | `sub` | 5 分、かつ 1 回だけ使用可 | `ROLE_SELECTION_MINUTES` |
+| エージェントラン | `agent_run` | `sub`, `ws`, `run`, `project`, `issue` | 30 分、コードランは 60 分 | コードで固定 |
+
+エージェントラントークンは [Cedar におけるエージェント](/ja/docs/auth/agents) で説明しています。
+
+ログインのレスポンスは `TokenOut` です。`access_token`、`token_type: "bearer"`、`expires_at`、`role`、`workspace_id` を持ちます。
+
+## 失効、ログアウト、ロール切り替え <Status value="built" />
+
+| Redis キー | 値 | TTL | 書き込み元 | 読み取り元 |
+|---|---|---|---|---|
+| `revoked:<jti>` | `"1"` | トークンの残り有効期間、最低 1 秒 | `token.py` の `revoke()` | すべてのリクエスト（`authenticate()`） |
+| `used:<jti>` | `"1"`, `NX` | 600 秒 | `select-role` | 同じ `SET NX`。2 回目の使用は失敗します |
+
+- **ログアウト**：`POST /api/v1/auth/logout`（Bearer）が `revoked:<jti>` を書き込み、204 を返します。
+- **ロール切り替え**：`POST /api/v1/auth/switch-role`（Bearer）に `RoleOption` を送ります。work-svc はそのロールがまだ
+  付与されているかを確認し、古い `jti` を失効させて新しい `TokenOut` を返します。再ログインは不要です。
+- **管理者によるロールの削除**：失効処理は不要です。ミドルウェアがリクエストごとにトークンのロールとデータベースを比較し、
+  401 "role no longer granted" を返します。
+- `GET /api/v1/auth/me` は、ユーザー、ロール、ワークスペース、Cedar が許可した `permissions`、チームとプロジェクトのロール、
+  `available_roles`（切り替え用の選択肢）を返します。
+
+## Microsoft Entra ID（R60） <Status value="in-progress" />
+
+コードは work-svc にあり、テストもあります（`tests/test_entra.py`）。`AUTH_PROVIDERS` に `entra` が含まれ、かつ
+`ENTRA_TENANT_ID`、`ENTRA_CLIENT_ID`、`ENTRA_CLIENT_SECRET` が設定されていない限り無効です。
+
+1. `GET /api/v1/auth/entra/start` は Microsoft へリダイレクトします（OIDC 認可コード + PKCE）。state、nonce、PKCE の
+   verifier は、Redis に `entra:state:<state>` として 600 秒保持されます。有効期間の短い HttpOnly Cookie が、この試行を開始した
+   ブラウザに紐づけます。
+2. Microsoft は `GET /api/v1/auth/entra/callback` へリダイレクトします。work-svc は `GETDEL`（1 回だけ）で state を読み、
+   紐づけ用 Cookie を確認し、コードをトークンに交換して ID トークンを検証します。検証項目は、テナントの鍵による RS256 署名、
+   発行者、オーディエンス、有効期限、nonce、テナントです。
+3. `entra` プロバイダーは `oid` クレームを `users.external_id` に対応づけます。初回の Microsoft サインインでは、同じメールアドレスを持ち
+   Microsoft とまだ紐づいていない有効な人間のユーザーが紐づけられます。ユーザーやロールを作成することはありません。
+4. コールバックは Redis に使い捨ての `entra:ticket:<ticket>`（60 秒）を置き、`<PUBLIC_URL>/auth/callback?t=<ticket>`
+   （または `?error=cancel|failed|denied`）へリダイレクトします。SPA はチケットを `POST /api/v1/auth/entra/redeem` に送り、
+   パスワードログインと同じ `LoginOut`（ロール選択を含む）を受け取ります。チケットは 1 回だけ、開始したブラウザの Cookie
+   `dx_app_bind` があるときだけ使えます。URL にトークンを入れることはありません。
+
+<Callout type="warn" title="実際のテナントでは未実行">
+`specs/auth.md` がこのフローを説明しており、コードもそのとおりです。実際のテナントに対して動かした記録はリポジトリにありません。
+</Callout>
+
+## サインアップ（R60） <Status value="planned" />
+
+フロントエンドには「Sign Up」タブ（メールアドレスのみ）があります。work-svc にはまだ**サインアップのルートがない**ため、フォームには未設定と表示されます。
+
+## リフレッシュトークン（R64） <Status value="in-progress" />
+
+R64 は、有効期間の短いアクセストークンと、ファーストパーティの HttpOnly Cookie に入れるリフレッシュトークンを求めています。現状は次のとおりです。
+
+- work-svc には**リフレッシュトークンも `/api/v1/auth/refresh` ルートもありません**。`TokenOut` が持つのはアクセストークンだけです。
+- フロントエンドのストア（`frontend/src/stores/auth.ts`）は準備済みです。`POST /api/v1/auth/refresh` を呼び、ブラウザごとに
+  実行中のリフレッシュを 1 つに保ち、タブ間で同期します。work-svc が 404/405 を返す間は、従来のモード（トークンを
+  `localStorage` に保存）にフォールバックします。
+
+## エージェントコンソールはない（R88）
+
+OpenClaw コンソールのゲート（R42：`/console-auth/*`、Cookie `dx_console`、Cedar の `openclaw.console`）は、R88 のステップ 1 で
+OpenClaw と一緒に削除しました。上で説明したアプリ自身のサインインはそのまま残ります。チャットとプランのランは OpenClaw Enterprise（R88）に
+送られます。oce-svc はサービスキー（`OCC_API_KEY`）でそこに届き、その Console は運用者専用です。計画：<Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />
+
+<Cards>
+  <Card title="Cedar ポリシー" href="/ja/docs/auth/cedar" description="トークンのロールで何ができるか。" />
+  <Card title="Cedar におけるエージェント" href="/ja/docs/auth/agents" description="エージェントのツール呼び出しに使うラントークン。" />
+  <Card title="Redis" href="/ja/docs/data/redis" description="すべての Redis キーと TTL。" />
+  <Card title="機能フラグ" href="/ja/docs/config/flags" description="AUTH_PROVIDERS、NON_AGENTIC、そのほかの設定。" />
+</Cards>

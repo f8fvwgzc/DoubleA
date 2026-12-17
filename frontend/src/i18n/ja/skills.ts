@@ -1,0 +1,45 @@
+import type { RawDict } from "../en";
+
+/** 日本語: skills. Same keys as en/skills.ts (checked by `satisfies`). */
+export default {
+  title: "スキル",
+  desc: "エージェントに与えられる手順書です。それぞれが SKILL.md で、変更を保存するとバージョンが上がります。",
+  list: "スキルレジストリ",
+  newSkill: "新しいスキル",
+  empty: "スキルはまだありません",
+  emptyHint: "エージェント管理者は「新しいスキル」から追加できます。",
+  loadFailed: "スキルを読み込めませんでした。",
+  version: (n: number) => `v${n}`,
+  edit: (name: string) => `${name} を編集`,
+  view: (name: string) => `${name} を表示`,
+  saved: (name: string) => `${name} を保存しました`,
+  dialog: {
+    newTitle: "新しいスキル",
+    editTitle: (name: string) => `${name} を編集`,
+    desc: "このスキルを与えられたエージェントは、本文を SKILL.md として読み込みます。",
+    viewDesc: (key: string, version: string) => `${key} · ${version}`,
+    submit: "スキルを作成",
+    noDescription: "説明はありません",
+    noBody: "このスキルにはまだ本文がありません。",
+    discardTitle: "変更を破棄しますか？",
+    discardBody: "このスキルへの変更はまだ保存されていません。",
+    discard: "破棄",
+    keepEditing: "編集を続ける",
+  },
+  fields: {
+    key: "キー",
+    keyHint: "英小文字、数字、ハイフンが使えます。保存後は変更できません。",
+    name: "名前",
+    description: "説明",
+    descriptionHint: "1 行で、エージェントがいつ使うべきかを書きます。",
+    body: "SKILL.md",
+    bodyHint: "Markdown で記述します。Ctrl+Enter または ⌘+Enter で保存します。",
+    bodyPlaceholder: "# スキル名\n\n使う場面、手順、例…",
+  },
+  errors: {
+    keyInvalid: "英小文字で始まる 2〜80 文字の英小文字、数字、ハイフンを入力してください。",
+    keyTaken: "このキーのスキルはすでにあります。",
+    nameRequired: "名前を入力してください。",
+    nameTooLong: "200 文字以内で入力してください。",
+  },
+} satisfies RawDict["skills"];

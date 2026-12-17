@@ -1,0 +1,309 @@
+// DoubleA work graph: typed ontology in omnigraph `.pg` syntax (R25).
+// Postgres (work-svc) is canonical. This graph is fed by committed work-svc events (R27).
+//
+// DoubleA mapping annotations (an extension; omnigraph ignores unknown annotations):
+//   node @source(entity[.path], ...)     events whose `data` (or data.<path>) carry this node
+//   edge @via(path)                      the From node's event holds the To id at <path>; replaced on change
+//        @via_dst(path)                  the To node's event holds the From id at <path>
+//        @link(entity, src, dst[, k=v])  a link event; paths resolve in the event envelope
+//                                        (id, ws, actor, data.*, changes.*; a bare name means data.<name>;
+//                                        `a|b` = first that is set). A delete event whose src and dst
+//                                        resolve removes exactly that edge, else edges by link_id.
+//        @activity([entity.]action|field) actor -> entity, one edge per event, append-only
+//                                        (props: at, sync_id, field, from, to)
+//        @activity_target                Activity -> the entity of the event
+//        @derived(kind)                  computed by context-svc: refs, timeline, code, knowledge
+//   prop @from(path)                     where a link edge property comes from
+// Every edge type is its own Neo4j relationship type: UpperCamel -> UPPER_SNAKE.
+
+interface Entity {
+    id: String @key
+    ws: String @index
+}
+
+// Search vector leg (R30): written by context-svc's embedder only, never by events.
+// The vector index filters by `ws` inside the index (context-graph.yaml indexes.vector).
+interface Embedded {
+    embedding: Vector(1536)?
+    emb_hash: String?    // sha256 of the text that was embedded (incremental: same text, no call)
+    emb_model: String?   // model@dimensions; another model re-embeds
+    emb_dirty: Bool?     // an event touched the node: the embedder re-checks the hash
+}
+
+// ── Nodes ──────────────────────────────────────────────────────────────────
+
+node Workspace implements Entity @source(workspace) {
+    name: String @index
+    slug: String @unique
+    created_at: DateTime?
+}
+
+node User @source(user, member.user, team_member.user) {
+    id: String @key
+    name: String @index
+    email: String?
+    kind: enum(human, agent)
+    agent_key: String? @unique
+    is_platform_admin: Bool?
+    is_active: Bool?
+}
+
+node Team implements Entity @source(team) {
+    key: String @index
+    name: String @index
+    description: String?
+    color: String?
+    estimate_type: String?
+}
+
+node Project implements Entity @source(project) {
+    slug_id: String? @index   // public id (R79)
+    name: String @index
+    description: String?
+    color: String?
+    status: enum(backlog, planned, in_progress, paused, completed, canceled) @index
+    health: enum(on_track, at_risk, off_track)?
+    priority: I32?
+    start_date: Date?
+    target_date: Date? @index
+    progress: F64?
+    @range(priority, 0..4)
+    @range(progress, 0..1)
+}
+
+node Milestone implements Entity @source(milestone, project.milestones[]) {
+    name: String @index
+    description: String?
+    target_date: Date?
+    sort_order: F64?
+}
+
+node Iteration implements Entity @source(iteration) {  // a team's planning period (R84), never "cycle"
+    number: I32
+    name: String?
+    goal: String?
+    starts_on: Date?
+    ends_on: Date?
+    closed_at: DateTime?
+    auto: Bool?
+}
+
+node Issue implements Entity, Embedded @source(issue) {
+    identifier: String @index   // ENG-12: unique per workspace (two workspaces may both have a team ENG)
+    number: I32
+    title: String @index
+    description: String?
+    status: enum(Backlog, Ready, InProgress, Waiting, Done, Canceled) @index
+    priority: I32 @index
+    estimate: F64?
+    due_date: Date? @index
+    sort_order: F64?
+    completed_at: DateTime?
+    created_at: DateTime?
+    updated_at: DateTime? @index
+    @range(priority, 0..4)
+    @check(identifier, "^[A-Z][A-Z0-9]{0,9}-[0-9]+$")
+    @unique(ws, identifier)
+}
+
+node Task implements Entity, Embedded @source(task) {
+    identifier: String? @index   // ENG-12.3, public id (R79)
+    title: String @index
+    description: String?
+    status: enum(Backlog, Ready, InProgress, Waiting, Done, Canceled) @index
+    estimate: F64?
+    sort_order: F64?
+    source: enum(human, agent)
+    created_at: DateTime?
+}
+
+node Comment implements Entity, Embedded @source(comment) {
+    body: String
+    created_at: DateTime? @index
+    edited_at: DateTime?
+}
+
+node Label implements Entity @source(label, issue.labels[]) {
+    name: String @index
+    color: String?
+}
+
+node View implements Entity @source(view) {
+    name: String @index
+    description: String?
+    layout: enum(list, board)?
+    group_by: String?
+    order_by: String?
+    shared: Bool?
+}
+
+node Attachment implements Entity @source(attachment) {
+    filename: String @index
+    path: String?           // folder upload: path inside the folder
+    content_type: String?
+    size: I64?
+    sha256: String? @index  // of the bytes (R78): same content → the same Document
+    created_at: DateTime?
+}
+
+// The content of uploads (R77/R78): one per (workspace, sha256), however often and under whatever names it
+// was uploaded. Written by context-svc's document worker; its chunks are searched and embedded.
+node Document implements Entity {
+    sha256: String @index
+    title: String           // the names it was uploaded under, one per line (full-text: work_text)
+    content_type: String?
+    size: I64?
+    chars: I64?
+    chunks: I64?
+    status: enum(ready, unsupported, failed)
+    error: String?
+    extracted_at: DateTime?
+}
+
+node Artifact implements Entity @source(artifact) {
+    title: String @index
+    kind: String @index
+    content_type: String?
+    size: I64?
+    visibility: enum(team, project)
+    created_at: DateTime?
+}
+
+// One node per committed work-svc event (activity_log row). Survives entity deletes.
+node Activity implements Entity {
+    sync_id: I64 @unique
+    action: String @index
+    entity_type: String @index
+    entity_id: String @index
+    at: DateTime @index
+    changes: String?
+}
+
+// ── Tenancy and ownership ──────────────────────────────────────────────────
+
+edge TeamOf: Team -> Workspace @via(workspace_id) @card(1..1)
+edge LabelOf: Label -> Workspace @via(ws) @card(0..1)
+edge ViewOf: View -> Workspace @via(workspace_id) @card(0..1)
+edge ArtifactOf: Artifact -> Workspace @via(ws) @card(0..1)
+edge ActivityOf: Activity -> Workspace @via(ws) @card(1..1)
+edge OwnsWorkspace: User -> Workspace @via_dst(owner_id)
+edge OwnsView: User -> View @via_dst(owner_id)
+
+// ── Membership (roles as typed edges, R11) ─────────────────────────────────
+
+edge MemberOfWorkspace: User -> Workspace @link(member, data.user.id|id, ws) {
+    role: enum(workspace_admin, member, guest) @from(data.role)
+}
+edge AdministersWorkspace: User -> Workspace @link(member, data.user.id|id, ws, data.role=workspace_admin)
+edge GuestOfWorkspace: User -> Workspace @link(member, data.user.id|id, ws, data.role=guest)
+edge MemberOfTeam: User -> Team @link(team_member, data.user.id|changes.user_id|changes.member, id) {
+    role: enum(owner, member) @from(data.role)
+}
+edge OwnsTeam: User -> Team @link(team_member, data.user.id|changes.user_id|changes.member, id, data.role=owner)
+edge MemberOfProject: User -> Project @link(project, changes.member, id) {
+    role: String? @from(changes.role)
+}
+edge LeadsProject: User -> Project @via_dst(lead_id)
+
+// ── Planning ───────────────────────────────────────────────────────────────
+
+edge ProjectOf: Project -> Team @via(team_id) @card(1..1)
+edge MilestoneOf: Milestone -> Project @via(project_id) @card(1..1)
+edge IterationOf: Iteration -> Team @via(team_id) @card(1..1)
+
+// ── Work ───────────────────────────────────────────────────────────────────
+
+edge IssueOf: Issue -> Team @via(team_id) @card(1..1)
+edge IssueInProject: Issue -> Project @via(project_id) @card(0..1)
+edge IssueInMilestone: Issue -> Milestone @via(milestone_id) @card(0..1)
+edge IssueInIteration: Issue -> Iteration @via(iteration_id) @card(0..1)
+edge AssignedTo: Issue -> User @via(assignee_id) @card(0..1)
+edge ReportedBy: Issue -> User @via(creator_id) @card(0..1)
+edge HasLabel: Issue -> Label @via(labels[].id)
+edge Blocks: Issue -> Issue @link(relation, issue_id, related_issue_id, type=blocks)
+edge RelatesTo: Issue -> Issue @link(relation, issue_id, related_issue_id, type=related)
+edge DuplicateOf: Issue -> Issue @link(relation, issue_id, related_issue_id, type=duplicate)
+edge TaskOf: Task -> Issue @via(issue_id) @card(1..1)
+edge TaskAssignedTo: Task -> User @via(assignee_id) @card(0..1)
+edge TaskByAgent: Task -> User @via(agent_id) @card(0..1)
+edge CommentOn: Comment -> Issue @via(issue_id) @card(1..1)
+edge AuthoredBy: Comment -> User @via(author_id) @card(1..1)
+edge ReplyTo: Comment -> Comment @via(parent_id) @card(0..1)
+edge AttachedTo: Attachment -> Issue @via(issue_id) @card(1..1)
+edge AttachedToTask: Attachment -> Task @via(task_id) @card(0..1)
+edge HasContent: Attachment -> Document @derived(docs) @card(0..1)
+edge LabelOfTeam: Label -> Team @via(team_id) @card(0..1)
+edge ViewOfTeam: View -> Team @via(team_id) @card(0..1)
+edge ViewOfProject: View -> Project @via(project_id) @card(0..1)
+edge ArtifactOfTeam: Artifact -> Team @via(team_id) @card(0..1)
+edge ArtifactOfProject: Artifact -> Project @via(project_id) @card(0..1)
+edge ArtifactForIssue: Artifact -> Issue @via(issue_id) @card(0..1)
+edge ArtifactForTask: Artifact -> Task @via(task_id) @card(0..1)
+edge ArtifactByAgent: Artifact -> User @via(agent_id) @card(0..1)
+
+// ── Activity as edges: actor -> entity, one per event ──────────────────────
+
+edge CreatedWorkspace: User -> Workspace @activity(created)
+edge ManagedMembers: User -> Workspace @activity(member.updated)
+edge ChangedMembership: User -> User @activity(member.updated)
+edge CreatedTeam: User -> Team @activity(created)
+edge UpdatedTeam: User -> Team @activity(updated)
+edge ChangedTeamMembers: User -> Team @activity(team_member.updated)
+edge CreatedProject: User -> Project @activity(created)
+edge UpdatedProject: User -> Project @activity(updated)
+edge ChangedProjectStatus: User -> Project @activity(status)
+edge ChangedProjectHealth: User -> Project @activity(health)
+edge ChangedProjectMembers: User -> Project @activity(member)
+edge CreatedMilestone: User -> Milestone @activity(created)
+edge UpdatedMilestone: User -> Milestone @activity(updated)
+edge CreatedIssue: User -> Issue @activity(created)
+edge UpdatedIssue: User -> Issue @activity(updated)
+edge ChangedStatus: User -> Issue @activity(status)
+edge ChangedPriority: User -> Issue @activity(priority)
+edge Assigned: User -> Issue @activity(assignee_id)
+edge Estimated: User -> Issue @activity(estimate)
+edge Retitled: User -> Issue @activity(title)
+edge MovedToProject: User -> Issue @activity(project_id)
+edge Relabeled: User -> Issue @activity(label_ids)
+edge Rescheduled: User -> Issue @activity(due_date)
+edge Linked: User -> Issue @activity(relation.created)
+edge CreatedTask: User -> Task @activity(created)
+edge UpdatedTask: User -> Task @activity(updated)
+edge ChangedTaskStatus: User -> Task @activity(status)
+edge ReassignedTask: User -> Task @activity(assignee_id)
+edge EstimatedTask: User -> Task @activity(estimate)
+edge Commented: User -> Comment @activity(created)
+edge EditedComment: User -> Comment @activity(updated)
+edge CreatedLabel: User -> Label @activity(created)
+edge CreatedView: User -> View @activity(created)
+edge UpdatedView: User -> View @activity(updated)
+edge Uploaded: User -> Attachment @activity(created)
+edge CreatedArtifact: User -> Artifact @activity(created)
+
+// ── Activity nodes: the event log as a graph ───────────────────────────────
+
+edge PerformedBy: Activity -> User @via(actor) @card(0..1)
+edge ActivityOnWorkspace: Activity -> Workspace @activity_target
+edge ActivityOnTeam: Activity -> Team @activity_target
+edge ActivityOnProject: Activity -> Project @activity_target
+edge ActivityOnMilestone: Activity -> Milestone @activity_target
+edge ActivityOnIteration: Activity -> Iteration @activity_target
+edge ActivityOnIssue: Activity -> Issue @activity_target
+edge ActivityOnTask: Activity -> Task @activity_target
+edge ActivityOnComment: Activity -> Comment @activity_target
+edge ActivityOnLabel: Activity -> Label @activity_target
+edge ActivityOnView: Activity -> View @activity_target
+edge ActivityOnAttachment: Activity -> Attachment @activity_target
+edge ActivityOnArtifact: Activity -> Artifact @activity_target
+edge ActivityOnUser: Activity -> User @activity_target
+edge NextActivity: Activity -> Activity @derived(timeline) @card(0..1)
+
+// ── References found in text (context-svc reads titles, descriptions, bodies) ──
+
+edge IssueMentionsIssue: Issue -> Issue @derived(refs)
+edge IssueMentionsUser: Issue -> User @derived(refs)
+edge TaskMentionsIssue: Task -> Issue @derived(refs)
+edge TaskMentionsUser: Task -> User @derived(refs)
+edge CommentMentionsIssue: Comment -> Issue @derived(refs)
+edge CommentMentionsUser: Comment -> User @derived(refs)
+edge CommentMentionsProject: Comment -> Project @derived(refs)

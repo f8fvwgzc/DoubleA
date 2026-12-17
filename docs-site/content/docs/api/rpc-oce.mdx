@@ -1,0 +1,1608 @@
+---
+title: oce-svc JSON-RPC
+description: "Every JSON-RPC method of oce-svc (:8102), the agent runtime: agents, agent proposals, harness and skills, runs, models and system status, plus its REST routes."
+status: built
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/features/rpc.py" />
+  <Src path="services/oce-svc/app/features/registry.py" />
+  <Src path="services/oce-svc/app/features/proposals.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/features/stream.py" />
+  <Src path="services/oce-svc/app/features/mcp.py" />
+  <Src path="services/oce-svc/app/features/model_sync.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="services/oce-svc/app/utils/occ_sync.py" />
+  <Src path="services/oce-svc/app/utils/openai_text.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/oce-svc/docs/api.md" />
+  <Src path="services/oce-svc/docs/oce.md" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="specs/oce-svc.md" />
+  <Src path="specs/agent-runs.md" />
+</Sources>
+
+This page lists every JSON-RPC method of oce-svc: who calls it, what it checks, and what it returns.
+oce-svc is the agent runtime. It listens on port 8102 and answers JSON-RPC 2.0 on `POST /rpc`.
+Only work-svc calls it. It has <Fact k="rpc.oce-svc" /> methods today, all in the code.
+
+<Callout type="info" title="Off by default">
+With `NON_AGENTIC=TRUE`, every `POST /rpc` call is refused with `-32003`. A missing `NON_AGENTIC` counts as `TRUE`.
+oce-svc then also skips its seeds and starts no run workers.
+</Callout>
+
+## Who calls it
+
+```mermaid
+flowchart LR
+  B["Browser"] -->|"REST /api/v1/agentic/*"| W["<b>work-svc</b><br/>FastAPI · :8100"]
+  W -->|"JSON-RPC /rpc"| O["<b>oce-svc</b><br/>agent runtime · :8102"]
+  W -->|"SSE run events, relayed"| O
+  X["Codex sandbox<br/>one container per run"] -->|"POST /mcp, bridge key"| O
+  O -->|"secrets.*, agent tools with run token"| W
+  O -->|"context.issue · search · neighbors"| C["<b>context-svc</b><br/>:8101"]
+  O -.->|"chat · plan runs"| G["OpenClaw Enterprise<br/>R90 · one Agent per agent · via OCC"]
+  O -->|"prompt enhancer"| AI["OpenAI"]
+  O --- S[("Postgres schema oce<br/>Redis")]
+```
+
+1. **work-svc** is the only JSON-RPC caller. It runs its own Cedar checks first (`agent.use`, `agent.manage`, …),
+   then calls oce-svc. It turns an oce-svc error into HTTP (`oce-svc: <message>`): `-32602` and `-32012` → 400,
+   `-32003` → 403, `-32004` → 404, `-32009` → 409, `-32013` → 503, anything else → 502. oce-svc unreachable → 503.
+2. **work-svc** also relays the run event stream (`GET /v1/runs/{run_id}/events`) to the browser.
+3. **Codex**, inside the per-run sandbox, calls `/mcp` for its tools. It never gets the run token.
+
+oce-svc calls out: work-svc `secrets.openai_key` (model router), `agents.home` (the reconcile, R90) and the agent
+tools with the run token; context-svc `context.issue` (context pack), `context.search` and `context.neighbors` (the
+knowledge tools, R90); and OpenAI directly for the prompt enhancer. Chat and plan runs go to OpenClaw Enterprise
+(R88) through its control plane OCC: each run chats with **its agent's own OCE Agent** (R90). `agents.upsert`,
+`agents.disable`, `models.sync` and a reconcile loop keep OCC in line with the agents and the OpenAI settings. Not
+yet run live (no OpenAI credits at the check). See [Runs](/en/docs/agents/runs).
+
+## Guards and params
+
+<Steps>
+<Step>
+
+### NON_AGENTIC
+
+`POST /rpc` first checks the flag. When it is on, the answer is HTTP 200 with
+`{"jsonrpc": "2.0", "id": null, "error": {"code": -32003, "message": "agentic features are disabled (NON_AGENTIC=TRUE)"}}`.
+
+</Step>
+<Step>
+
+### Service token
+
+When `SERVICE_RPC_TOKEN` is set, the `x-service-token` header must match. Otherwise: `-32003 "service token required"`.
+
+</Step>
+<Step>
+
+### Params
+
+`params` must be an object.
+
+- `runs.start` takes one pydantic model, so its params are flat and validated. A bad value gives `-32602 "Invalid params"` with the pydantic errors in `data`.
+- `agents.upsert`, `skills.upsert` and `harness.upsert` validate their one dict param the same way.
+- Other methods take keyword arguments. An unknown key gives `-32602`. A missing required key gives `-32603`.
+- Plain params are not type-checked. `action` and `decision` are not checked here: work-svc validates its request bodies first.
+  A malformed UUID string gives `-32603`.
+
+</Step>
+</Steps>
+
+## REST routes
+
+<Status value="built" /> Besides `/rpc`, oce-svc has these routes.
+
+| Route | What | Guard |
+|---|---|---|
+| `POST /rpc` | JSON-RPC 2.0, one call or a batch | NON_AGENTIC, then service token |
+| `GET /rpc/methods` | `{"methods": [...]}`, sorted names | none |
+| `GET /v1/runs/{run_id}/events?since=N` | Server-sent events of one run, resumable | NON_AGENTIC or bad service token: 403. Unknown run: 404 |
+| `POST /mcp` | MCP (streamable HTTP, JSON answers): the tool bridge for Codex runs | NON_AGENTIC: 403. Unknown or expired bridge key: 401 |
+| `GET /mcp`, `DELETE /mcp` | 405 (no server stream) and 204 | none |
+| `GET /healthz` | `{"ok": true, "non_agentic": false}` | none |
+
+The event stream starts with `retry: 2000`. Each frame carries `id: <seq>`, `event: <type>` and `data: <json>`.
+`Last-Event-ID` wins over `?since=`, so a dropped connection resumes with no gap and no duplicate.
+A `: ping` comment goes out after 15 s of silence. The stream ends after `run.finished`. Event types: [Runs](/en/docs/agents/runs).
+
+```text title="GET /v1/runs/0193…a01/events?since=2 (a Codex code run)"
+retry: 2000
+
+id: 3
+event: delta
+data: {"text": "Added the role picker. ", "item_id": "msg_1"}
+
+id: 4
+event: run.finished
+data: {"status": "succeeded", "error": null, "output": "Added the role picker. All tests pass.", "result": {"git": {…}}}
+```
+
+<Callout type="warn" title="Doc and code differ">
+`services/oce-svc/docs/api.md` says every route refuses when `NON_AGENTIC=TRUE`. In the code, `GET /healthz`,
+`GET /rpc/methods`, `GET /mcp` and `DELETE /mcp` have no guard. They return no agent data.
+</Callout>
+
+## Error codes
+
+| Code | Meaning | Examples |
+|---|---|---|
+| `-32003` | Forbidden | NON_AGENTIC on, wrong service token. |
+| `-32004` | Not found | `agent 'x' not found`, `harness 'x' not found`, `run not found`, `approval not found`, `proposal not found`. |
+| `-32009` | Conflict | `run id already used`, `run is succeeded`, `run has not started yet`, `approval is decided`, `proposal is already accepted`, `agent 'x' belongs to another workspace`. |
+| `-32010` | Lost lease | No oce-svc instance is running this run, so a control message has no listener. |
+| `-32012` | Not configured | The workspace has no OpenAI connection, or no model is enabled (R59). |
+| `-32013` | Try again | work-svc did not answer `secrets.openai_key`; `models.sync` could not record the change; OpenClaw Enterprise did not take a new or re-enabled agent in `agents.upsert` (R90: nothing is saved); OpenAI refused or did not answer the prompt enhancer. The message says which. work-svc answers 503. |
+| `-32602` | Invalid params | Validation errors, unknown params, `chat runs need input.message`, `empty message`. |
+| `-32603` | Internal error | A bad UUID, a missing param, or any other exception. |
+| `-32601` | Method not found | Unknown method name. |
+
+## All methods
+
+<RpcTable service="oce-svc" />
+
+In the examples below, `0193…` stands for a full UUID. Rows come back with every column; UUIDs and times are strings.
+
+## Agents
+
+<Status value="built" /> The agent registry: profiles with versioned prompts (R23, R36). Agent keys are unique over
+all workspaces; work-svc links an agent to a workspace through its `users` row (`kind = agent`), and since R90 the
+registry row holds that home `workspace_id` too, with the agent's own `model` and `effort`. Every active agent is
+also one Agent in OpenClaw Enterprise, named by its key.
+
+No agent is built in (R89): oce-svc seeds none, so `agents.list` returns `[]` until someone creates one with
+`agents.upsert`. The keys in the examples on this page (`planner`, `coder`, `assistant`) are agents that someone created.
+
+### `agents.list`
+
+All agents, sorted by key, without their prompts. With `workspace_id`, only the agents whose home is that workspace.
+
+- **Caller:** work-svc `features/agent_pick.py`, when a route gets no `agent_key` and must pick an agent (R89), and the route that names the agent that may design agents (R90). The agent list in the UI comes from work-svc's own `users` table.
+- `model` and `effort` are the agent's own; `null` means the workspace default.
+
+<RpcParams service="oce-svc" method="agents.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "agents.list", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": [
+    {
+      "key": "coder",
+      "name": "Coder",
+      "description": "Does a task in the repository and opens a pull request.",
+      "kind": "custom",
+      "status": "active",
+      "harness_key": "code-sandboxed",
+      "skills": ["code-review"],
+      "prompt_version": 1,
+      "can_propose_agents": false,
+      "workspace_id": "0193…e01",
+      "model": null,
+      "effort": null,
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    },
+    {
+      "key": "planner",
+      "name": "Planner",
+      "description": "Proposes tasks for an issue.",
+      "kind": "custom",
+      "status": "active",
+      "harness_key": "plan-safe",
+      "skills": ["task-breakdown", "estimation"],
+      "prompt_version": 1,
+      "can_propose_agents": false,
+      "workspace_id": "0193…e01",
+      "model": "gpt-5.6-terra",
+      "effort": "high",
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+### `agents.get`
+
+One agent with its current prompt version.
+
+- **Caller:** work-svc `GET /api/v1/agentic/agents/{key}` (the edit form) and `features/codex_threads.py`.
+- `prompt` holds `version`, `profile` (the structured layer 2), `body` (rendered markdown) and `hash` (sha256 of the body).
+
+<RpcParams service="oce-svc" method="agents.get" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 2, "method": "agents.get", "params": {"key": "planner"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "key": "planner",
+    "name": "Planner",
+    "description": "Proposes tasks for an issue.",
+    "kind": "custom",
+    "status": "active",
+    "harness_key": "plan-safe",
+    "skills": ["task-breakdown", "estimation"],
+    "prompt_version": 1,
+    "can_propose_agents": false,
+    "workspace_id": "0193…e01",
+    "model": "gpt-5.6-terra",
+    "effort": "high",
+    "created_at": "2026-12-16T14:30:00Z",
+    "updated_at": "2026-12-16T14:30:00Z",
+    "prompt": {
+      "version": 1,
+      "profile": {"role": "You plan software work for a project team.", "goals": ["Small, testable tasks"]},
+      "body": "# You are Planner\n\nYou plan software work for a project team.\n\n## Goals\n- Small, testable tasks",
+      "hash": "9b1f…"
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "agent 'planner' not found"`.
+
+### `agents.upsert`
+
+Creates or updates an agent, in the registry and in OpenClaw Enterprise (R90). A changed prompt text makes a new
+prompt version; runs keep the version they started with.
+
+- **Caller:** work-svc `PUT /api/v1/agentic/agents`, and accepting an agent proposal. work-svc reserves the `users`
+  row and the memberships first and calls this as its **last** step before the commit; if it fails, work-svc rolls
+  back. `created_by` is the person's user id. `workspace_id` is the agent's home workspace. `new: true` is sent
+  when work-svc has just made the agent's `users` row; the param is left out otherwise (default `false`).
+- After the registry write, oce-svc makes or updates the agent's own Agent in OpenClaw Enterprise: one Configuration
+  and one Agent named by the key, in the Namespace `dw-<workspace id>`. A new Agent is left **stopped**; a run
+  deploys it. It waits up to 90 s for this.
+- **A new agent is all or nothing.** For an agent that was not active before: OpenAI not set up → `-32012`;
+  OpenClaw Enterprise down, busy or refusing → `-32013` `<why>: the agent was not created` (`…was not enabled
+  again` for a disabled agent), and the registry is put back as it was. work-svc shows this sentence as its 503
+  text, so it must read well alone. `<why>` is the whole sync's error, or what OCC said for this one agent: an
+  agent that OCC refuses does not stop the sync of the workspace's other agents.
+- **`new: true` takes nothing over from a leftover row.** A create that failed in work-svc after this call can
+  leave a registry row that no agent has. With `new: true`, a field that is not sent gets its default
+  (`can_propose_agents` false, the workspace's default model and effort), not the leftover's value. A leftover of
+  another workspace that is not active moves to the caller, and its old prompt versions are deleted. An **active**
+  row of another workspace is always `-32009`.
+- **Two saves of one agent at once run one after the other** (a row lock). The second reads what the first saved
+  and makes the next prompt version.
+- **An edit always stays saved.** When OpenClaw Enterprise cannot be reached, the answer has `oce.synced: false`
+  and a `reason`; the reconcile loop finishes it. A prompt or skill edit changes nothing in OpenClaw Enterprise: the
+  prompt travels with each chat request.
+- A field that is not sent keeps the stored value (`model`, `effort`, `can_propose_agents`). `model` / `effort` sent
+  as `null` mean the workspace default.
+- The prompt body comes from `profile`; without one, `instructions` (or `description`, or `You are <name>.`) becomes the role.
+- A new version is written only when the body hash changes. Every save sets `status` back to `active`.
+
+<RpcParams service="oce-svc" method="agents.upsert" />
+
+Fields of `agent`:
+
+<TypeTable
+  type={{
+    key: { type: 'string', description: 'Kebab-case, 2-80 chars, starts with a letter. Same as work-svc users.agent_key.', required: true },
+    name: { type: 'string', description: '1-200 chars.', required: true },
+    description: { type: 'string', default: '""' },
+    harness_key: { type: 'string', description: 'Must exist, else -32004.', default: '"chat-safe"' },
+    skills: { type: 'string[]', default: '[]' },
+    profile: { type: 'object | null', description: 'Layer 2: role, goals, do, dont, output_format, examples.', default: 'null' },
+    instructions: { type: 'string | null', description: 'Plain text used as the role when there is no profile.', default: 'null' },
+    kind: { type: '"custom" | "system"', default: '"custom"' },
+    model: { type: 'string | null', description: "The agent's own model (R90). Must be enabled in the workspace when it is new or changed, else -32602. null = the workspace default.", default: 'keeps the stored value' },
+    effort: { type: '"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null', description: "The agent's own reasoning effort. Must be one the model allows. null = the model's default.", default: 'keeps the stored value' },
+    can_propose_agents: { type: 'boolean | null', description: '"May design new agents": gives the agent the agents_propose tool (R32). work-svc sends it only for a workspace admin. null keeps the stored value.', default: 'keeps the stored value (false for a new agent)' },
+  }}
+/>
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "agents.upsert",
+  "params": {
+    "agent": {
+      "key": "qa-bot",
+      "name": "QA bot",
+      "description": "Checks pull requests.",
+      "harness_key": "chat-safe",
+      "skills": ["code-review"],
+      "instructions": "You review pull requests.",
+      "model": "gpt-5.6-terra",
+      "effort": "medium"
+    },
+    "workspace_id": "0193…e01",
+    "created_by": "0193…f03",
+    "new": true
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests.",
+    "kind": "custom",
+    "status": "active",
+    "harness_key": "chat-safe",
+    "skills": ["code-review"],
+    "prompt_version": 1,
+    "can_propose_agents": false,
+    "workspace_id": "0193…e01",
+    "model": "gpt-5.6-terra",
+    "effort": "medium",
+    "created_at": "2026-12-17T10:02:11Z",
+    "updated_at": "2026-12-17T10:02:11Z",
+    "prompt": {
+      "version": 1,
+      "profile": {"role": "You review pull requests."},
+      "body": "# You are QA bot\n\nYou review pull requests.",
+      "hash": "4c2e…"
+    },
+    "oce": {
+      "state": "stopped",
+      "synced": true,
+      "agent_id": "agt_…",
+      "namespace_id": "ns_…",
+      "reason": null
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+`oce` in the result:
+
+| Field | Meaning |
+|---|---|
+| `state` | `absent`, `stopped`, `deploying`, `running` or `failed`: the agent's Agent in OpenClaw Enterprise |
+| `synced` | `true`: OpenClaw Enterprise has today's values. `false`: saved in DoubleA only, repaired later |
+| `agent_id`, `namespace_id` | the OCC ids, or `null` |
+| `reason` | why it is not synced, in words, or `null` |
+
+**Errors:** `-32602 "Invalid params"` with pydantic errors in `data`, a `workspace_id` that is not a uuid,
+`new must be true or false`, or a model or effort that is not enabled; `-32004 "harness 'x' not found"`; `-32009`
+`the agent key 'x' is used in another workspace: choose another key`; `-32012` OpenAI is not set up (new agent);
+`-32013 "<why>: the agent was not created"` (new agent) or `"<why>: the agent was not enabled again"` (a disabled
+agent). Examples of `<why>`: `OpenClaw Enterprise is still working on this workspace`,
+`the old Agent 'qa-bot' is still being removed from OpenClaw Enterprise: try again in a minute`.
+
+### `agents.disable`
+
+Marks an agent `disabled` and takes its Agent out of OpenClaw Enterprise (R90). `runs.start` refuses it from then on.
+
+- **Caller:** work-svc `DELETE /api/v1/agentic/agents/{key}`, which sets `users.is_active = false` first and commits after this call. work-svc refuses the reserved key `orchestrator` (409). It is also the undo when a create fails after `agents.upsert`. When oce-svc is not reachable, or answers `-32004` (no row for the key), work-svc still commits the disable; the reconcile loop then sets the row `disabled` here and removes the Agent.
+- It never fails because of OpenClaw Enterprise. `oce.removed` is `false`, with a `reason`, when OpenClaw Enterprise is down or a run still uses the Agent; the reconcile loop removes it later.
+
+<RpcParams service="oce-svc" method="agents.disable" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 4, "method": "agents.disable", "params": {"key": "qa-bot", "workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests.",
+    "kind": "custom",
+    "status": "disabled",
+    "harness_key": "chat-safe",
+    "skills": ["code-review"],
+    "prompt_version": 1,
+    "can_propose_agents": false,
+    "workspace_id": "0193…e01",
+    "model": "gpt-5.6-terra",
+    "effort": "medium",
+    "created_at": "2026-12-17T10:02:11Z",
+    "updated_at": "2026-12-17T10:15:40Z",
+    "oce": {"removed": true, "reason": null}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "agent 'qa-bot' not found"`; `-32009` the agent belongs to another workspace; `-32602` a `workspace_id` that is not a uuid.
+
+### `agents.prompt_versions`
+
+Every prompt version of an agent, newest first. An unknown key gives an empty list.
+
+- **Caller:** none in work-svc today.
+
+<RpcParams service="oce-svc" method="agents.prompt_versions" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 5, "method": "agents.prompt_versions", "params": {"key": "qa-bot"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": [
+    {
+      "id": "0193…b21",
+      "agent_key": "qa-bot",
+      "version": 1,
+      "profile": {"role": "You review pull requests."},
+      "body": "# You are QA bot\n\nYou review pull requests.",
+      "hash": "4c2e…",
+      "created_by": "0193…f03",
+      "created_at": "2026-12-17T10:02:11Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+### `agents.enhance_prompt`
+
+Turns a rough description into a structured profile, and shows the diff against the current version. Nothing is saved.
+
+- **Caller:** work-svc `POST /api/v1/agentic/agents/enhance-prompt` (`agent.manage`, or `agent.create` on a team the person owns).
+- It picks the workspace's default enabled model (R59), then makes **one direct call to OpenAI** (`POST {base_url}/responses`) with the workspace's key. It uses no OpenClaw Enterprise Agent (R90), so it works in a workspace with no agents. The call is capped at 100 s. Without `workspace_id` it uses the `.env` fallback key.
+- When OpenAI refuses or does not answer, it raises `-32013` with the reason (no credits, a wrong key, a rate limit, "OpenAI is not reachable right now: try again", "OpenAI did not answer in time: try again"), and work-svc answers 503.
+- With `key`, the agent's current profile is the base and `diff` is a unified diff from `current` to `proposed`.
+- `key` in the result is `null` when the model's key is not valid kebab-case.
+
+<RpcParams service="oce-svc" method="agents.enhance_prompt" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "method": "agents.enhance_prompt",
+  "params": {"description": "a QA agent that checks PRs", "workspace_id": "0193…e01"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": {
+    "key": "qa-agent",
+    "name": "QA agent",
+    "description": "Reviews pull requests for bugs.",
+    "profile": {
+      "role": "You review pull requests for one team.",
+      "goals": ["Find bugs before style"],
+      "do": ["Quote the line you mean"],
+      "dont": ["Approve without reading the diff"],
+      "output_format": "A short list of findings."
+    },
+    "skills": ["code-review"],
+    "harness": "chat-safe",
+    "body": "# You are QA agent\n\nYou review pull requests for one team.\n\n## Goals\n- Find bugs before style",
+    "diff": "--- current\n+++ proposed\n@@ -0,0 +1,5 @@\n+# You are QA agent\n"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32012` (OpenAI not configured, or no model enabled); `-32013` (OpenAI refused or did not answer, or `the model did not return a usable profile: try again`).
+
+## Agent proposals
+
+<Status value="built" /> An agent designs agents; a person accepts them (R32). Proposals are created only by the
+`agents_propose` tool during a run, never over RPC, and only an agent saved with `can_propose_agents` gets that tool.
+The work-svc routes that call these methods are new.
+
+A model wrote the proposal, so it is checked when the tool makes it and again in every answer of the three methods
+below: only the profile fields, each in its own shape; only skills that exist; only a harness an agent may propose
+(`chat-safe`, `plan-safe`, `code-sandboxed`, else `chat-safe`). `body` is `""` when the profile cannot be rendered.
+So one odd row never breaks the list, and it can still be rejected or accepted. The tool itself refuses an unknown
+skill with `-32602` and the list of the skills that exist ([Tools](/en/docs/agents/tools#the-tools)).
+
+<Callout type="info" title="Who may propose (R90)">
+No agent is built in (R89). A workspace admin ticks "May design new agents" on any agent; work-svc then sends
+`can_propose_agents: true` in `agents.upsert`. The key `orchestrator` stays reserved and cannot be proposed. In the
+examples below, `orchestrator` is only the key of the agent that made the proposal, from before R89.
+</Callout>
+
+### `agent_proposals.list`
+
+Proposals of one workspace, newest first. Each has `body`, the rendered profile.
+
+- **Caller:** work-svc `GET /api/v1/agentic/agent-proposals?status=pending` (Cedar `agent.use`).
+- `status` defaults to `pending`. `null` returns every status.
+
+<RpcParams service="oce-svc" method="agent_proposals.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "agent_proposals.list",
+  "params": {"workspace_id": "0193…e01", "status": "pending"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": [
+    {
+      "id": "0193…b55",
+      "workspace_id": "0193…e01",
+      "run_id": "0193…a01",
+      "proposed_by": "orchestrator",
+      "key": "qa-bot",
+      "name": "QA bot",
+      "description": "Checks pull requests for project Web app.",
+      "profile": {"role": "You review pull requests."},
+      "skills": ["code-review"],
+      "harness_key": "chat-safe",
+      "team_ids": ["0193…d11"],
+      "project_ids": [],
+      "status": "pending",
+      "decided_by": null,
+      "created_at": "2026-12-17T10:00:02Z",
+      "decided_at": null,
+      "body": "# You are QA bot\n\nYou review pull requests."
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` for a malformed `workspace_id`.
+
+### `agent_proposals.get`
+
+One proposal.
+
+- **Caller:** work-svc accept and reject routes. work-svc then checks that the proposal is in the caller's workspace,
+  and that the person may create agents on each of its teams.
+
+<RpcParams service="oce-svc" method="agent_proposals.get" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 8, "method": "agent_proposals.get", "params": {"proposal_id": "0193…b55"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "result": {
+    "id": "0193…b55",
+    "workspace_id": "0193…e01",
+    "run_id": "0193…a01",
+    "proposed_by": "orchestrator",
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests for project Web app.",
+    "profile": {"role": "You review pull requests."},
+    "skills": ["code-review"],
+    "harness_key": "chat-safe",
+    "team_ids": ["0193…d11"],
+    "project_ids": [],
+    "status": "pending",
+    "decided_by": null,
+    "created_at": "2026-12-17T10:00:02Z",
+    "decided_at": null,
+    "body": "# You are QA bot\n\nYou review pull requests."
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "proposal not found"`.
+
+### `agent_proposals.decide`
+
+Marks a pending proposal `accepted` or `rejected`. It does not create the agent.
+
+- **Caller:** work-svc `POST /api/v1/agentic/agent-proposals/{id}/accept` (after it created the agent through the normal
+  flow, `agents.upsert` first) and `…/reject`. `by` is the person's user id.
+
+<RpcParams service="oce-svc" method="agent_proposals.decide" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "method": "agent_proposals.decide",
+  "params": {"proposal_id": "0193…b55", "decision": "accepted", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "result": {
+    "id": "0193…b55",
+    "workspace_id": "0193…e01",
+    "run_id": "0193…a01",
+    "proposed_by": "orchestrator",
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests for project Web app.",
+    "profile": {"role": "You review pull requests."},
+    "skills": ["code-review"],
+    "harness_key": "chat-safe",
+    "team_ids": ["0193…d11"],
+    "project_ids": [],
+    "status": "accepted",
+    "decided_by": "0193…f03",
+    "created_at": "2026-12-17T10:00:02Z",
+    "decided_at": "2026-12-17T10:04:30Z",
+    "body": "# You are QA bot\n\nYou review pull requests."
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "proposal not found"`; `-32009 "proposal is already accepted"` (or `rejected`).
+
+## Harness and skills
+
+<Status value="built" /> Harness profiles say how a run executes (runner, model, sandbox, approvals, limits).
+Skills are SKILL.md bodies added to the prompt (layer 3). Seeds: harness `chat-safe`, `plan-safe`, `code-sandboxed`;
+skills `task-breakdown`, `estimation`, `code-review`, `agent-design`.
+
+### `harness.list`
+
+All harness profiles, sorted by key.
+
+- **Caller:** work-svc, to learn each agent's runner: `features/agent_pick.py` (which agent runs when no key is sent, R89) and `features/codex_threads.py` (is the assignee a code agent).
+
+<RpcParams service="oce-svc" method="harness.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 10, "method": "harness.list", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": [
+    {
+      "key": "chat-safe",
+      "description": "Chat and Q&A through OpenClaw Enterprise. Tools: only what Cedar allows.",
+      "runner": "oce",
+      "model": "openai/gpt-5.6-terra",
+      "reasoning_effort": "medium",
+      "sandbox": "read-only",
+      "approval": "every-write",
+      "network": "off",
+      "output": "text",
+      "max_output_tokens": 2000,
+      "timeout_s": 300,
+      "max_tool_calls": 20,
+      "max_concurrent": 4,
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+### `harness.upsert`
+
+Creates or replaces a harness profile.
+
+- **Caller:** none in work-svc today.
+- Every field is written. A field left out goes back to its default, so send the whole profile.
+- `model` and `reasoning_effort` are what the profile asks for. The model router uses them only if the workspace admin enabled them (R59).
+
+<RpcParams service="oce-svc" method="harness.upsert" />
+
+Fields of `harness`:
+
+<TypeTable
+  type={{
+    key: { type: 'string', description: 'Kebab-case, 2-80 chars.', required: true },
+    runner: { type: '"oce" | "codex"', description: '"oce": OpenClaw Enterprise (R88), through OCC.', required: true },
+    description: { type: 'string', default: '""' },
+    model: { type: 'string', default: '"openai/gpt-5.6-terra"' },
+    reasoning_effort: { type: '"minimal" | "low" | "medium" | "high" | "xhigh" | "max"', default: '"medium"' },
+    sandbox: { type: '"read-only" | "workspace-write"', description: 'Codex sandbox mode.', default: '"read-only"' },
+    approval: { type: '"every-write" | "on-request" | "never"', default: '"every-write"' },
+    network: { type: '"off" | "on"', description: 'Network for sandbox commands.', default: '"off"' },
+    output: { type: '"text" | "json"', default: '"text"' },
+    max_output_tokens: { type: 'integer', description: '100 to 64000.', default: '2000' },
+    timeout_s: { type: 'integer', description: '10 to 7200. The whole run.', default: '600' },
+    max_tool_calls: { type: 'integer', description: '0 to 500.', default: '20' },
+    max_concurrent: { type: 'integer', description: '1 to 50, per agent per workspace.', default: '2' },
+  }}
+/>
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "harness.upsert",
+  "params": {
+    "harness": {
+      "key": "code-net",
+      "runner": "codex",
+      "sandbox": "workspace-write",
+      "network": "on",
+      "timeout_s": 1800,
+      "max_concurrent": 1
+    }
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "result": {
+    "key": "code-net",
+    "description": "",
+    "runner": "codex",
+    "model": "openai/gpt-5.6-terra",
+    "reasoning_effort": "medium",
+    "sandbox": "workspace-write",
+    "approval": "every-write",
+    "network": "on",
+    "output": "text",
+    "max_output_tokens": 2000,
+    "timeout_s": 1800,
+    "max_tool_calls": 20,
+    "max_concurrent": 1,
+    "created_at": "2026-12-17T10:20:00Z",
+    "updated_at": "2026-12-17T10:20:00Z"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32602 "Invalid params"` with pydantic errors in `data`.
+
+### `skills.list`
+
+All skills, sorted by key.
+
+- **Caller:** work-svc `GET /api/v1/agentic/skills`.
+
+<RpcParams service="oce-svc" method="skills.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 12, "method": "skills.list", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "result": [
+    {
+      "key": "code-review",
+      "name": "Code review",
+      "description": "Review a change for bugs first, style last.",
+      "body": "Look for wrong behaviour, missing checks, unsafe input and missing tests. Quote file:line. …",
+      "version": 1,
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+### `skills.upsert`
+
+Creates or updates a skill. `version` goes up by one when the name, description or body changed; a new skill starts at 1.
+
+- **Caller:** work-svc `PUT /api/v1/agentic/skills`.
+- Fields of `skill`: `key` (kebab-case) and `name` are required; `description` and `body` default to `""`.
+
+<RpcParams service="oce-svc" method="skills.upsert" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "method": "skills.upsert",
+  "params": {"skill": {"key": "release-notes", "name": "Release notes", "body": "Group changes by area."}}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "result": {
+    "key": "release-notes",
+    "name": "Release notes",
+    "description": "",
+    "body": "Group changes by area.",
+    "version": 1,
+    "created_at": "2026-12-17T10:25:00Z",
+    "updated_at": "2026-12-17T10:25:00Z"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32602 "Invalid params"` with pydantic errors in `data`.
+
+### `skills.delete`
+
+Deletes a skill and takes it off every agent. Runs that already started keep what they loaded.
+
+- **Caller:** work-svc `DELETE /api/v1/agentic/skills/{key}` (`agent.manage`).
+
+<RpcParams service="oce-svc" method="skills.delete" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 25, "method": "skills.delete", "params": {"key": "release-notes"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 25, "result": {"key": "release-notes", "deleted": true}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "skill 'release-notes' not found"`.
+
+## Runs
+
+<Status value="built" /> Every agent call is a run (R35, R55). The work-svc routes that call these methods are new and
+have no tests yet; an end-to-end run with a real OpenAI key has not been done (plan U5).
+Lifecycle and events: [Runs](/en/docs/agents/runs). Stop, pause, resume and messages: [Live control](/en/docs/agents/live-control).
+Every `oce` run (chat, propose, plan) chats with the workspace's OpenClaw Enterprise Agent for its model and effort (R88).
+Codex code runs are unchanged.
+
+### `runs.start`
+
+Queues a run and returns at once.
+
+- **Caller:** work-svc `POST /api/v1/agentic/runs`, and the older entry points (propose tasks, execute a task, chat).
+  work-svc first checks Cedar, mints `run_id` and the run token, and gets the agent's `rules` from Cedar.
+- Checks, in order:
+  1. A `chat` run needs `input.message`, else `-32602`.
+  2. The agent must exist and be `active`, else `-32004`. It must belong to `workspace_id`, else `-32009` (R90).
+     An agent saved before R90 has no workspace yet: `-32009`, "save the agent again".
+  3. Harness: `harness_key`, else `code-sandboxed` for code runs, else the agent's. Unknown: `-32004`.
+  4. A `code` run needs a `codex` harness, else `-32602`. Other kinds on a `codex` harness switch to `chat-safe` (chat) or `plan-safe`.
+  5. A used `run_id` gives `-32009`.
+  6. The workspace needs an OpenAI connection and an enabled model, else `-32012`. This is checked now, not in the queue.
+- Then the run row is written as `queued`, the run token goes to Redis (30 min TTL), event `run.queued` is emitted and a worker picks it up when a slot is free.
+- On an `oce` harness the model and effort are the agent's own (R90): `input.model` and `input.effort` are only reported in `run.started`. On Codex they are used when enabled.
+- `input` keys used: `message`, `model`, `effort`, `title`, `description`, `issue`. `trigger` keys: `by`, `issue_id`,
+  `issue_identifier`, `project_id`, `task_id`, `conversation`, `repository_id`.
+
+<RpcParams service="oce-svc" method="runs.start" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "method": "runs.start",
+  "params": {
+    "run_id": "0193…a01",
+    "workspace_id": "0193…e01",
+    "agent_key": "assistant",
+    "agent_user_id": "0193…f09",
+    "kind": "chat",
+    "input": {"message": "What blocks ENG-12?"},
+    "trigger": {"by": "0193…f03", "issue_id": "0193…c42", "issue_identifier": "ENG-12", "conversation": "0193…f03:c1"},
+    "rules": {
+      "principal": "0193…f09",
+      "scope": {"type": "DoubleA::Workspace", "id": "0193…e01"},
+      "tools_allow": ["context_read"],
+      "tools_deny": ["fs_read", "web_search", "web_fetch", "fs_write", "fs_move", "fs_delete", "apply_patch", "exec", "shell", "spawn"],
+      "actions": ["comment.create", "issue.read", "project.read"]
+    },
+    "run_token": "eyJhbGciOiJIUzI1NiJ9.…"
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "result": {"run_id": "0193…a01", "number": 12, "status": "queued", "runner": "oce"}
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32602` (validation, chat without message, code on a non-codex harness), `-32004` (agent or harness),
+`-32009 "run id already used"`, `"agent 'x' belongs to another workspace"` or
+`"agent 'x' has no workspace yet: save the agent again"`, `-32012 "OpenAI is not configured: configure OpenAI in Organization settings"` or
+`"no model is enabled: enable one in Organization settings → OpenAI"`.
+
+### `runs.get`
+
+One run with its pending approvals.
+
+- **Caller:** work-svc `GET /api/v1/agentic/runs/{id}`, and every run control route (to check the workspace, the issue and who started it).
+- Status is one of `queued`, `running`, `waiting`, `paused`, `succeeded`, `failed`, `canceled`.
+
+<RpcParams service="oce-svc" method="runs.get" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 15, "method": "runs.get", "params": {"run_id": "0193…a02"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "result": {
+    "id": "0193…a02",
+    "number": 12,
+    "workspace_id": "0193…e01",
+    "agent_key": "coder",
+    "agent_user_id": "0193…f0a",
+    "kind": "code",
+    "status": "waiting",
+    "trigger": {"by": "0193…f03", "issue_id": "0193…c42", "task_id": "0193…a40", "repository_id": "0193…b07"},
+    "input": {"title": "Fix login", "description": ""},
+    "rules": {"principal": "0193…f0a", "tools_allow": ["context_read", "fs_write", "exec"]},
+    "harness_key": "code-sandboxed",
+    "runner": "codex",
+    "prompt_version": 1,
+    "prompt_hash": "77d0…",
+    "model": "gpt-5.6-terra",
+    "effort": "medium",
+    "session_key": "ws:0193…e01:agent:coder:0193…a02",
+    "thread_id": "thr_…",
+    "output": "",
+    "result": {},
+    "error": null,
+    "owner": "build-host:4312",
+    "last_seq": 0,
+    "created_at": "2026-12-17T10:30:00Z",
+    "started_at": "2026-12-17T10:30:01Z",
+    "finished_at": null,
+    "approvals": [
+      {
+        "id": "0193…a77",
+        "run_id": "0193…a02",
+        "kind": "command",
+        "request": {"itemId": "c1", "turnId": "t1", "reason": null, "command": "npm test", "cwd": "/work/repo", "grantRoot": null},
+        "status": "pending",
+        "decision": null,
+        "decided_by": null,
+        "created_at": "2026-12-17T10:31:12Z",
+        "decided_at": null
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "run not found"`; `-32603` for a malformed `run_id`.
+
+### `runs.by_number`
+
+The same answer as `runs.get`, found by the run's public number inside one workspace (R79). People see
+"Run #12"; the run id stays internal.
+
+- **Caller:** work-svc `GET /api/v1/agentic/runs/by-number/{number}`: the live view drawer's `?run=12`.
+- Numbers count up per workspace from 1, are handed out in `runs.start` (counter row `oce.run_counters`, locked by
+  the upsert), and are never reused.
+
+<RpcParams service="oce-svc" method="runs.by_number" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "method": "runs.by_number", "params": {"workspace_id": "0193…e01", "number": 12}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "result": {"id": "0193…a02", "number": 12, "workspace_id": "0193…e01", "…": "as runs.get"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "run not found"` (no run with this number in this workspace).
+
+### `runs.list`
+
+Runs of one workspace, newest first. `output` is cut to 500 characters.
+
+- **Caller:** work-svc `GET /api/v1/agentic/runs?issue_id=&agent_key=&status=`. work-svc then keeps only runs whose issue the person may read.
+- `issue_id` matches `trigger.issue_id`. `limit` is capped at 200.
+
+<RpcParams service="oce-svc" method="runs.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "method": "runs.list",
+  "params": {"workspace_id": "0193…e01", "issue_id": "0193…c42", "limit": 20}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "result": [
+    {
+      "id": "0193…a01",
+      "workspace_id": "0193…e01",
+      "agent_key": "assistant",
+      "kind": "chat",
+      "status": "succeeded",
+      "trigger": {"by": "0193…f03", "issue_id": "0193…c42", "issue_identifier": "ENG-12"},
+      "runner": "oce",
+      "model": "gpt-5.6-terra",
+      "output": "ENG-12 waits on the API change in ENG-9.",
+      "error": null,
+      "created_at": "2026-12-17T10:00:00Z",
+      "finished_at": "2026-12-17T10:00:01Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+The example shows some columns only; each row has every column of `runs.get`, without `approvals`.
+
+**Errors:** `-32603` for a malformed `workspace_id`.
+
+### `runs.control`
+
+Stops, pauses or resumes a run.
+
+- **Caller:** work-svc `POST /api/v1/agentic/runs/{id}/control`: the person who started the run, or someone with `agent.manage`.
+- A queued run can only be stopped: it becomes `canceled` at once (`"canceled before start"`).
+- A running run gets the action over Redis pub/sub, on whichever oce-svc instance runs it. The runner applies it:
+  Codex interrupts the turn. An `oce` run fails as soon as it starts for now (R88), so only a queued one can be stopped.
+
+<RpcParams service="oce-svc" method="runs.control" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "method": "runs.control",
+  "params": {"run_id": "0193…a02", "action": "pause", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 17, "result": {"run_id": "0193…a02", "sent": "pause"}}
+```
+
+</Tab>
+</Tabs>
+
+Stopping a queued run returns `{"run_id": "…", "status": "canceled"}` instead.
+
+**Errors:** `-32004 "run not found"`; `-32009 "run is succeeded"` (any finished status) or `"run has not started yet"`
+(pause or resume while queued); `-32010` when no instance holds the run.
+
+### `runs.cancel`
+
+The same as `runs.control` with `action: "stop"`.
+
+- **Caller:** none in work-svc today (it uses `runs.control`).
+
+<RpcParams service="oce-svc" method="runs.cancel" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 18, "method": "runs.cancel", "params": {"run_id": "0193…a02", "by": "0193…f03"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 18, "result": {"run_id": "0193…a02", "sent": "stop"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** the same as `runs.control`.
+
+### `runs.message`
+
+Sends a message into a live run.
+
+- **Caller:** work-svc `POST /api/v1/agentic/runs/{id}/messages`.
+- The run must be `running`, `waiting` or `paused`. The text is cut to 20 000 characters.
+- Codex steers the running turn. When paused, or between turns, the message waits for the next turn.
+
+<RpcParams service="oce-svc" method="runs.message" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "method": "runs.message",
+  "params": {"run_id": "0193…a02", "text": "Also update the README.", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 19, "result": {"run_id": "0193…a02", "sent": "message"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "run not found"`; `-32009 "run is queued"` (or a finished status); `-32602 "empty message"`; `-32010`.
+
+### `runs.approve`
+
+Answers an approval request (a command or a file change that the harness wants a person to approve).
+
+- **Caller:** work-svc `POST /api/v1/agentic/runs/{id}/approvals/{approval_id}`.
+- The approval must belong to the run and still be `pending`. oce-svc stores `decided_by` and sends the decision to the runner,
+  which records it and emits `approval.resolved`. An approval with no answer for 900 s is declined.
+- The decision goes to Codex as it is (`accept`, `acceptForSession`, `decline` or `cancel`).
+
+<RpcParams service="oce-svc" method="runs.approve" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "method": "runs.approve",
+  "params": {"run_id": "0193…a02", "approval_id": "0193…a77", "decision": "accept", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 20, "result": {"approval_id": "0193…a77", "decision": "accept"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "approval not found"`; `-32009 "approval is decided"` (or `expired`); `-32010`; `-32603` for a malformed `approval_id`.
+
+### `runs.events`
+
+The events of a run after `since`, as a list. The same frames as the event stream, without waiting.
+
+- **Caller:** none in work-svc today. work-svc relays the SSE route instead.
+- It reads the Redis stream when it still holds every event after `since`. Otherwise it reads Postgres, which has no
+  live-only events (`delta`, `command.output`, `diff`, `usage`), then the Redis tail.
+
+<RpcParams service="oce-svc" method="runs.events" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 21, "method": "runs.events", "params": {"run_id": "0193…a01", "since": 0}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "result": [
+    {"seq": 1, "type": "run.queued", "data": {"agent": "assistant", "kind": "chat", "runner": "oce"}},
+    {
+      "seq": 2,
+      "type": "run.started",
+      "data": {
+        "runner": "oce",
+        "harness": "chat-safe",
+        "prompt_hash": "a81c…",
+        "layers": [{"name": "base", "hash": "5d2e…", "chars": 1234}],
+        "tools": ["issues_get", "issues_list", "context_issue", "issues_comment"],
+        "model": "gpt-5.6-terra",
+        "effort": "medium",
+        "requested_model": null,
+        "requested_effort": null,
+        "agent_id": "agt_…"
+      }
+    },
+    {"seq": 3, "type": "message", "data": {"text": "ENG-12 waits on the API change in ENG-9."}},
+    {
+      "seq": 4,
+      "type": "run.finished",
+      "data": {"status": "succeeded", "error": null, "output": "ENG-12 waits on the API change in ENG-9.", "result": {}}
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004 "run not found"`.
+
+### `runs.wait`
+
+Blocks until the run finishes, then returns it like `runs.get`. Used for short runs such as task proposals.
+
+- **Caller:** work-svc `POST /api/v1/agentic/issues/{id}/propose-tasks`, with `timeout_s: 180`. work-svc's client
+  for a call with `timeout_s` waits 20 s longer than that, so the wait is not cut short. A run that is not done at
+  the timeout becomes 504 `the agent is still starting or working: try again in a minute`; a failed run 502.
+- `timeout_s` defaults to 120 and is capped at 600. At the timeout it returns the run as it is, in any status.
+- A propose run's `result.tasks` has up to 12 tasks, each `{title, description, estimate}`.
+
+<RpcParams service="oce-svc" method="runs.wait" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 22, "method": "runs.wait", "params": {"run_id": "0193…a03", "timeout_s": 180}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 22,
+  "result": {
+    "id": "0193…a03",
+    "workspace_id": "0193…e01",
+    "agent_key": "planner",
+    "kind": "propose",
+    "status": "succeeded",
+    "harness_key": "plan-safe",
+    "runner": "oce",
+    "result": {"tasks": [{"title": "Add the retry header", "description": "…", "estimate": 2}]},
+    "error": null,
+    "finished_at": "2026-12-17T10:40:01Z",
+    "approvals": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+The example shows some columns only; the result has every column of `runs.get`.
+
+**Errors:** `-32004 "run not found"`; `-32603` for a malformed `run_id`.
+
+## Models
+
+<Status value="built" /> The workspace's OpenAI settings live in work-svc (R59). oce-svc reads them through the
+model router ([Prompts and models](/en/docs/agents/prompts#model-router)).
+
+### `models.sync`
+
+Tells every oce-svc process that a workspace's OpenAI settings changed, and pushes them to OpenClaw Enterprise (R88, R90).
+
+- **Caller:** work-svc, after a workspace admin changes the OpenAI settings in Organization settings. It is best
+  effort: if the call fails, the 60 s settings cache picks the change up. With `NON_AGENTIC=TRUE` work-svc skips it.
+- It bumps the settings generation in Redis `oce:settings-gen:<workspace_id>`, shared by every oce-svc process. A
+  process does not use a cache from before the bump, so the next run reads the new key and models.
+- Then it makes OCC match the settings: a Namespace `dw-<workspace>`, the key as a Credential Source, and the
+  Configuration of every active agent's own Agent (the new base URL or default model). No key or no model removes
+  the Agents, Configurations and the Source (the Namespace stays). It waits 10 s at most. It deploys nothing by
+  itself: only running Agents on old values are redeployed, in the background (`deploying`).
+- It always answers `ok: true` once the generation moved. When OpenClaw Enterprise could not be synced, `oce` says why
+  instead of the sync fields (for example "OpenClaw Enterprise is not reachable (make oce-up)", "still syncing in the
+  background", "not synced: it is retried later"); the reconcile loop retries. The key is never in the answer.
+
+<RpcParams service="oce-svc" method="models.sync" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 23, "method": "models.sync", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 23,
+  "result": {
+    "ok": true,
+    "namespace": "ns_…",
+    "changed": true,
+    "agents": [{"key": "planner", "model": "gpt-5.6-terra", "effort": "medium", "agent_id": "agt_…", "state": "running"}],
+    "deploying": ["planner"],
+    "errors": {}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+`errors` is `{agent key: why}`: agents that OCC refused while the others were synced. They are not in `agents`.
+It is `{}` when none failed.
+
+**Errors:** `-32602 "workspace_id must be a workspace id (uuid)"`; `-32013 "could not record the settings change: try again"` (Redis down).
+
+## System
+
+<Status value="built" /> One health view of the runtime.
+
+### `system.status`
+
+OpenClaw Enterprise health and its Console link, the agent slots, the workspace's models, one line per active agent
+with its OCE Agent, the sandbox image, the `.env` fallback flag and the worker count.
+
+- **Caller:** work-svc `GET /api/v1/agentic/status` (Cedar `agent.use`). It passes the caller's `workspace_id`, so
+  nobody sees another workspace's agents. Without `workspace_id` the `.env` fallback is shown.
+- `oce.health` is `ok`, or why not (`not configured`, `unreachable (make oce-up)`, `OCC_API_KEY refused (make
+  oce-key, then stop and start oce-svc)`). When not connected, or without `workspace_id`, `agents` is empty,
+  `namespace` is `null` and `slots.running` is 0.
+- `oce.namespace` is the workspace's Namespace as OpenClaw Enterprise names it; `null` until the first sync made one.
+- `slots`: `max` is `OCE_MAX_RUNNING_AGENTS`, `running` counts running or deploying Agents over every workspace (a count only).
+- `models` come from the workspace's own settings.
+- `agents` has one item per **active** agent of the workspace (R90). `state` is `absent` (not in OpenClaw Enterprise
+  now; `reason` says why, for example "Set up OpenAI first" or "Enable a model first"), `stopped`, `deploying`,
+  `running` or `failed` (`reason` in words and `error {code, message, detail}`, for example a deploy without OpenAI
+  credits). `in_flight` is the runs using that Agent.
+- `console_url` opens the OCE Console: `oce.console_url` on the Agents list of the workspace's Namespace, and each
+  agent's `console_url` on that Agent. The origin is `OCE_CONSOLE_URL`, else `OCC_URL`. Not yet opened live.
+- `openai_key_fallback` is `true` when the dev fallback `OPENAI_API_KEY` is set. Workspace keys come from Organization settings.
+- `workers` is how many scheduler workers this instance runs: `OCE_WORKERS`, but at least `MAX_RUNS_PER_WORKSPACE` + 1 (5 with the defaults).
+
+<RpcParams service="oce-svc" method="system.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 24, "method": "system.status", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 24,
+  "result": {
+    "oce": {
+      "connected": true,
+      "occ_url": "http://127.0.0.1:3000",
+      "health": "ok",
+      "installation_id": "ins_…",
+      "console_url": "https://console.example/console/agents?namespace=ns_…",
+      "namespace": {"id": "ns_…", "name": "dw-0193…"}
+    },
+    "sandbox_image": "doublea-sandbox:0.177.4",
+    "openai_key_fallback": false,
+    "workers": 5,
+    "slots": {"max": 2, "running": 1},
+    "models": [{"id": "gpt-5.6-terra", "efforts": ["low", "medium", "high"], "default_effort": "medium", "default": true}],
+    "agents": [
+      {
+        "key": "planner",
+        "name": "Planner",
+        "model": "gpt-5.6-terra",
+        "effort": "medium",
+        "agent_id": "agt_…",
+        "namespace_id": "ns_…",
+        "state": "running",
+        "reason": null,
+        "revision": "rev_…",
+        "error": null,
+        "in_flight": 0,
+        "last_used_at": "2026-12-17T10:00:01Z",
+        "console_url": "https://console.example/console/agents/agt_…?namespace=ns_…"
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+<Cards>
+  <Card title="Agent runs" href="/en/docs/agents/runs" description="Lifecycle, events and the scheduler behind runs.*." />
+  <Card title="Live control" href="/en/docs/agents/live-control" description="Stop, pause, resume and messages in a live run." />
+  <Card title="Agents and Cedar" href="/en/docs/auth/agents" description="Rules, run tokens and what an agent may do." />
+  <Card title="context-svc JSON-RPC" href="/en/docs/api/rpc-context" description="The context packs oce-svc asks for." />
+</Cards>

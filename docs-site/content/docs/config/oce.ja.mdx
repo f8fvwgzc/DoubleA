@@ -1,0 +1,482 @@
+---
+title: 環境別の OpenClaw Enterprise
+description: 各ターゲット（ローカル Mac、Docker、Kubernetes、AKS、その他のクラウド）で OpenClaw Enterprise と DoubleA に必要な設定と、設定が問題ないことを確かめるチェックリスト。
+status: mixed
+---
+
+<Sources>
+  <Src path="scripts/oce-up.sh" />
+  <Src path="scripts/oce-key.sh" />
+  <Src path="scripts/oce-check.sh" />
+  <Src path="scripts/oce-down.sh" />
+  <Src path="Makefile" />
+  <Src path=".env.example" />
+  <Src path="services/oce-svc/docs/oce.md" />
+  <Src path="services/oce-svc/app/config.py" />
+  <Src path="k8s/apps/services.yaml" />
+  <Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />
+  <Src path="aidlc-docs/construction/plans/r88-step3-design.md" />
+  <Src path="specs/deploy.md" />
+</Sources>
+
+このページは「DoubleA を OpenClaw Enterprise（OCE）と一緒にどこかで動かしたい。何を設定すればよく、問題ないことを
+どう確かめるのか」に答えます。OCE は、DoubleA のチャットとプランのランを動かすエージェント基盤です（R88）。コミット
+`96bbb2537e33` に固定し、`.data/oce/src`（git 管理外）にチェックアウトしています。OCE にはまだリリースがないため、
+API が変わる可能性があります（`r88-step3-design.md:461`）。
+
+参照の読み方: `guide/…` = `.data/oce/src/docs/guides/deploy/…`、`ref/…` = `.data/oce/src/docs/reference/…`、
+`chart/…` = `.data/oce/src/deploy/helm/openclaw-enterprise/…`、`OCE …` = チェックアウト内のその他のファイル。それ以外の
+パスはこのリポジトリ内です。
+
+<Callout type="info" title="現在動いているもの（2026-12-17）">
+- **k3d 上のローカル Mac は動いています。** `make oce-up` がクラスター `occ-dev-doublea`（Kubernetes のみのプロファイル、サンドボックス `none`）を
+  動かしています。`make oce-key` は `OCC_URL` と `OCC_API_KEY` を表示せずに `.env` に保存し、`make oce-check` は 3 つの確認
+  （Console のページ、管理者のサインイン、キーを使った OCC の API）にすべて通りました（`r88-openclaw-enterprise.md:55-70`）。
+- **oce-svc は OCE を呼び出します（ステップ 3、実装済み）。** `OCC_URL` と `OCC_API_KEY` を読み（`services/oce-svc/app/config.py:37-44`）、
+  ワークスペースごとに Namespace と Credential Source を、DoubleA のエージェントごとに Agent を 1 つ OCE に作り（R90）、チャットとプランをそこで動かします
+  （`services/oce-svc/docs/oce.md`）。実環境では、最初のデプロイが OCE 起動時のモデル確認で止まりました（`RUNTIME_MODEL_PROBE_FAILED`、`billing`：
+  OpenAI アカウントにクレジットがない）。そのため、OCE でのチャットはまだ一度も動いていません。
+- **対象とする Kubernetes とクラウドの行（任意の Kubernetes、Argo CD、AKS）は計画中です。** そこではまだ何も動いていません。
+</Callout>
+
+## 概要
+
+太字の行は、DoubleA が使う予定のものです。
+
+| # | ターゲット | DoubleA で使うか | インストール方法 | 現状 | 出典 |
+|---|---|---|---|---|---|
+| 1 | **ローカル Mac**: Compose のインフラ + k3d 上の OCE | **使う。** OCE のデフォルトのローカルプロファイルで、唯一のローカルターゲット | `make oce-tools oce-src agentic-on oce-up` | <Status value="built" /> | `ref/cli/local-development.md:7,117-119`、`Makefile`（OCE のターゲット） |
+| 2 | OCE ハイブリッド: コントロールプレーンは Compose、Agent は k3d | 使わない。スクリプトが設定しておらず、利点もない | `OCC_DEVELOPMENT_CONTROL_PLANE=compose` + `occ dev up` | 非対応 | `scripts/oce-up.sh`、`guide/local-kubernetes-development.md:120-139` |
+| 3 | OCE Docker Compute（OCE のプレビュー） | 使わない。Agent をデプロイできず、チャットもできない | `OCC_DEVELOPMENT_COMPUTE_DRIVER=docker occ dev up` | 非対応 | `ref/drivers/docker-compute.md:24-31` |
+| 4 | Docker の代わりに Podman | 使わない。スクリプトと Compose は Docker を呼ぶ。OCE 自体は rootful の Podman が必要 | rootful の `podman machine` | 非対応 | `scripts/oce-up.sh`、`Makefile:4`、`guide/local-kubernetes-podman.md:24-64` |
+| 5 | Docker Desktop 内蔵の Kubernetes | OCE では未確認。行 1 を使う（k3d はすでに Docker Desktop の中で動く） | — | 未決事項 | `specs/deploy.md:8` |
+| 6 | OCE SSH Compute（Agent を systemd ユニットとして動かす） | 使わない。モデルの Credential Source がない | — | 非対応 | `ref/drivers/ssh-compute.md:19-29` |
+| 7 | **Linux AMD64 ホスト + OpenShell サンドボックス** | 将来。Apple Silicon では動かない | `OCC_DEVELOPMENT_SANDBOX_DRIVER=openshell` を付けて `occ dev up` | <Status value="planned" /> | `services/oce-svc/docs/oce.md:150`、`guide/local-setup.md:81-115` |
+| 8 | **任意の Kubernetes**（`occ` CLI が管理する Helm） | 使う。ただし注意点あり（OCE は 1.0 前） | クラスターの準備 → ルーティング用コントローラー → イメージ → values → `occ installation install` | <Status value="planned" /> | `guide/production-installation.md:13-17` |
+| 9 | Argo CD を使う Kubernetes | 依存コンポーネントだけ。OCC を Argo で直接管理するのは実験的 | Argo が Agent Sandbox と OpenShell を同期し、`occ` が OCC を入れる | <Status value="planned" /> | `guide/argocd.md:3-15` |
+| 10 | **AKS（Azure）** | DoubleA のクラウドのターゲット。OCE は AKS をプレビューとし、実環境では未検証 | AKS 上で行 8 | <Status value="planned" /> | `guide/kubernetes.md:16-20`、`specs/deploy.md:9-12` |
+| 11 | EKS（AWS） | 対象外。OCE 唯一のマネージドクラウド手順だが、評価用のみ | OCE の EKS ガイド | 予定なし | `guide/eks-openshell-setup.md:11-12` |
+| 12 | GKE（Google Cloud） | 対象外。OCE のガイドがない | 行 8 | 予定なし | `guide/kubernetes.md:16-17` |
+| 13 | OpenShift | 対象外。文書はあるが、Codex サンドボックスと OpenShell はそこで認定されていない | 行 8 + OCE の OpenShift ページ | 予定なし | `guide/openshift.md:35-39` |
+
+## 各ターゲットに必要なもの
+
+行 5 と行 6 には設定するものがありません。
+
+| # | OCE の設定 | DoubleA の設定 | サインイン（運用者のみ） | サンドボックス | サイズ |
+|---|---|---|---|---|---|
+| 1 | `oce-up.sh` が設定: API `127.0.0.1:3000`、Console `:8443`、k3d API `:6443`、クラスター `occ-dev-doublea`、状態 `.data/oce/state`、サンドボックス `none`、macOS の新しいクラスターでは k3d ノードの DNS `1.1.1.1` | `.env`: `NON_AGENTIC=FALSE`、さらに `make oce-key` が書き込む `OCC_URL` と `OCC_API_KEY` | パスワード: `admin@development.openclaw.invalid` + 生成されたパスワードファイル。先にローカル CA を信頼する | なし。Embedded Agent で、開発専用 | Docker VM: メモリ 12 GiB（7.65 GiB では失敗）、空きディスク約 20 GB |
+| 2 | 行 1 + `OCC_DEVELOPMENT_CONTROL_PLANE=compose`、専用のポートとルーティングの値 | 行 1 と同じ | `admin@openclaw.local` + `OPENCLAW_DEV_PASSWORD` | `none` または OpenShell | 行 1 + Compose のサービス |
+| 3 | `OCC_DEVELOPMENT_COMPUTE_DRIVER=docker` | 役に立つものはない | `admin@openclaw.local` + `OPENCLAW_DEV_PASSWORD` | なし | 軽い（クラスターなし） |
+| 4 | `OCC_DEVELOPMENT_CONTAINER_ENGINE=podman` と rootful の接続 | スクリプトの変更が必要 | 行 1 と同じ | 行 1 と同じ | VM の例: 8 CPU、16 GiB |
+| 7 | `OCC_DEVELOPMENT_SANDBOX_DRIVER=openshell` とサンドボックスのネットワークポリシーファイル | 2 つ目の Configuration ビルダー（未実装） | パスワード + CA。Keycloak は非対応 | OpenShell | Codex Agent 1 つにつき 3.25 GiB（ワークスペースファイルありで 5 GiB）、さらにディスク約 20 GB |
+| 8 | `@sha256` 指定のイメージ、`auth.baseUrl`、`database.*`、`cluster.cidrs`、`api.clients`、`gatewayRouting`、`agentNativeAdmin.domain`、`channelEgress.enabled: false`、ノードセレクター | oce-svc に `OCC_URL`（クラスター内）と `OCC_API_KEY`（Secret から）を渡し、`api.clients` に載せる。テナント RoleBinding を作る仕組みも必要 | 最初はパスワード、その後 OIDC | `none` は開発モードのみ。本番には OpenShell が必要だが、まだ認定されていない | 動いている Embedded Agent 1 つにつき 2560Mi、Agent 1 つにつきディスク 10Gi |
+| 9 | 行 8 + `installation.argoCD.phase` と `installationId` | 行 8 と同じ（namespace は `oce-system`） | 行 8 と同じ | OpenShell の例（評価用） | 行 8 + Argo CD |
+| 10 | 行 8 + 下記の Azure の選択 | 行 8 + OCC キーを Key Vault に置く（提案） | Microsoft Entra を OIDC として使う（v2 issuer） | AMD64 ノード。OpenShell は未認定 | 行 8 と同じ |
+| 11 | VPC CNI の strict モード、EBS CSI、RDS、ECR | 予定なし | ポートフォワード + パスワード、後で OIDC | OpenShell + カスタムの seccomp プロファイル | 行 8 と同じ |
+| 12 | 行 8 と同じ | 予定なし | OIDC または Google | 未認定 | 行 8 と同じ |
+| 13 | 行 8 + `podIdentity: admission` | 予定なし | OIDC または Google | Codex サンドボックスはブロックされる。OpenShell は未認定 | 行 8 と同じ |
+
+出典: `scripts/oce-up.sh`、`scripts/oce-key.sh`、`services/oce-svc/docs/oce.md:153-154`、`OCE compose.yaml:5,79`、
+`guide/local-kubernetes-development.md:27,231-234`、`guide/installation-profiles.md:54-62`、`guide/kubernetes.md:61-66`、
+`guide/oidc-sign-in.md:58`、`guide/codex-sandbox.md:65-73`、`guide/openshift.md:19-39`、`r88-step3-design.md:464`。
+
+## すべてのターゲットに共通するルール
+
+1. **`NON_AGENTIC=TRUE` なら OCE はなし。** ローカルでは `make oce-up` が起動を拒否し、`make agentic-off` がクラスターを一時停止します
+   （`scripts/oce-up.sh`、`Makefile` の `agentic-off`、`scripts/oce-down.sh`）。クラスターでは OCE をインストールしない、またはアンインストールします。ワーカーを 0 に
+   しても、API と Console は動いたままです（`chart/templates/deployments.yaml:22-23`）。
+2. **キーは DoubleA に残る。** ワークスペースの OpenAI キーと GitHub App は「Organization」設定で設定し、work-svc に暗号化して
+   保存します。OCE に入力する人はいません。oce-svc が OpenAI キーを Credential Source として OCE にコピーします
+   （`services/oce-svc/docs/oce.md:180-182`）。OCE にはリポジトリの入力を渡さないため、OCE の Agent は GitHub の認証情報を持ちません
+   （`scripts/oce-up.sh`）。
+3. **`OCC_API_KEY` には期限がある。** ブートストラップキーは、登録から 30 日で期限切れになります（`ref/authentication/service-api-keys.md:160-161`）。
+   Namespace のキーでは Namespace を作れないため、oce-svc には Installation レベルのキーが必要です（`ref/authentication/service-api-keys.md:245-246`, `ref/api.md:7127-7131`）。
+   ローカルでは、`OCC_KEY_FILE=FILE make oce-key` が更新したキーを `.env` に入れ、`make oce-up` はまだ使えるキーをそのまま残します
+   （下の「注意点」を参照）。
+4. **Agent が届くのは公開 HTTPS だけ。** ワークスペースの OpenAI のベース URL が localhost、プライベート IP、平文の http だと失敗します
+   （`r88-step3-design.md:467`）。
+5. **Embedded Agent は開発用。** デプロイのたびに `development: true` が必要で、ツールからモデルのキーを読める可能性があります
+   （`ref/agents/deployment.md:58-61`）。OCE の本番ガイドが挙げるのは、Dedicated Codex + OpenShell だけです
+   （`guide/production-agents.md:115-120`）。
+6. **Agent ごとのメモリ。** 動いている Embedded Agent はそれぞれ 2560Mi を要求し、上限は 4Gi です（`guide/installation-profiles.md:54,58`）。
+   `OCE_MAX_RUNNING_AGENTS` は全体で 1 つの上限で、ワークスペースごとの数ではありません。7.65 GiB なら 1、12 GiB なら 2、16 GiB なら 3 にします
+   （`r88-step3-design.md:140`）。
+
+## 1. k3d 上のローカル Mac
+
+<Status value="built">ステップ 2、2026-12-17 から稼働中</Status>
+
+<Steps>
+<Step>
+
+### ツールとソース
+
+`make oce-tools` は k3d 5.8.3、helm 3.19.2、kubectl 1.35.0 を `.tools/bin` に入れ、それぞれの sha256 を確認します。`make oce-src` は
+固定したコミットをクローンし、`bin/occ` をビルドします。グローバルには何もインストールしません（`Makefile:86-90`、`services/oce-svc/docs/oce.md:151-152`）。
+<Status value="built" />
+
+</Step>
+<Step>
+
+### Docker Desktop のサイズ
+
+Docker VM には、メモリ 12 GiB と空きディスク約 20 GB を割り当てます（その後 `docker info` は約 11.7 GiB と表示します）。7.65 GiB では
+ランタイムイメージのビルドで Node のヒープが足りなくなり（3110 MB、必要なのは 4352 MB）、occ がクラスターをロールバックしました
+（`r88-openclaw-enterprise.md:59-62`、`OCE docs/guides/quickstart.md:29`）。
+
+Docker Desktop を再起動すると（メモリを変えるときなど）、Compose のインフラが止まります。Postgres、Redis、Neo4j、MinIO には
+再起動ポリシーがないためです。`make infra-up` をもう一度実行します。データは残ります。
+
+</Step>
+<Step>
+
+### k3d ノードの DNS
+
+Docker Desktop では、k3d ノードに VM のリゾルバー `192.168.65.254` が設定されますが、k3d のネットワークからは届きません。そのため
+イメージの取得がすべて止まり（「lookup registry-1.docker.io: Try again」）、すべての Pod が `ContainerCreating` のままになります。
+`OCE_K3D_DNS_RESOLVER=k3d` でも同じです。`127.0.0.11` のようなループバックのリゾルバーは使えません。occ が拒否し、CoreDNS が
+ループするためです。届く範囲のループバック以外の IPv4 なら何でも使えます。
+
+- **新しいクラスター:** macOS では、`OCE_K3D_DNS_RESOLVER` が空のとき `oce-up.sh` が `1.1.1.1` を渡し、occ がクラスターを作るときに
+  設定します。このデフォルトはまだ一度も動いていません。今のクラスターはこれより前に作られたためです。
+- **今のクラスター:** リゾルバーの設定なしで作られ、動かしたまま直しました。ノードの `resolv.conf` は `1.1.1.1` と `8.8.8.8` を
+  指し、CoreDNS を再起動しています。
+- **再起動**（状態が残っているときの `make oce-up`）: `oce-up.sh` が `k3d-<cluster>-server-0` の中で `nslookup registry-1.docker.io` を
+  実行します。失敗し、リゾルバーが IPv4 アドレスなら、ノードの `resolv.conf` を書き換えて CoreDNS を再起動します。そうでなければ
+  警告を表示します。
+
+（`scripts/oce-up.sh`、`.env.example:70-73`）
+<Status value="built">新しいクラスター用のデフォルトはまだ動いていない</Status>
+
+</Step>
+<Step>
+
+### エージェントをオンにする
+
+`make agentic-on` が `NON_AGENTIC=FALSE` を設定します。これがないと、`make oce-up` は起動を拒否します（`Makefile` の `agentic-on`、`scripts/oce-up.sh`）。
+
+</Step>
+<Step>
+
+### OCE を起動する
+
+`make oce-up` を実行します。初回は OCE のイメージをビルドしてクラスターを作ります。Docker のビルドキャッシュがある状態で約 15〜20 分
+かかりました（ランタイムイメージのビルドだけで約 5 分）。起動のタイムアウトは 30 分で、イメージのビルド時間はこれに含まれません。
+2 回目以降は、停止中のクラスターを起動し、ノードの DNS を確認し直すだけです。最後に `scripts/oce-key.sh`（`make oce-key` と同じ）を
+実行します。`.env` に OCC がまだ受け付ける `OCC_API_KEY` があれば、そのまま残します。なければブートストラップのサービスキーを
+OCC で確認し、`OCC_URL` と `OCC_API_KEY` を表示せずに `.env` に保存します（`scripts/oce-up.sh`、
+`scripts/oce-key.sh`）。起動すると、`make oce-pods` で `oce-system` の `openclaw-enterprise-api`、`openclaw-enterprise-worker`、
+`occ-development-api-proxy`、`postgres-0` が Running になり、初期化の Job が Completed になっていることを確認できます。
+<Status value="built">3 回目で起動</Status>
+
+</Step>
+<Step>
+
+### ローカル CA を信頼する
+
+キーチェーンアクセスを開いて「ログイン」を選び、`.data/oce/state/browser-ca.crt` を読み込みます。SSL を「常に信頼」に設定し、
+ブラウザーを再起動します。どのインストールでも CA の名前は同じなので、先に SHA-256 を確認します。Firefox は独自の証明書ストアを
+使います（`services/oce-svc/docs/oce.md:171-174`）。
+
+</Step>
+<Step>
+
+### 確認する
+
+`make oce-check` を実行します（下記参照）。これが、ローカルの設定に問題がないことを確かめるチェックで、2026-12-17 に通りました。その後
+`https://console.occ-dev-doublea.oce.localhost:8443/console/` を開き、`admin@development.openclaw.invalid` と
+`.data/oce/state/initial-admin-password` のパスワードでサインインします。`make oce-console` は、Console の URL（`.data/oce/state/state.json` の
+`browserOrigin` から）、CA のパス、パスワードファイルのパスを表示し、パスワード自体は表示しません（`Makefile` の `oce-console`）。
+<Status value="built" />
+
+</Step>
+</Steps>
+
+### OCE の設定
+
+`scripts/oce-up.sh` が `occ dev up` を呼ぶときにこれらを設定するので、通常は何も変えません。デフォルト値: `ref/settings/development.md:21,32-45,62`。
+
+| 設定 | 値 | 理由 |
+|---|---|---|
+| `OPENCLAW_DEV_PORT` | `3000`（`OCE_API_PORT` から） | 127.0.0.1 上の OCC API。oce-svc が使う |
+| `OCC_DEVELOPMENT_BROWSER_PORT` | `8443`（`OCE_BROWSER_PORT` から） | HTTPS の Console と Agent のホスト |
+| `OCC_DEVELOPMENT_KUBERNETES_API_PORT` | `6443`（`OCE_K8S_API_PORT` から） | k3d の API。ほかの 2 つと違うポートにする |
+| `OCC_DEVELOPMENT_KUBERNETES_CLUSTER` | `occ-dev-doublea` | `occ-dev-` の接頭辞が必要で、32 文字以内 |
+| `OCC_DEVELOPMENT_STATE_DIRECTORY` | `.data/oce/state` | kubeconfig、キー、パスワード、CA を再起動後も残す |
+| `OCC_DEVELOPMENT_COMPUTE_DRIVER` / `OCC_DEVELOPMENT_SANDBOX_DRIVER` | `kubernetes` / `none` | OCE のデフォルトのプロファイル。この Mac では OpenShell を使わない |
+| `OCC_DEVELOPMENT_CONTAINER_ENGINE` | `docker` | このスクリプトは Podman に対応していない |
+| `OCC_DEVELOPMENT_STARTUP_TIMEOUT_SECONDS` | `1800`（`OCE_STARTUP_TIMEOUT_S` から） | OCE のデフォルトは 600 |
+| `OCC_DEVELOPMENT_K3D_DNS_RESOLVER` | `OCE_K3D_DNS_RESOLVER`。空なら macOS では `1.1.1.1`、Linux では OCE のデフォルト。使われるのはクラスターを作るときだけ | Docker Desktop の VM のリゾルバーには k3d のネットワークから届かず、イメージの取得が止まる。ループバックは拒否される。再起動では、代わりに `oce-up.sh` がノードの DNS を確認し直す |
+| `OCC_DEVELOPMENT_CODEX_VERIFICATION_MODE` | 空、または `danger-full-access`（`OCE_CODEX_VERIFICATION_MODE` から） | VM のカーネルで Codex サンドボックスの検査が失敗するときだけ。検査を省くだけで、Preset は変えない |
+| `OCC_DEVELOPMENT_CHANNEL_EGRESS` | 未設定（オフ） | Slack のときだけ必要 |
+
+### DoubleA の設定（`.env`）
+
+| 名前 | 値 | 設定するもの | 現状 |
+|---|---|---|---|
+| `NON_AGENTIC` | `FALSE` | `make agentic-on` | <Status value="built" /> |
+| `OCE_API_PORT`、`OCE_BROWSER_PORT`、`OCE_K8S_API_PORT` | `3000`、`8443`、`6443` | `.env.example:67-69`。ない場合はデフォルト値を使う | <Status value="built" /> |
+| `OCE_K3D_DNS_RESOLVER` | 空（macOS では `1.1.1.1`）、または届く範囲のループバック以外の IPv4 | `.env.example:70-73` | <Status value="built" /> |
+| `OCC_URL` | `http://127.0.0.1:3000` | `make oce-key` | <Status value="built">書き込み済み</Status> |
+| `OCC_API_KEY` | ブートストラップのサービスキー、または更新したキー（表示しない）。`make oce-up` はまだ使えるキーを残す | `make oce-key`、または `OCC_KEY_FILE=FILE make oce-key` | <Status value="built" /> |
+| `OCE_MAX_RUNNING_AGENTS`、`OCE_AGENT_IDLE_S`、`OCE_DEPLOY_WAIT_S`、`OCE_DEPLOY_TIMEOUT_S`、`OCE_CHAT_HISTORY`、`OCE_RECONCILE_S` | `2`、`1800`、`300`、`900`、`label`、`600`（`services/oce-svc/docs/oce.md` の Settings）。`OCE_AGENT_IDLE_S` は `OCE_VARIANT_IDLE_S` を置き換えます（R90。古い名前もまだ読みます）。エージェントは常に Embedded で、`OCE_EXECUTION_MODE` はない | `.env.example` | <Status value="built" /> |
+| `OCE_CONSOLE_URL` | ブラウザが OCE Console を開く場所。ステータスページのリンクに使う（R90）。空なら `OCC_URL`。ローカルでは Console は API と別のオリジンにあるので、`make oce-console` が表示するオリジンを設定する | `.env.example` | <Status value="built" /> |
+| `OPENAI_API_KEY` | 開発用のフォールバックのみ。「Organization」設定のワークスペースのキーが優先 | あなた | <Status value="built" /> |
+
+### `make oce-check` がすること
+
+これが、ローカルの設定に問題がないことを確かめるチェックです。2026-12-17 に 3 つとも通りました。`ok` か `FAIL` の行だけを表示し、
+パスワードやキーは表示しません。`FAIL` が 1 つでもあれば 0 以外で終了します（`Makefile` の `oce-check`、`scripts/oce-check.sh`）。
+
+1. **Console page**: `state.json` の `browserOrigin` + `/console/` を、ローカル CA を使って読み込みます。
+2. **Admin sign-in**: `admin@development.openclaw.invalid` でサインインし、セッションを読み取ってからサインアウトします。
+3. **OCC API + service key**: `.env` の `OCC_API_KEY` を使って `GET /installation` を呼びます。
+
+### チェックリスト: ローカルが問題ないこと
+
+- [ ] `.env` に `NON_AGENTIC=FALSE` がある。
+- [ ] Docker Desktop のメモリが 12 GiB（`docker info` では約 11.7 GiB）、空きディスクが約 20 GB ある。
+- [ ] Compose のインフラが動いている（`make infra-up`）。Docker Desktop を再起動した後も同じ。
+- [ ] macOS では、`OCE_K3D_DNS_RESOLVER` が空（つまり `1.1.1.1`）か、届く範囲のループバック以外の IPv4 になっている。
+- [ ] `make oce-up` が「OCC_API_KEY and OCC_URL=… saved in .env」（初回）か「OCC_API_KEY in .env still works
+      against …: kept」（2 回目以降）で終わる。
+- [ ] `make oce-check` が `ok` を 3 行表示する。これが主な確認。
+- [ ] ブラウザーで Console が証明書の警告なしに開き、管理者でサインインできる。
+- [ ] Console に Namespace `default` があり、Standard Codex と Standard OpenClaw の Preset が表示され、状態が ready になっている
+      （`OCE docs/guides/quickstart.md:86-89,108-114`）。
+- [ ] `make oce-pods` で `oce-system` の Pod が Running で、`ContainerCreating`、`CrashLoopBackOff`、`ImagePullBackOff` のまま止まっている Pod がない。
+- [ ] リマインダーを設定した: 30 日目までに新しい `OCC_API_KEY`（`OCC_KEY_FILE=FILE make oce-key`）、3 か月目までに新しいクラスター。
+- [ ] OpenAI アカウントにクレジットが入ったら: アプリのチャットのランが OCE から回答を受け取り、`GET /api/v1/agentic/status` でエージェントが `running` と表示される。
+
+### 注意点
+
+- **ポートは固定される。** ポートはクラスターを作ったときに決まります。変えるには `make oce-destroy CONFIRM=1` を実行してから
+  `make oce-up` を実行します。ポート 3000 は開発サーバーでよく使われるポートです（`r88-step3-design.md:468`）。
+- **ブートストラップキーは 30 日で期限切れになる。** Console ではサービスキーを発行できません（`ref/console.md:32-33`）。更新には
+  `OCC_URL=http://127.0.0.1:3000 OCC_SERVICE_KEY_FILE=<current key file> .data/oce/src/bin/occ service-key create --service-principal ID --name NAME --expires-in-days N --out FILE`
+  を使います（N は 1〜365、デフォルトは 30）。新しいキーを 0600 のファイルに書き、キーは表示しません。その後 `OCC_KEY_FILE=FILE make oce-key`
+  が、キーを OCC で確認して `.env` の `OCC_API_KEY` を置き換えます。`OCC_KEY_FILE` がなければ、`oce-key.sh` は `.env` にあるまだ使える
+  `OCC_API_KEY` をそのまま残すので、`make oce-up` が更新したキーをブートストラップキーで上書きすることはありません（`scripts/oce-key.sh`）。
+  API では、まだ有効なキーを使って `POST /api/auth/service-keys` を呼びます。この場合の `expiresIn` は秒単位で最大 31,536,000（365 日）、
+  省略すると 30 日です（`ref/authentication/service-api-keys.md:229-238`）。どちらにも Installation のサービス管理者のプリンシパル ID が
+  必要ですが、ブートストラップのファイルにはありません。そのため、更新はステップ 3 の未決事項です。
+- **ローカルの CA と証明書は 3 か月で期限切れになる。** 更新はされません。期限が来たら `make oce-destroy CONFIRM=1` と
+  `make oce-up` を実行し、新しい CA を信頼します。チャットの記録は失われます（`guide/local-kubernetes-development.md:315-318`、
+  `r88-step3-design.md:465`）。
+- **失敗した初回の実行は、たいてい自分で片付く。** `occ dev up` が失敗するか Ctrl-C を押すと、occ がロールバックします。きれいに
+  ロールバックできればクラスターと `.data/oce/state` を削除するので、次の `make oce-up` は最初からやり直します（2026-12-17 に 2 回確認）。
+  occ が `.data/oce/state` を残すのは、ロールバックの後片付けが失敗したとき（「rollback incomplete; preserving …」と表示されます）、
+  `OCC_DEVELOPMENT_KEEP_ON_FAILURE` が設定されているとき、occ を強制終了したときです。たとえば DNS が壊れている間は、ロールバックが
+  namespace の削除で止まり、2 分の後片付けのタイムアウトで未完了のまま終わることがあります。`make oce-up` は残った状態（クラスターがない、
+  またはサービスキーがない）を見つけると、`make oce-destroy CONFIRM=1` を実行してから `make oce-up` を実行するよう表示します。
+  別の `occ dev up` が動いている間も、起動を拒否します（`scripts/oce-up.sh`）。
+- **Docker Desktop を再起動するとインフラが止まる。** Postgres、Redis、Neo4j、MinIO には再起動ポリシーがありません。`make infra-up` を
+  もう一度実行します。データは残ります。
+- **ディスク**: 空きディスクが 5% を下回ると、ノードは Pod を退避させます（`ref/settings/development.md:45`）。
+- **macOS + Docker Desktop は OCE の CI でテストされていない。** DNS の停止やメモリ不足による強制終了（exit 137）が報告されています
+  （`r88-step3-design.md:462`）。2026-12-17 には、7.65 GiB の VM でイメージのビルドが止まり（Node のヒープ不足）、イメージの取得が DNS で
+  止まりました。ビルドは 12 GiB の VM で解決しました。イメージの取得は、ノードに公開リゾルバー（`1.1.1.1`、`8.8.8.8`）を動かしたまま
+  設定して解決しました。新しいクラスター用の `oce-up.sh` のデフォルトはまだ動いていません。VM のカーネルで Codex サンドボックスの検査が
+  失敗する場合は、`OCE_CODEX_VERIFICATION_MODE` を設定します。
+- **ready は証明にならない。** スタックが ready でも、Agent のデプロイやモデルのターンが動くとは限りません
+  （`guide/local-kubernetes-development.md:421-425`）。また、Agent をデプロイするたびに、ワークスペースのキーでモデルのターンが
+  1 回実行されます（`guide/installation-profiles.md:44-46`）。
+- **サインインは HTTPS の Console のアドレスで行う。** `http://127.0.0.1:3000` では行いません。セッションの Cookie は Secure で、
+  Console のホストに限定されています（`ref/authentication/service-api-keys.md:102-107`）。
+- **停止と削除の違い。** `make oce-down`（`make agentic-off` からも実行されます）は、データを残したままクラスターを一時停止します。
+  実体は `scripts/oce-down.sh` で、`.data/oce/state/state.json` に書かれたクラスターを止めます。このファイルかクラスター名がないときは
+  実行を拒否します。`make oce-destroy CONFIRM=1` は、クラスター、データベース、Agent、認証情報、監査履歴を削除します。その後、キーチェーンから
+  フィンガープリントを確認して CA を削除します（`scripts/oce-down.sh`、`Makefile` の `oce-destroy`、`OCE docs/guides/quickstart.md:162-163`）。
+
+## 2〜7. そのほかの単一マシンの選択肢
+
+- **2. OCE ハイブリッド。** 機能の少ない、通常の OCE のプロファイルです。ブラウザーのエンドポイント、ワークスペースの
+  プライベートルーティング、リポジトリサービス、Slack への外向き通信がありません。サインインは、生成されたパスワードファイルでは
+  なく、`admin@openclaw.local` と `OPENCLAW_DEV_PASSWORD` で行います。使うには、`oce-up.sh` と `oce-destroy` に
+  `OCC_DEVELOPMENT_CONTROL_PLANE` が必要です。ポート 3000 も使うため、一度に動かすスタックは 1 つだけにします
+  （`guide/local-kubernetes-development.md:120-139`、`OCE compose.yaml:5,79`）。
+- **3. Docker Compute。** OCE のプレビューです。Agent の `harnessAuth` をすべて拒否するため、Agent をデプロイできず、チャットも
+  できません。Namespace と Credential Source の API 呼び出しを試すときにだけ役立ちます（`ref/drivers/docker-compute.md:24-31`）。
+- **4. Podman。** OCE は rootful の Podman に対応しています。rootless はベストエフォートです。DoubleA では、`scripts/oce-up.sh`（現在は
+  `OCC_DEVELOPMENT_CONTAINER_ENGINE=docker`）にエンジンの変数を追加し、インフラ用に Podman Compose を使う必要があります（`Makefile:4`）。rootful のソケットにアクセスできることは、
+  root 権限を持つのと同じです（`guide/local-kubernetes-podman.md:31-54`）。
+- **5. Docker Desktop 内蔵の Kubernetes。** OCE では未確認です。`specs/deploy.md:8` は `k8s/local/` を DoubleA の ConfigMap、
+  イングレス、インフラの Pod 用に計画しています。OCE には触れていません。
+- **6. SSH Compute。** Embedded OpenClaw を Linux ホスト上の systemd ユニットとして動かします。モデルの Credential Source にも
+  Dedicated Codex にも対応していないため、ステップ 3 のワークスペースごとのキーを扱えません（`ref/drivers/ssh-compute.md:19-29`）。
+- **7. Linux AMD64 + OpenShell。** サンドボックスを使う方向です。OpenShell には AMD64 の Linux ホストが必要で、検証済みのイメージの
+  ダイジェストは Linux AMD64 用だけです（`services/oce-svc/docs/oce.md:150`、`guide/local-openshell-images.md:99-104`）。使う前に、
+  DoubleA には 2 つ目の Configuration ビルダーが必要です（`r88-step3-design.md:464`）。起動時の ready が示すのはインフラだけで、
+  モデルのターンが動くことは示しません（`guide/local-kubernetes-development.md:421-423`）。
+
+## 8. 任意の Kubernetes
+
+<Status value="planned" />
+
+これが、OCE の文書にある本番用の手順です。OCE の Helm チャートを、Helm をラップする `occ installation install` で 1 回だけ
+インストールします（`guide/production-installation.md:13-17`）。
+
+### インストールの順序
+
+1. **クラスター:** Kubernetes 1.35 以降（サポートされる最小バージョン。古いバージョンでは警告がログに出るだけです）、IPv4、NetworkPolicy の強制、
+   `oce-role=control` と `oce-role=agents` のラベルが付いたノードプール（`guide/kubernetes.md:24-35`、`ref/drivers/kubernetes-compute.md:242-243`）。
+2. **ルーティング用のコントローラー**（チャートはインストールしません）: Envoy Gateway 1.8.5 以降または 1.9.2 以降、Gateway API の
+   CRD、cert-manager、受け入れ済みの GatewayClass（`guide/workspace-routing.md:43-57`、`OCE docs/snippets/kubernetes-prerequisites.md:8`）。
+3. **イメージ:** 公開されている stable の `338537b` は固定したコミットと合わないため、コントローラーとランタイムのイメージを固定したコミットからビルドします。
+   それをプッシュし、`@sha256` で参照します。各ノードに、独自のイメージ取得権限が必要です（`r88-step3-design.md:461`、
+   `guide/private-registry-images.md:196-204`）。
+4. **values:** `pnpm install` の後、`node scripts/render-installation-profile.ts --profile openclaw|codex|stock-box …` を実行します。
+   Node は `>=24.22.1 <26` または `>=26.12.1` が必要です。この Mac は 22.12.0 です（`guide/installation-profiles.md:305-325`、
+   `OCE package.json:8-9`）。
+5. **Namespace と Secret:** `openclaw-system` を作り、次に `occ-private-gateway-key`、`occ-installation-startup`、`occ-database`、`occ-auth` を作ります。
+   その後、検証用のレンダリングとサーバー側のドライランを実行します（`guide/production-installation-preparation.md:307-373,451-466`）。
+6. **インストール:** `occ installation install --release oce --chart deploy/helm/openclaw-enterprise --kube-namespace openclaw-system --values values.yaml --receipt DIR --wait-timeout 5m`
+   を実行し、その後 `occ installation get` を実行します（`guide/production-installation.md:244-317`）。
+7. **Namespace ごと:** テナント RoleBinding を作り、ready になるまで待ってから Agent を追加します（`guide/production-agents.md:40-103`）。
+
+### OCE の設定
+
+| 設定 | 入れるもの | 出典 |
+|---|---|---|
+| `images.controller`、Installation の `images.gateway` / `images.agent` | 同じコミットの `@sha256` の参照と、`requireImmutableDigest: true` | `chart/values.yaml:1-2`、`OCE deploy/examples/production/installation.yaml:60-65` |
+| `auth.baseUrl` | Console のオリジン。チャートは http も受け付けるが、OIDC、Google サインイン、運用者のアクセスには HTTPS が必要 | `chart/templates/_helpers.tpl:254-255`、`guide/kubernetes.md:68` |
+| `agentNativeAdmin.domain` | ネイティブ管理がオフでも常に必須。`auth.baseUrl` と同じ非公開の DNS サフィックスにする | `chart/templates/_helpers.tpl:479-483` |
+| `bootstrap.adminEmail`、`bootstrap.credentials.secretName` | 最初の管理者。パスワードはインストールのレシートに入る | `chart/values.yaml:165-170`、`guide/production-installation.md:272-276` |
+| `database.*` | Secret `occ-database`（`application-url`、`migration-url`）、`sslmode=verify-full`、CA の Secret、正確な `/32` の `cidrs`、ポート 5432。PostgreSQL 18.6（検証済み）か 17.11（チェックは通る）。それ以外のバージョンは未認定 | `chart/values.yaml:300-311`、`ref/settings/operations.md:45-58` |
+| `cluster.cidrs` | Kubernetes API サーバーの `/32` のアドレス、ポート 443 | `chart/values.yaml:369-371`、`guide/kubernetes.md:104-109` |
+| `api.clients` | 空にはできない。oce-svc と Console のイングレスの Pod を載せる | `chart/templates/networkpolicies.yaml:1-35` |
+| `api.trustedProxy` | 前段にプロキシを置くときは `ingress-nginx`、`aws`、`generic` のどれか | `chart/values.yaml:322-339` |
+| `gatewayRouting` | HTTP チャットに必要なので有効のままにする。`private.apiKeySecretName: occ-private-gateway-key` を設定する | `chart/values.yaml:252-274`、`ref/agent-http-chat.md:68-70` |
+| `channelEgress.enabled` | `false`。Helm のデフォルトは true で、Slack は使わない | `guide/production-installation.md:22-25` |
+| ノードセレクター | OCC はコントロールプール。`runtime.nodeSelector` は Embedded Agent が動く agents プール | `OCE deploy/examples/production/installation.yaml:141-150`、`guide/kubernetes.md:29-31` |
+| `dns`、`network.dns` | クラスターの DNS の Pod のセレクター | `chart/values.yaml:386-389` |
+
+### DoubleA の設定
+
+| 場所 | 内容 | 現状 |
+|---|---|---|
+| oce-svc の `OCC_URL` | `http://openclaw-enterprise-api.openclaw-system.svc.cluster.local:8080`（Argo CD では代わりに `oce-system`）（`chart/templates/service.yaml:4,15`） | <Status value="planned" /> `k8s/apps/services.yaml` にない |
+| oce-svc の `OCC_API_KEY` | Secret（例: `doublea-occ`）から渡す。ブートストラップキーではなく、新しく発行したキー（有効期間は最大 365 日）を使う | <Status value="planned" /> |
+| OCE の `api.clients` | `{namespace: doublea, podLabels: {app: oce-svc}}`（Pod のラベル: `k8s/apps/services.yaml:86`） | <Status value="planned" /> |
+| oce-svc のデータベースと URL | `OCE_DATABASE_URL`、または `PG_HOST` + `OCE_PG_USER` / `OCE_PG_PASSWORD`。`pg_port` のデフォルトは 5442。`CONTEXT_SVC_URL`、`REDIS_HOST`、`WORK_SVC_URL` も設定する（`services/oce-svc/app/config.py:17-29`） | 現在は誤り: `services.yaml:95-97` が渡す `DATABASE_URL` は読まれない |
+| `NON_AGENTIC` | ConfigMap `doublea-flags`（`k8s/flags.yaml:6-10`）。true なら OCE をインストールしない | <Status value="built">ConfigMap</Status> |
+| テナント RoleBinding | `dw-<workspace>` ごとに、`ready` になる前に 3 つの RoleBinding が必要。自動で作る仕組みか、`existingNamespace` を使う（`guide/production-agents.md:69-76`、`ref/namespaces.md:76-99`） | <Status value="planned" /> |
+| Codex サンドボックス | 現在は `docker run -i`。k8s では、アタッチできる Pod、共有のランのボリューム、RBAC が必要（`services/oce-svc/app/runners/codex.py:40-54`） | 未決 |
+| 外向き通信 | agents プールと oce-svc から `api.openai.com:443` に届くこと（`r88-step3-design.md:269`） | <Status value="planned" /> |
+
+### チェックリスト: クラスターが問題ないこと
+
+- [ ] Kubernetes 1.35 以降、IPv4、NetworkPolicy の強制があり、ノードプールに `oce-role=control` と `oce-role=agents` のラベルがある。
+- [ ] Envoy Gateway 1.8.5 以降または 1.9.2 以降、Gateway API の CRD、cert-manager、受け入れ済みの GatewayClass がある。
+- [ ] コントローラーとランタイムのイメージを `96bbb2537e33` からビルドし、`@sha256` で参照していて、すべてのノードが取得できる。
+- [ ] OCC 専用の PostgreSQL があり、バージョンは 18.6（検証済み）か 17.11（チェックは通る）で、アプリ用と移行用のロールが分かれていて、`sslmode=verify-full` を使っている。
+- [ ] `database.cidrs` と `cluster.cidrs` が正確な `/32` で、アップグレードのたびに更新している。
+- [ ] `api.clients` に oce-svc と Console のイングレスの Pod が載っている。
+- [ ] `channelEgress.enabled: false` で、`auth.baseUrl` が HTTPS で、`agentNativeAdmin.domain` が設定されている。
+- [ ] `occ installation install` が成功し、`occ installation get` が動く。
+- [ ] `OCC_API_KEY` は新しく発行したキー（ブートストラップキーではない）で、Secret に入っていて、更新日を控えてある。
+- [ ] すべての `dw-<workspace>` の Namespace が `ready` になる。
+- [ ] ファイアウォールで、agents プールと oce-svc から `api.openai.com:443` に届く。
+- [ ] `NON_AGENTIC=true` のとき、OCE はインストールされていない。
+
+### 注意点
+
+- **高可用性はない。** API は Recreate 戦略で 1 レプリカ、ワーカーは 0 か 1 です。アップグレード中は短い時間 503 エラーが出ます
+  （`chart/templates/deployments.yaml:22-32`）。
+- **OCC の API は公開しない。** NodePort、LoadBalancer、公開エンドポイントでは出しません。`api.trustedProxy` を設定するか、イングレスで
+  `X-Forwarded-*` を取り除かない限り、これらのヘッダーが付いたリクエストは拒否されます（`ref/settings/production.md:12-16,190-198`）。
+- **ClusterIP は平文の HTTP を使う。** そのため CNI やサービスメッシュが暗号化しない限り、`x-api-key` は暗号化されずに Pod のネットワークを通ります
+  （`ref/authentication/service-api-keys.md:11-13`、`chart/templates/service.yaml:8,13-16`）。
+- **oce-svc と OCC の間にプロキシを置くなら**、20 MiB のボディを受け付け、リクエストごととアイドルごとに 660 秒以上を許し、SSE を
+  バッファリングせずに中継させます（`OCE docs/guides/agent-http-chat.md:6-9`）。
+- **キーの発行:** 発行する側は、対象のプリンシパルの権限をすべて持っている必要があります。その Installation だけに紐付いた人間の
+  管理者は、ブートストラップのサービス管理者のキーを発行できません。新しいキーは 30 日目までに発行します
+  （`ref/authentication/service-api-keys.md:14-23,229-238`）。
+- **ネイティブ管理と本番チェック:** ネイティブ管理、OIDC、Google サインインのどれかがオンでないと、本番チェックは失敗します。
+  DoubleA はネイティブ管理をオフにするので、初日から OIDC を計画します（`guide/production-installation-preparation.md:272,329-331`、
+  `r88-step3-design.md:236`）。
+- **ストレージは増える:** Agent を停止しても Gateway のクレームは残ります。ディスクの使用量は、作った Agent ごとに（DoubleA のエージェントごとに 1 つ、R90）、
+  削除するまで増え続けます（`ref/drivers/kubernetes-compute/storage-and-credentials.md:30-43`）。
+- **データベースの IP の変更:** `/32` のリストで制限されるのは初期化の Job だけで、API とワーカーの外向き通信は開いています。
+  IP が変わると、インストールとアップグレードのフックが壊れます（`chart/templates/networkpolicies.yaml:37-81`）。
+- **アップグレード:** カナリアも自動ロールバックもありません。マイグレーション 0037 はロールバックできません。`--runtime-image` は、動いている
+  Agent をすべて再デプロイします（`guide/production-upgrade.md:3-21,406-416`）。
+- **ワークスペースのキーはコピーされる。** コピー先は OCC の PostgreSQL、テナントの Secret、ゲートウェイの env です。キーを変えるには、PATCH してから
+  再デプロイします（`guide/credential-lifecycle.md:63-89`）。
+
+## 9. Argo CD を使う Kubernetes
+
+<Status value="planned" />
+
+- **推奨:** Argo CD 3.6.4 は Agent Sandbox 0.5.2 と OpenShell 0.1.11 だけを同期します。OCC は `occ installation install` で 1 回だけ
+  インストールします（`guide/argocd.md:9-13,29,136-144`）。
+- **OCC を Argo で直接管理するのは実験的です。** 対応するのは、新規インストールと、同じリリース内での設定変更だけです。
+  `installation.argoCD.phase: bootstrap` と `worker.replicaCount: 0` で初期化し、その後 `installationId` を固定して
+  `verification` に切り替えます。同期は手動の全体同期だけにし、自動の prune は使いません（`guide/argocd-control-plane.md:3-13,45-70`）。
+- Argo が管理するリリースに対して、`occ installation install`、Helm のアップグレード、Helm のロールバックを実行してはいけません
+  （`guide/argocd-control-plane.md:9`）。
+- namespace は `oce-system` なので、`OCC_URL` = `http://openclaw-enterprise-api.oce-system.svc.cluster.local:8080` です。
+- `OCC_API_KEY` の Secret、データベースの URL、レシートは Git に入れません（`guide/argocd.md:44`）。Argo は同期のたびに Helm の
+  フックを再実行し、Git で元に戻してもデータベースは戻りません（`guide/argocd.md:15,150`）。
+
+## 10. AKS（Azure）
+
+<Status value="planned" />
+
+OCE には AKS のガイドがありません。AKS はプレビューで、モックの Terraform プランでしか確認されていません（`guide/kubernetes.md:16-20`）。
+行 8 を使い、下記の Azure の選択を加えます。「提案」とある行は DoubleA の提案で、OCE の文書には書かれていません。
+
+| 項目 | 選択 | 根拠 |
+|---|---|---|
+| ネットワーク | NetworkPolicy を強制する IPv4 のクラスター。例: Azure CNI powered by Cilium、または Calico | OCE は強制を必要とする（`guide/kubernetes.md:24-25`）。CNI の選択は提案 |
+| ノード | AMD64 のサイズ（例: Dsv5）を `oce-role=control` と `oce-role=agents` のプールに。コントロールプールは 16 GiB × 2 以上 | 提案。OCE のサンドボックスのテンプレートは AMD64 向け（`guide/kubernetes-setup.md:57`） |
+| イメージ | 固定したコミットでビルドして ACR に取り込み、kubelet の ID に AcrPull を付与する | ノード自体に取得権限が必要（`guide/production-installation.md:54-62`）。ACR は提案 |
+| PostgreSQL | Azure Database for PostgreSQL Flexible Server 18 か 17、プライベートアクセス、専用の `occ` データベース。最初はパスワード認証 | OCE は 18.6 を検証済みで、17.11 でもチェックは通る。それ以外のバージョンは未認定。verify-full が必要（`ref/settings/operations.md:45-58`）。Workload ID は任意で、チャートは設定しない（`guide/azure-postgresql.md:10,31-36`） |
+| ストレージ | 10Gi の Gateway のクレーム用に Azure Disk CSI（ブロックデバイス、暗号化、WaitForFirstConsumer） | 提案。要件: `guide/kubernetes.md:63-65` |
+| Console のイングレス | `api.clients` に載せたクラスター内のイングレスの Pod（Envoy Gateway または F5 NGINX Ingress）と `api.trustedProxy: generic` | Azure 用のプリセットはない（`chart/values.yaml:322-339`）。Pod の IP に直接送るロードバランサーは拒否される（提案） |
+| Console のサインイン | `auth.oidc` で Microsoft Entra を使う。issuer は `https://login.microsoftonline.com/<tenant>/v2.0`、`auth.scim.anchor: oid`、`auth.recoveryUserId` を設定する。DoubleA 自体の Entra ログインとは別のアプリ登録を使う | `guide/oidc-sign-in.md:31-36,58`、`OCE docs/guides/deploy/scim-users.md:15-22`。別のアプリ登録は提案 |
+| OCC のキー | Key Vault に置いて Secret に同期し、期限切れの前に更新する | 提案。Key Vault は OCE の Secret Driver ではない（`ref/drivers/secret.md:100-104`） |
+| 配置 | OCE を同じ VNet 内の専用の AKS クラスターに置く。共有クラスターはステージングだけ | 提案（`ref/drivers/kubernetes-compute.md:244`） |
+
+### チェックリスト: AKS が問題ないこと（行 8 に加えて）
+
+- [ ] リージョンで Kubernetes 1.35 以降を使える。
+- [ ] NetworkPolicy の強制がオンで、ノードプールが AMD64 でラベルが付いている。
+- [ ] OCE のイメージが ACR にあり、ノードが取得できる。
+- [ ] PostgreSQL が 18.6（検証済み）か 17.11（チェックは通る）で、`verify-full` を使い、その CA が `database.caSecretName` にある。
+- [ ] `cluster.cidrs` に AKS の API サーバーの `/32` があり、AKS をアップグレードするたびに確認している。
+- [ ] DNS と TLS が Console のホストをカバーし、`agentNativeAdmin.domain` が設定されていて、Entra の OIDC が動く。
+- [ ] OCC のキーが Key Vault にあり、更新日を控えてある。
+- [ ] NAT の外向き通信で `api.openai.com:443` に届き、API の Pod から Entra のトークンと JWKS のホストに届く（`guide/oidc-sign-in.md:25-27`）。
+- [ ] Python のサービスに Dockerfile がある。まだない: [AKS へのデプロイ](/ja/docs/config/aks) を参照。
+
+## 11〜13. EKS、GKE、OpenShift（対象外）
+
+- **EKS:** OCE 唯一のマネージドクラウドの手順です。OpenShell が本番向けに認定されていないため、評価用のみです。ページの「human-verified」の表示は
+  古い版から引き継いだもので、ページ自身が「以前の確認は書き直した手順の検証ではない」と書いています
+  （`guide/eks-openshell-setup.md:3,11-12,40`）。VPC CNI の strict モード、EBS CSI、プライベートの RDS、`linux/amd64` の ECR を使います。
+  デフォルトの RuntimeDefault の seccomp プロファイルが Codex の bubblewrap サンドボックスをブロックしたため、Dedicated Codex にはすべてのノードにカスタムの
+  `runtime.codexSeccompProfile` が必要です（`guide/codex-sandbox.md:65-73`）。クラスターを削除しても、EBS、RDS、ECR、NAT、ロードバランサーの
+  リソースは残り、費用がかかり続けます（`guide/eks-cleanup.md:15-17`）。
+- **GKE:** モックの Terraform プランだけのプレビューです。実際のインストールは検証されていません（`guide/kubernetes.md:16-17`）。Google の
+  *サインイン* は Console のサインイン方法で、GKE とは関係ありません。
+- **OpenShift:** `restricted-v2` での手順が文書化されています。`controlPlane.podIdentity: admission` と、Installation の
+  `podIdentity: admission` を設定します。`cluster.port` は通常 6443 です。RuntimeDefault が Dedicated Codex のサンドボックスをブロックし、
+  OpenShell もそこでは認定されていません（`guide/openshift.md:19-39,50-67`）。
+
+## 未決事項
+
+1. **Docker Desktop 内蔵の Kubernetes。** OCE では未確認です。k3d（行 1）を唯一のローカルの方法のままにしますか。
+2. **本番の配置。** OCE の本番ガイドは Dedicated Codex + OpenShell としています。設計は Dedicated OpenClaw + OpenShell としていますが、
+   Console はこれを「Experimental」と表示しています（`OCE docs/contributing/console-storybook-agent-workflows.md:45`）。
+3. **クラウドのサインイン。** 初日から Entra の OIDC を使いますか（本番チェックに必要です）。それとも、ワイルドカード DNS を使うネイティブ管理にしますか。
+4. **テナント RoleBinding。** 自動で作る仕組みを使いますか。それとも、運用者が RoleBinding を用意した `existingNamespace` を使いますか。
+5. **Kubernetes 上の Codex サンドボックス。** 現在は `docker run -i` を使っていますが、これは Pod の中では動きません。
+
+<Cards>
+  <Card title="AKS へのデプロイ" href="/ja/docs/config/aks" description="DoubleA 自体の、計画中のクラウド構成。" />
+  <Card title="機能フラグ" href="/ja/docs/config/flags" description="NON_AGENTIC と ConfigMap doublea-flags。" />
+  <Card title="連携" href="/ja/docs/config/integrations" description="ワークスペースごとの OpenAI キーと GitHub App。" />
+  <Card title="ローカルで動かす" href="/ja/docs/config" description="この Mac 上の Compose のインフラとサービス。" />
+</Cards>

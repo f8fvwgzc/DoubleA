@@ -1,0 +1,262 @@
+---
+title: キャパシティの計算
+description: work-svc のプロセス数、Postgres のプール、リアルタイムのストリーム、Redis のファンアウト、oce-svc のランのキューを見積もる方法。前提にはすべてラベルを付けています。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/oce-svc/app/db.py" />
+  <Src path="services/oce-svc/app/config.py" />
+  <Src path="services/oce-svc/app/seeds.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/runners/codex.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="frontend/src/lib/persist.ts" />
+  <Src path="Makefile" />
+</Sources>
+
+このページは「DoubleA は何人のユーザーに対応できるか」という問いを、確かめられる計算に置き換えます。2 種類の数値が混ざっています。
+**コード上の制限**（正確な値）と、**前提**（A1、A2 … とラベルを付けたもの。方法を示すために作った値で、計測したものではありません）です。
+前提を計測値に置き換えれば、同じ手順で本当の答えが得られます。主な道具は [リトルの法則](/ja/docs/math/littles-law) です。
+
+<Callout type="warn" title="ここにある数値はどれも計測値ではない">
+DoubleA は負荷テストをしていません。「A…」と付いた値はすべて前提です。実装済みの制限はコードから引用しています。
+</Callout>
+
+## 入力
+
+**コード上の制限** <Status value="built" />
+
+| 制限 | 値 |
+|---|---|
+| work-svc のプロセスごとの Postgres プール | `pool_size=5`、`max_overflow=10` → 最大 15 接続 |
+| oce-svc のプロセスごとの Postgres プール | `pool_size=5`、`max_overflow=10` → 最大 15 |
+| リアルタイムのハートビート | 15 s 無通信が続くと、ストリームごとに ping を 1 回 |
+| リアルタイムのキャッチアップ | 最大 1 000 イベント、超えると `reset` |
+| グラフ同期 | 200 イベントまたは 200 ms ごとのバッチ、プロセスごとに 10 000 件のキュー |
+| oce-svc のワーカー | インスタンスあたり 5: `OCE_WORKERS` = 4。ただし最低でも `MAX_RUNS_PER_WORKSPACE` + 1 |
+| ワークスペースあたりのラン数 | `MAX_RUNS_PER_WORKSPACE` = 4 |
+| ワークスペース内のエージェントあたりのラン数 | `chat-safe` 4、`plan-safe` 2、`code-sandboxed` 1 |
+| コードのランごとのサンドボックス | `--cpus 2`、`--memory 4g` |
+| Redis でのランのトークンの保持 | `runs.start` から 1 800 s |
+| ブラウザのクエリキャッシュ | `staleTime` 30 s、ウィンドウのフォーカス時に再取得 |
+
+**前提**（ラベル付き、計測値ではない）
+
+| Id | 前提 | 値 |
+|---|---|---|
+| A1 | ピーク時のアクティブユーザー | 2 000 |
+| A2 | アクティブユーザーあたりのリクエスト | 毎秒 0.1（毎分 6: ページの読み込み、フォーカス時の再取得、書き込み） |
+| A3 | REST リクエストが work-svc 内で過ごす平均時間 | 40 ms |
+| A4 | REST リクエストあたりの CPU 時間 | 4 ms |
+| A5 | 安全な最大利用率 | 0.6 |
+| A6 | リクエストが Postgres の接続を保持する時間 | 20 ms |
+| A7 | `propose-tasks` の呼び出し | 20 s に 1 回、それぞれ最大 180 s 待つ |
+| A8 | ピーク時に開かれるブラウザのタブ | 1 時間あたり 1 200 |
+| A9 | タブが開いている時間 | 2 時間 |
+| A10 | 最大のワークスペース | 開いているストリーム 300、毎秒 2 回の書き込み |
+| A11 | `data` 付きの `sync` フレーム 1 つのサイズ | 1.5 KB |
+| A12 | `graph.ingest` 1 回の所要時間 | 100 ms |
+| A13 | チャットのラン | 毎分 3、それぞれ 60 s |
+| A14 | コードのラン | 1 時間あたり 6、それぞれ 15 分 |
+
+```mermaid
+flowchart TD
+  A["前提 A1–A14<br/>とコード上の制限"] --> R["リクエストレート<br/>λ = N · r"]
+  R --> L["処理中の数<br/>L = λ · W"]
+  L --> P["work-svc のプロセス"]
+  L --> D["Postgres の接続"]
+  L --> S["開いているストリームと Redis"]
+  L --> O["oce-svc のワーカーとスロット"]
+  P --> M["負荷をかけて計測"]
+  D --> M
+  S --> M
+  O --> M
+  M -->|"前提を置き換える"| A
+```
+
+<Steps>
+<Step>
+### リクエストレート
+
+$$
+\lambda = N \cdot r = 2\,000 \cdot 0.1 = 200\ \text{req/s}
+$$
+
+ここで:
+- $\lambda$ は work-svc に届く REST リクエストのレートです。
+- $N$ はピーク時のアクティブユーザー数です（A1）。
+- $r$ はアクティブユーザー 1 人の毎秒のリクエスト数です（A2）。
+</Step>
+<Step>
+### work-svc のプロセス
+
+まず、同時に処理中のリクエストがいくつあるかを求めます（リトルの法則）。
+
+$$
+L = \lambda \cdot W = 200 \cdot 0.040 = 8
+$$
+
+ここで $L$ は work-svc 内にあるリクエストの平均数、$W$ は各リクエストがそこで過ごす平均時間です（A3）。
+同時に 8 リクエストなら asyncio には楽な量です。制約は CPU です。Python のプロセス 1 つは、Python のコードをおよそ 1 コアで実行します。
+
+$$
+\mu = \frac{1}{s_\text{cpu}} = \frac{1}{0.004} = 250\ \text{req/s}
+\qquad
+n = \left\lceil \frac{\lambda}{\rho_\text{max} \cdot \mu} \right\rceil + 1
+= \left\lceil \frac{200}{0.6 \cdot 250} \right\rceil + 1 = 2 + 1 = 3
+$$
+
+ここで:
+- $\mu$ は 1 プロセスが処理できる毎秒の最大リクエスト数です。
+- $s_\text{cpu}$ はリクエストあたりの CPU 時間です（A4）。
+- $\rho_\text{max}$ は許容する最大の利用率です（A5）。1 に近づくと待ち時間が爆発するからです。
+- $n$ はプロセス（Pod）の数です。$+1$ は、Pod が 1 つ落ちているときやデプロイ中でも目標を保つためです。
+</Step>
+<Step>
+### Postgres の接続
+
+使用中の接続数も同じ法則に従います。ただし、リクエストが接続を**保持する**時間を使います。
+
+$$
+L_\text{db} = \lambda \cdot W_\text{db} = 200 \cdot 0.020 = 4
+$$
+
+ここで $W_\text{db}$ はリクエストあたりの保持時間です（A6）。3 つの Pod で使用中の接続が 4 つなら、Pod あたり約 1.3 で、
+`pool_size` の 5 を大きく下回ります。
+
+長い保持があると状況が変わります。`propose-tasks` は oce-svc を待つ間、セッションを保持し続けます。
+
+$$
+L_\text{hold} = \lambda_p \cdot W_p = 0.05 \cdot 180 = 9
+$$
+
+ここで $\lambda_p$ はその呼び出しのレート、$W_p$ はそれぞれが接続を保持する時間です（A7）。めったに使われない 1 つのルートが 9 接続を占有し、
+これは通常のトラフィック全体より多くなります。プールを大きくするより、長い待ちの前にセッションを解放するほうが安上がりです。
+
+データベースにも独自の上限があります。Postgres のデフォルトは `max_connections = 100` です（マネージドのサーバーはティアごとに独自の値を設定します）。
+
+$$
+15\,(n_w + n_o) \le C_\text{max} - C_\text{res}
+\quad\Rightarrow\quad
+15\,(3 + 2) = 75 \le 100 - 10 = 90
+$$
+
+ここで:
+- $15$ は 1 プロセスが開ける最大の接続数です（5 + オーバーフロー 10）。
+- $n_w$ と $n_o$ は work-svc と oce-svc のプロセス数です（どちらも同じ Postgres を使います。context-svc は使いません）。
+- $C_\text{max}$ はサーバーの `max_connections` です。
+- $C_\text{res}$ はマイグレーション、管理作業、監視のための予備です（前提: 10）。
+
+oce-svc のプロセスが 2 つなら、work-svc のプロセスは最大 4 つまでです。それを超えるなら、前段にプーラー（PgBouncer）を置くか、
+`max_overflow` を下げます。これは設計上の選択肢で、実装はしていません。
+</Step>
+<Step>
+### 開いているリアルタイムのストリーム
+
+$$
+L_\text{streams} = \lambda_\text{open} \cdot W_\text{open} = \frac{1\,200}{3\,600} \cdot 7\,200 = 2\,400
+$$
+
+ここで $\lambda_\text{open}$ は毎秒タブが開かれるレート（A8）、$W_\text{open}$ はタブが開いている秒数です（A9）。
+
+開いているストリーム 1 つの現在のコスト: ingress を通る長時間の HTTP 接続が 1 つ、work-svc の Pod 内の asyncio タスクが 1 つ、
+そして **Redis の接続が 1 つ**（ストリームごとに自分のサブスクリプションを持つため）。つまり 2 400 ストリーム ≈ Redis 接続 2 400 で、
+Pod が 3 つなら Pod あたり 800 です。Redis のデフォルトでは 10 000 クライアントまで許されます（`maxclients`）。ハートビートは安価です。
+すべてが静かなときでも、最大で毎秒 $2\,400 / 15 = 160$ 回の ping です。
+</Step>
+<Step>
+### イベントごとの Redis のファンアウト
+
+1 回の書き込みが 1 件のメッセージを publish し、Redis はサブスクライブしているストリームごとに 1 つずつコピーを届けます。
+
+$$
+D = \sum_{w} \lambda_w \cdot S_w
+$$
+
+ここで:
+- $D$ は Redis が work-svc に送る（そして work-svc がブラウザに転送する）毎秒のフレーム数です。
+- $\lambda_w$ はワークスペース $w$ の書き込みレートです。
+- $S_w$ はワークスペース $w$ で開いているストリームの数です。
+
+計算例。最大のワークスペース（A10）は $2 \cdot 300 = 600$ フレーム/秒で、およそ $600 \cdot 1.5\ \text{KB} = 0.9\ \text{MB/s}$ です（A11）。
+さらに、それぞれストリーム 70、毎秒 0.3 回の書き込みの小さなワークスペースが 30 個あるとします（これも前提です）。$30 \cdot 0.3 \cdot 70 = 630$。
+合計は $D \approx 1\,230$ フレーム/秒で、それぞれがストリームごとに 1 回ずつ JSON としてパースされます。
+
+設計上の選択肢（実装しておらず、要件にもありません）: **Pod ごと、ワークスペースごとに 1 回だけ**サブスクライブし、メモリ上でファンアウトします。
+そうすれば Redis は Pod ごとに 1 つのコピーを送るだけなので、大きなワークスペースのコストは毎秒 600 件ではなく $2 \cdot 3 = 6$ 件になります。
+</Step>
+<Step>
+### グラフ同期のスループット
+
+例での書き込みレートの合計: $\lambda_\text{writes} = 2 + 30 \cdot 0.3 = 11$ 件/秒、Pod あたり約 3.7 件です。
+
+$$
+\mu_\text{sync} \le \frac{B}{t_\text{call}} = \frac{200}{0.1} = 2\,000\ \text{events/s per pod}
+\qquad
+t_\text{buffer} = \frac{Q_\text{max}}{\lambda_\text{pod}} = \frac{10\,000}{3.7} \approx 2\,700\ \text{s}
+$$
+
+ここで:
+- $\mu_\text{sync}$ は、バッチが満杯のときに 1 つの Pod がプッシュできる毎秒の最大イベント数です。
+- $B = 200$ はバッチサイズ、$t_\text{call}$ は `graph.ingest` 1 回の所要時間です（A12）。
+- $t_\text{buffer}$ は、context-svc が落ちていて何も排出されないとき、キューが書き込みを吸収できる時間です。
+- $Q_\text{max} = 10\,000$ はキューの上限、$\lambda_\text{pod}$ は Pod あたりの書き込みレートです。
+
+つまり最も古いイベントが破棄されるまで約 45 分あり、破棄されたものもキャッチアップで戻ってきます。
+</Step>
+<Step>
+### oce-svc のランのキュー
+
+種類ごとの実行中のラン数:
+
+$$
+L_\text{chat} = 0.05 \cdot 60 = 3
+\qquad
+L_\text{code} = \frac{6}{3\,600} \cdot 900 = 1.5
+$$
+
+ここで各 $L$ は、毎秒のランの到着レート（A13、A14）にランの平均時間（秒）を掛けたものです。
+
+次に、すべてが**1 つのワークスペース**で起きると仮定して、制限と比べます。
+
+$$
+\rho_\text{ws} = \frac{L_\text{chat} + L_\text{code}}{4} = \frac{4.5}{4} = 1.125
+\qquad
+\rho_\text{coder} = \frac{L_\text{code}}{1} = 1.5
+$$
+
+ここで $\rho_\text{ws}$ はワークスペースあたり 4 ランを、$\rho_\text{coder}$ は `code-sandboxed` の「ワークスペース内のエージェントあたり 1 ラン」を使います。
+どちらも 1 を超えているので、キューは際限なく伸びます。さらに悪いことに、1 800 s を超えて待ったランは失敗します。Redis 上でランのトークンが期限切れになるからです。
+
+数字で見た対策: コードのハーネスの `max_concurrent` を 3 に上げ（$\rho = 0.5$）、`MAX_RUNS_PER_WORKSPACE` を 8 に上げ（$\rho = 0.56$）、
+全体で $c \ge 4.5 / 0.7 \approx 6.4$、つまり 7 以上のワーカーを用意します。このとき oce-svc のインスタンス 1 つですでに 9 ワーカーになります。
+`MAX_RUNS_PER_WORKSPACE` + 1 が `OCE_WORKERS` より大きければ、インスタンスはその数のワーカーを動かすからです。
+サンドボックスの予算: 平均で $1.5 \cdot (2\ \text{CPU}, 4\ \text{GB}) = 3\ \text{CPU}, 6\ \text{GB}$、コードのランが同時に 3 つなら最大 6 CPU、12 GB です。
+</Step>
+</Steps>
+
+## 計測し直す方法 <Status value="planned" />
+
+方法はそのままで、入力が変わります。順番に:
+
+1. **現実的なワークスペースを用意する**: `make seed` を実行し、リストが実際の規模に近づくまで Issue を追加します。
+2. **負荷をかける**: ユーザーの動きを再現するスクリプト（k6 か Locust。どちらもまだリポジトリにありません）を使います。アプリを読み込み、
+   ページを開き、フォーカス時に再取得し、毎分 1 回書き込み、タブごとにストリームを 1 つ開いたままにします。
+3. **ルートごとに $\lambda$ と $W$ を計測する**: これには [信頼性の目標](/ja/docs/reliability) にある計時ミドルウェアが必要です。
+   現在の uvicorn のアクセスログには所要時間がありません。
+4. **$L$ を直接計測し**、$L = \lambda W$ を確かめます。一致しなければ、どちらかの計測が誤っています。
+   - Postgres: `SELECT state, count(*) FROM pg_stat_activity GROUP BY state;`
+   - Redis: `INFO clients`、`PUBSUB NUMSUB ws:<id>`、`LLEN oce:queue`
+   - ラン: `oce.runs` の `started_at - created_at`
+5. **p95 レイテンシが曲がるまで負荷を上げる**: その折れ曲がり点が本当の $\mu$ です。ピーク負荷はその約 60〜70 % に保ちます。
+6. **計測値で A1–A14 を上書きする**: このページに書き込みます。
+
+<Cards>
+  <Card title="リトルの法則" href="/ja/docs/math/littles-law" description="L = λW、利用率、そして 100 % 付近でキューが爆発する理由。" />
+  <Card title="ボトルネックを避ける" href="/ja/docs/reliability/bottlenecks" description="負荷が最初に集中する場所と、それを確認するコマンド。" />
+  <Card title="レジリエンス" href="/ja/docs/reliability/resilience" description="制限、リトライ、各制限で何が起きるか。" />
+  <Card title="SLO の数学" href="/ja/docs/math/slo" description="99.9 % の目標に各部品のコピーがいくつ必要か。" />
+</Cards>

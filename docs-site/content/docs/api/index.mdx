@@ -1,0 +1,241 @@
+---
+title: Three doors
+description: How to talk to DoubleA. REST for the browser, JSON-RPC between services, realtime streams for live updates.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/utils/errors.py" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="services/work-svc/app/features/rpc.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="frontend/vite.config.ts" />
+  <Src path="frontend/openapi-ts.config.ts" />
+  <Src path="specs/api.md" />
+</Sources>
+
+DoubleA has three ways in. This page says which door to use, who may use it, how it checks the caller,
+and what the messages and errors look like.
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>frontend · :5173"]
+  subgraph W["work-svc · :8100"]
+    REST["<b>REST</b><br/>/api/v1/*"]
+    RT["<b>Realtime</b><br/>SSE /api/v1/stream<br/>WS /api/v1/ws"]
+    RPC["<b>JSON-RPC 2.0</b><br/>POST /rpc"]
+  end
+  C["<b>context-svc</b><br/>:8101 · own /rpc"]
+  O["<b>oce-svc</b><br/>:8102 · own /rpc"]
+  B -- "Bearer JWT" --> REST
+  B -- "Bearer or first frame" --> RT
+  C -- "x-service-token" --> RPC
+  O -- "x-service-token + run token" --> RPC
+  REST -- "JSON-RPC client" --> C
+  REST -- "JSON-RPC client" --> O
+```
+
+| Door | Endpoint | Who calls it | How the caller is checked | Status |
+|---|---|---|---|---|
+| REST | `/api/v1/...` | the browser, only | `Authorization: Bearer <access JWT>` on every non-public path | <Status value="built" /> |
+| JSON-RPC 2.0 | `POST /rpc`, `GET /rpc/methods` | other services, only | `x-service-token` header when `SERVICE_RPC_TOKEN` is set | <Status value="built" /> |
+| Realtime | `GET /api/v1/stream`, `/api/v1/ws` | the browser | Bearer header (SSE) or the first frame (WebSocket) | <Status value="built" /> |
+
+The browser talks only to work-svc. work-svc calls context-svc and oce-svc over their own `/rpc`.
+
+## Door 1: REST (browser → work-svc)
+
+<Steps>
+<Step>
+
+### Prefix and format
+
+Every route lives under `/api/v1` and speaks JSON. In local dev, Vite proxies `/api` (WebSockets too) to
+`http://127.0.0.1:8100`. Vite does not proxy `/rpc`.
+
+</Step>
+<Step>
+
+### Bearer token
+
+`TokenMiddleware` checks `Authorization: Bearer <access JWT>` before any route runs. It skips only a short
+public list (`PUBLIC` in `token.py`): health, docs, `/openapi.json`, `/api/v1/config`, the login routes and
+`/rpc` + `/rpc/methods`. A bad, expired or revoked token gets 401 with `WWW-Authenticate: Bearer`.
+See [Login and tokens](/en/docs/auth/login).
+
+</Step>
+<Step>
+
+### Errors
+
+FastAPI's shape: `{"detail": "<message>"}`. The helpers in `utils/errors.py` give 401, 403, 404, 409 and 422.
+Request validation gives 422 with a list: `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}`.
+A Cedar deny is 403 `"Cedar denied '<action>'"`.
+
+</Step>
+<Step>
+
+### PATCH
+
+PATCH sends only the fields that changed. The server reads them with `model_dump(exclude_unset=True)` and
+returns the **full** updated object, so the client can replace its cache entry.
+
+</Step>
+<Step>
+
+### OpenAPI and the client
+
+work-svc serves its OpenAPI at `/openapi.json`. The frontend copies it to `frontend/openapi/work-svc.json` and
+generates its typed client with **Hey API openapi-ts** into `frontend/src/api/gen/` (never edited by hand).
+The generated REST reference is at [/en/docs/api/rest](/en/docs/api/rest): it has <Fact k="operations" /> operations today.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Spec and code differ: status codes">
+`specs/api.md` lists 401/403/404/409/422. The code also returns 400 (bad input in a few routes), 413 (upload too
+big), 502 (oce-svc failed) and 503 (oce-svc or context-svc unreachable, oce-svc `-32013`, `SECRETS_KEY` missing).
+</Callout>
+
+## Door 2: JSON-RPC 2.0 (service ↔ service)
+
+Every service has the same small server from `libs/common/doublea_common/jsonrpc.py`: `POST /rpc` runs a
+method, `GET /rpc/methods` lists the method names. Methods are named `area.verb` (`issues.get`, `sync.events`).
+
+<Steps>
+<Step>
+
+### Who may call it
+
+Only services. `/rpc` is in work-svc's public list, so there is no Bearer check. Two things protect it:
+
+1. **The service token.** When the env var `SERVICE_RPC_TOKEN` is set, every `POST /rpc` must send the same
+   value in `x-service-token` (compared with `hmac.compare_digest`). Wrong or missing → error `-32003`
+   `"service token required"`. When it is unset (local dev), `/rpc` is open. `JsonRpcClient` adds the header
+   by itself when the env var is set.
+2. **The ingress never routes `/rpc`.** This is a design rule. The ingress is not built yet (`k8s/` is parked)
+   <Status value="planned" />.
+
+`GET /rpc/methods` has no guard: it only lists names.
+
+</Step>
+<Step>
+
+### The envelope
+
+A request is an object with `"jsonrpc": "2.0"`, a string `method`, named `params` (an object, never an array)
+and an `id`. The answer has the same `id` and either `result` or `error`.
+
+```json
+{"jsonrpc": "2.0", "id": 7, "method": "sync.head", "params": {}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 7, "result": {"sync_id": 4211}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 7, "error": {"code": -32004, "message": "repository not found"}}
+```
+
+Every answer is HTTP 200, errors included. Read `error.code`, not the HTTP status.
+
+</Step>
+<Step>
+
+### Params
+
+Params are passed to the handler as keyword arguments. Unknown names → `-32602 "Unknown params: [...]"`.
+Plain params are **not** type-checked. A missing param, a bad UUID or a bad enum value fails inside the
+handler and comes back as `-32603` with Python's error text. Only a handler that takes one Pydantic model is
+validated (`-32602 "Invalid params"` with the Pydantic errors in `data`). No work-svc method does that today.
+
+</Step>
+<Step>
+
+### Batch and notifications
+
+- **Batch:** send a JSON array of requests. You get an array of answers, in order.
+- **Notification:** a request without `id`. On success it gets no answer: nothing in a batch, `{}` for a single
+  request. If it fails, you still get an error object with `"id": null`.
+
+```json
+[
+  {"jsonrpc": "2.0", "id": 1, "method": "sync.head", "params": {}},
+  {"jsonrpc": "2.0", "method": "system.config", "params": {}}
+]
+```
+
+```json
+[{"jsonrpc": "2.0", "id": 1, "result": {"sync_id": 4211}}]
+```
+
+</Step>
+</Steps>
+
+### Error codes
+
+| Code | Name in `jsonrpc.py` | When |
+|---|---|---|
+| `-32700` | `PARSE_ERROR` | The body is not JSON. `id` is `null`. |
+| `-32600` | `INVALID_REQUEST` | Not an object with `"jsonrpc": "2.0"` and a string `method`. |
+| `-32601` | `METHOD_NOT_FOUND` | No method with that name. |
+| `-32602` | `INVALID_PARAMS` | `params` is not an object, or has unknown names. Services also use it for bad values (work-svc: unknown `sync.export` kind, unknown artifact kind). |
+| `-32603` | `INTERNAL_ERROR` | Any other exception in the handler. The message is the exception text. |
+| `-32000` | `APP_ERROR` | Only the client uses it, as the default when an error has no code. No server raises it. |
+| `-32003` | `FORBIDDEN` | Service token missing or wrong, Cedar denied, `NON_AGENTIC=TRUE`, or a bad run token. |
+| `-32004` | literal (work-svc), `NOT_FOUND` (context-svc, oce-svc) | The thing asked for does not exist, or is not in that workspace. |
+
+Some codes are service-specific: work-svc uses `-32010` (GitHub App not configured) and `-32011` (GitHub API
+error). oce-svc uses `-32009` (wrong run, proposal or approval state), `-32010` (no instance holds the run),
+`-32012` (models not configured) and `-32013` (try again: OpenClaw Enterprise did not take a new agent, or OpenAI
+did not answer the prompt enhancer, R90). The same number can mean different things in two services.
+
+<Callout type="warn" title="Spec and code differ: RPC error codes">
+`specs/api.md` names only `-32003` and `-32004`. The code also returns `-32602`, `-32603`, and the
+service-specific codes above.
+</Callout>
+
+### How to call `/rpc` with curl
+
+work-svc runs on `:8100` in local dev. Leave out the `x-service-token` line when `SERVICE_RPC_TOKEN` is unset.
+
+```bash
+# list the methods
+curl -s http://127.0.0.1:8100/rpc/methods
+
+# call one method
+curl -s http://127.0.0.1:8100/rpc \
+  -H 'content-type: application/json' \
+  -H "x-service-token: $SERVICE_RPC_TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"system.config","params":{}}'
+```
+
+```json
+{"jsonrpc": "2.0", "id": 1, "result": {"non_agentic": false}}
+```
+
+`non_agentic` follows the env var `NON_AGENTIC`. When the variable is missing it is `true`.
+
+## Door 3: Realtime (work-svc → browser)
+
+Every write that goes through `events.commit()` adds one `activity_log` row. Its id is the **sync_id**.
+work-svc publishes it on Redis and fans it out to open streams.
+
+| Transport | Endpoint | Auth |
+|---|---|---|
+| SSE | `GET /api/v1/stream?ws=<id>&since=<sync_id>` | Bearer header, so the client uses `fetch` streaming, not `EventSource` |
+| WebSocket | `/api/v1/ws` | first frame `{"type":"auth","token":"…","ws":"…","since":N}` |
+| Catch-up | `GET /api/v1/workspaces/{ws_id}/sync?since=N` | Bearer |
+
+All three check Cedar `workspace.read`. Frames, catch-up rules and reconnects: [Realtime](/en/docs/api/realtime).
+
+<Cards>
+  <Card title="REST reference" href="/en/docs/api/rest" description="Every work-svc route, generated from OpenAPI." />
+  <Card title="work-svc JSON-RPC" href="/en/docs/api/rpc-work" description="Each method with params, examples and errors." />
+  <Card title="context-svc JSON-RPC" href="/en/docs/api/rpc-context" description="Graph, search and context packs." />
+  <Card title="oce-svc JSON-RPC" href="/en/docs/api/rpc-oce" description="Runs, agents, skills and harnesses." />
+  <Card title="Realtime" href="/en/docs/api/realtime" description="SSE, WebSocket, catch-up and run streams." />
+</Cards>

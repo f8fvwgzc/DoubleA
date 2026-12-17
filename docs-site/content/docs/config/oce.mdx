@@ -1,0 +1,478 @@
+---
+title: OpenClaw Enterprise by environment
+description: What OpenClaw Enterprise and DoubleA need on each target (local Mac, Docker, Kubernetes, AKS, other clouds), with a checklist to confirm the configuration is okay.
+status: mixed
+---
+
+<Sources>
+  <Src path="scripts/oce-up.sh" />
+  <Src path="scripts/oce-key.sh" />
+  <Src path="scripts/oce-check.sh" />
+  <Src path="scripts/oce-down.sh" />
+  <Src path="Makefile" />
+  <Src path=".env.example" />
+  <Src path="services/oce-svc/docs/oce.md" />
+  <Src path="services/oce-svc/app/config.py" />
+  <Src path="k8s/apps/services.yaml" />
+  <Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />
+  <Src path="aidlc-docs/construction/plans/r88-step3-design.md" />
+  <Src path="specs/deploy.md" />
+</Sources>
+
+This page answers "we want to run DoubleA with OpenClaw Enterprise (OCE) somewhere. What must be set, and how do I
+know it is okay?". OCE is the agent platform that runs DoubleA's chat and plan runs (R88). We pin it to commit
+`96bbb2537e33`, checked out in `.data/oce/src` (git-ignored). OCE has no releases yet, so its API may change
+(`r88-step3-design.md:461`).
+
+How to read references: `guide/…` = `.data/oce/src/docs/guides/deploy/…`, `ref/…` = `.data/oce/src/docs/reference/…`,
+`chart/…` = `.data/oce/src/deploy/helm/openclaw-enterprise/…`, and `OCE …` = another file in the checkout. Other paths
+are in this repo.
+
+<Callout type="info" title="What works today (2026-12-17)">
+- **Local Mac on k3d works.** `make oce-up` runs cluster `occ-dev-doublea` (Kubernetes-only profile, sandbox `none`).
+  `make oce-key` saved `OCC_URL` and `OCC_API_KEY` in `.env` without printing them, and `make oce-check` passed all three
+  checks: Console page, admin sign-in and the OCC API with the key (`r88-openclaw-enterprise.md:55-70`).
+- **oce-svc calls OCE (step 3, built).** It reads `OCC_URL` and `OCC_API_KEY` (`services/oce-svc/app/config.py:37-44`),
+  pushes one Namespace and one Credential Source per workspace and one Agent per DoubleA agent (R90), and runs chat
+  and plan there (`services/oce-svc/docs/oce.md`). Live, the first deploy stopped at OCE's startup model check
+  (`RUNTIME_MODEL_PROBE_FAILED`, `billing`: the OpenAI account had no credits), so no chat turn has run on OCE yet.
+- **The Kubernetes and cloud rows we target (any Kubernetes, Argo CD, AKS) are planned.** Nothing runs there.
+</Callout>
+
+## At a glance
+
+Bold rows are the ones DoubleA plans to use.
+
+| # | Target | Use it for DoubleA? | How to install | Today | Source |
+|---|---|---|---|---|---|
+| 1 | **Local Mac**: Compose infra + OCE on k3d | **Yes.** It is OCE's default local profile and our only local target | `make oce-tools oce-src agentic-on oce-up` | <Status value="built" /> | `ref/cli/local-development.md:7,117-119`; `Makefile` (OCE targets) |
+| 2 | OCE hybrid: control plane in Compose, Agents on k3d | No. Our scripts never set it, and it adds nothing for us | `OCC_DEVELOPMENT_CONTROL_PLANE=compose` + `occ dev up` | not supported | `scripts/oce-up.sh`; `guide/local-kubernetes-development.md:120-139` |
+| 3 | OCE Docker Compute (an OCE preview) | No. It cannot deploy Agents, so there is no chat | `OCC_DEVELOPMENT_COMPUTE_DRIVER=docker occ dev up` | not supported | `ref/drivers/docker-compute.md:24-31` |
+| 4 | Podman instead of Docker | No. Our scripts and Compose call Docker. OCE itself needs rootful Podman | rootful `podman machine` | not supported | `scripts/oce-up.sh`; `Makefile:4`; `guide/local-kubernetes-podman.md:24-64` |
+| 5 | Docker Desktop's own Kubernetes | Not checked for OCE. Use row 1: k3d already runs inside Docker Desktop | — | open question | `specs/deploy.md:8` |
+| 6 | OCE SSH Compute (Agents as systemd units) | No. It has no model Credential Sources | — | not supported | `ref/drivers/ssh-compute.md:19-29` |
+| 7 | **Linux AMD64 host + OpenShell sandbox** | Later. It does not run on Apple Silicon | `occ dev up` with `OCC_DEVELOPMENT_SANDBOX_DRIVER=openshell` | <Status value="planned" /> | `services/oce-svc/docs/oce.md:150`; `guide/local-setup.md:81-115` |
+| 8 | **Any Kubernetes** (Helm, owned by the `occ` CLI) | Yes, with caveats: OCE is pre-1.0 | prepare cluster → routing controllers → images → values → `occ installation install` | <Status value="planned" /> | `guide/production-installation.md:13-17` |
+| 9 | Kubernetes with Argo CD | Only for the dependencies. Direct Argo ownership of OCC is experimental | Argo syncs Agent Sandbox and OpenShell; `occ` installs OCC | <Status value="planned" /> | `guide/argocd.md:3-15` |
+| 10 | **AKS (Azure)** | Our cloud target. OCE calls AKS a preview that is not verified live | row 8 on AKS | <Status value="planned" /> | `guide/kubernetes.md:16-20`; `specs/deploy.md:9-12` |
+| 11 | EKS (AWS) | Not our target. It is OCE's only managed-cloud recipe, for evaluation only | OCE EKS guides | not planned | `guide/eks-openshell-setup.md:11-12` |
+| 12 | GKE (Google Cloud) | Not our target. There is no OCE guide | row 8 | not planned | `guide/kubernetes.md:16-17` |
+| 13 | OpenShift | Not our target. It is documented, but the Codex sandbox and OpenShell are not qualified there | row 8 + OCE OpenShift page | not planned | `guide/openshift.md:35-39` |
+
+## What each target needs
+
+Rows 5 and 6 have nothing to configure.
+
+| # | OCE settings | DoubleA settings | Sign-in (operators only) | Sandbox | Size |
+|---|---|---|---|---|---|
+| 1 | Set by `oce-up.sh`: API `127.0.0.1:3000`, Console `:8443`, k3d API `:6443`, cluster `occ-dev-doublea`, state `.data/oce/state`, sandbox `none`, k3d node DNS `1.1.1.1` on macOS for a new cluster | `.env`: `NON_AGENTIC=FALSE`, plus `OCC_URL` and `OCC_API_KEY`, which `make oce-key` writes | Password: `admin@development.openclaw.invalid` + the generated password file. Trust the local CA first | None. Embedded Agents, for development only | Docker VM: 12 GiB memory (7.65 GiB failed) and about 20 GB free disk |
+| 2 | Row 1 + `OCC_DEVELOPMENT_CONTROL_PLANE=compose`, its own ports and routing values | Same as row 1 | `admin@openclaw.local` + `OPENCLAW_DEV_PASSWORD` | `none` or OpenShell | Row 1 + the Compose services |
+| 3 | `OCC_DEVELOPMENT_COMPUTE_DRIVER=docker` | Nothing useful | `admin@openclaw.local` + `OPENCLAW_DEV_PASSWORD` | None | Lighter: no cluster |
+| 4 | `OCC_DEVELOPMENT_CONTAINER_ENGINE=podman` and a rootful connection | Needs script changes | Same as row 1 | Same as row 1 | Example VM: 8 CPUs, 16 GiB |
+| 7 | `OCC_DEVELOPMENT_SANDBOX_DRIVER=openshell` and a sandbox network policy file | A second Configuration builder (not built) | Password + CA. Keycloak is not supported | OpenShell | 3.25 GiB per Codex Agent (5 GiB with workspace files), plus about 20 GB of disk |
+| 8 | Images by `@sha256`, `auth.baseUrl`, `database.*`, `cluster.cidrs`, `api.clients`, `gatewayRouting`, `agentNativeAdmin.domain`, `channelEgress.enabled: false`, node selectors | oce-svc gets `OCC_URL` (in-cluster) and `OCC_API_KEY` (from a Secret) and is listed in `api.clients`. Also a tenant RoleBinding binder | Password first, then OIDC | `none` works in development mode only. Production needs OpenShell, which is not qualified yet | 2560Mi per running Embedded Agent and 10Gi of disk per Agent |
+| 9 | Row 8 + `installation.argoCD.phase` and `installationId` | Same as row 8 (namespace `oce-system`) | Same as row 8 | OpenShell example (evaluation) | Row 8 + Argo CD |
+| 10 | Row 8 + the Azure choices below | Row 8 + the OCC key in Key Vault (proposal) | Microsoft Entra as OIDC, v2 issuer | AMD64 nodes. OpenShell is not qualified | Same as row 8 |
+| 11 | VPC CNI in strict mode, EBS CSI, RDS, ECR | Not planned | Port forward + password, later OIDC | OpenShell + a custom seccomp profile | Same as row 8 |
+| 12 | Same as row 8 | Not planned | OIDC or Google | Not qualified | Same as row 8 |
+| 13 | Row 8 + `podIdentity: admission` | Not planned | OIDC or Google | Codex sandbox blocked; OpenShell not qualified | Same as row 8 |
+
+Sources: `scripts/oce-up.sh`; `scripts/oce-key.sh`; `services/oce-svc/docs/oce.md:153-154`; `OCE compose.yaml:5,79`;
+`guide/local-kubernetes-development.md:27,231-234`; `guide/installation-profiles.md:54-62`; `guide/kubernetes.md:61-66`;
+`guide/oidc-sign-in.md:58`; `guide/codex-sandbox.md:65-73`; `guide/openshift.md:19-39`; `r88-step3-design.md:464`.
+
+## Rules for every target
+
+1. **`NON_AGENTIC=TRUE` means no OCE.** Locally, `make oce-up` refuses to start and `make agentic-off` pauses the cluster
+   (`scripts/oce-up.sh`; `Makefile` `agentic-off`; `scripts/oce-down.sh`). On a cluster, do not install OCE, or uninstall it. Setting the worker to 0
+   still leaves the API and Console up (`chart/templates/deployments.yaml:22-23`).
+2. **Keys stay in DoubleA.** The workspace OpenAI key and the GitHub App are set in Organization settings and stored
+   encrypted in work-svc. Nobody types them into OCE. oce-svc copies the OpenAI key into OCE as a Credential Source
+   (`services/oce-svc/docs/oce.md:180-182`). OCE gets no repository input, so its Agents hold no GitHub credentials
+   (`scripts/oce-up.sh`).
+3. **`OCC_API_KEY` expires.** The bootstrap key expires 30 days after registration (`ref/authentication/service-api-keys.md:160-161`).
+   oce-svc needs the Installation-level key, because Namespace keys cannot create Namespaces (`ref/authentication/service-api-keys.md:245-246`, `ref/api.md:7127-7131`).
+   Locally, `OCC_KEY_FILE=FILE make oce-key` puts a renewed key into `.env`, and `make oce-up` keeps a key that still works
+   (see "Watch out" below).
+4. **Agents reach only public HTTPS.** A workspace OpenAI base URL on localhost, on a private IP or on plain http fails
+   (`r88-step3-design.md:467`).
+5. **Embedded Agents are for development.** Every deploy needs `development: true`, and tools could read the model key
+   (`ref/agents/deployment.md:58-61`). OCE's production guide names only Dedicated Codex + OpenShell
+   (`guide/production-agents.md:115-120`).
+6. **Memory per Agent.** Each running Embedded Agent requests 2560Mi, with a 4Gi limit (`guide/installation-profiles.md:54,58`).
+   `OCE_MAX_RUNNING_AGENTS` is one global cap, not a per-workspace number: use 1 at 7.65 GiB, 2 at 12 GiB and 3 at 16 GiB
+   (`r88-step3-design.md:140`).
+
+## 1. Local Mac on k3d
+
+<Status value="built">step 2, up since 2026-12-17</Status>
+
+<Steps>
+<Step>
+
+### Tools and source
+
+`make oce-tools` puts k3d 5.8.3, helm 3.19.2 and kubectl 1.35.0 into `.tools/bin` and checks their sha256 hashes. `make oce-src` clones
+the pinned commit and builds `bin/occ`. Nothing is installed globally (`Makefile:86-90`; `services/oce-svc/docs/oce.md:151-152`).
+<Status value="built" />
+
+</Step>
+<Step>
+
+### Docker Desktop size
+
+Give the Docker VM 12 GiB of memory and about 20 GB of free disk (`docker info` then shows about 11.7 GiB). At 7.65 GiB the
+runtime image build ran out of Node heap (3110 MB, it needs 4352 MB), and occ rolled the cluster back
+(`r88-openclaw-enterprise.md:59-62`; `OCE docs/guides/quickstart.md:29`).
+
+Restarting Docker Desktop (for example, to change the memory) stops the Compose infra: Postgres, Redis, Neo4j and MinIO have
+no restart policy. Run `make infra-up` again. The data is kept.
+
+</Step>
+<Step>
+
+### DNS for the k3d node
+
+On Docker Desktop the k3d node gets the VM resolver `192.168.65.254`, which the k3d network cannot reach. Every image pull then
+stalls ("lookup registry-1.docker.io: Try again"), and every pod stays in `ContainerCreating`. `OCE_K3D_DNS_RESOLVER=k3d` gives the
+same. A loopback resolver such as `127.0.0.11` does not work: occ refuses it, and CoreDNS would loop. Any reachable non-loopback
+IPv4 works.
+
+- **New cluster:** on macOS `oce-up.sh` passes `1.1.1.1` when `OCE_K3D_DNS_RESOLVER` is empty, and occ sets it when it makes the
+  cluster. This default has not run yet: the current cluster was made before it.
+- **Current cluster:** made without a resolver setting and fixed live. The node's `resolv.conf` points at `1.1.1.1` and
+  `8.8.8.8`, and CoreDNS was restarted.
+- **Restart** (`make oce-up` with existing state): `oce-up.sh` runs `nslookup registry-1.docker.io` in `k3d-<cluster>-server-0`.
+  If that fails and the resolver is an IPv4 address, it rewrites the node's `resolv.conf` and restarts CoreDNS. Otherwise it
+  prints a warning.
+
+(`scripts/oce-up.sh`; `.env.example:70-73`)
+<Status value="built">the new-cluster default has not run yet</Status>
+
+</Step>
+<Step>
+
+### Turn agents on
+
+`make agentic-on` sets `NON_AGENTIC=FALSE`. Without it, `make oce-up` refuses to start (`Makefile` `agentic-on`; `scripts/oce-up.sh`).
+
+</Step>
+<Step>
+
+### Start OCE
+
+Run `make oce-up`. The first run builds the OCE images and creates the cluster. It took about 15–20 minutes with a warm Docker
+build cache (the runtime image build alone takes about 5 minutes). The startup timeout is 30 minutes, and image build time does
+not count toward it. Later runs only start the stopped cluster and re-check the node's DNS. At the end it runs
+`scripts/oce-key.sh` (the same as `make oce-key`). It keeps an `OCC_API_KEY` in `.env` that OCC still accepts. Otherwise it checks
+the bootstrap service key against OCC and saves `OCC_URL` and `OCC_API_KEY` in `.env` without printing them (`scripts/oce-up.sh`;
+`scripts/oce-key.sh`). When it is up, `make oce-pods` shows `openclaw-enterprise-api`, `openclaw-enterprise-worker`,
+`occ-development-api-proxy` and `postgres-0` Running in `oce-system`, and the initialization job Completed.
+<Status value="built">up on the third try</Status>
+
+</Step>
+<Step>
+
+### Trust the local CA
+
+Open Keychain Access, choose login, and import `.data/oce/state/browser-ca.crt`. Set SSL to Always Trust, then restart the
+browser. Check its SHA-256 first, because every install uses the same CA name. Firefox has its own certificate store
+(`services/oce-svc/docs/oce.md:171-174`).
+
+</Step>
+<Step>
+
+### Check it
+
+Run `make oce-check` (see below). It is the check that the local configuration is okay, and it passed on 2026-12-17. Then open
+`https://console.occ-dev-doublea.oce.localhost:8443/console/` and sign in as `admin@development.openclaw.invalid` with the
+password in `.data/oce/state/initial-admin-password`. `make oce-console` prints the Console URL (from `browserOrigin` in
+`.data/oce/state/state.json`), the CA path and the password file path, never the password (`Makefile` `oce-console`).
+<Status value="built" />
+
+</Step>
+</Steps>
+
+### OCE settings
+
+`scripts/oce-up.sh` sets these when it calls `occ dev up`, so you normally change nothing. Defaults: `ref/settings/development.md:21,32-45,62`.
+
+| Setting | Value | Why |
+|---|---|---|
+| `OPENCLAW_DEV_PORT` | `3000` (from `OCE_API_PORT`) | The OCC API on 127.0.0.1, used by oce-svc |
+| `OCC_DEVELOPMENT_BROWSER_PORT` | `8443` (from `OCE_BROWSER_PORT`) | The HTTPS Console and Agent hosts |
+| `OCC_DEVELOPMENT_KUBERNETES_API_PORT` | `6443` (from `OCE_K8S_API_PORT`) | The k3d API. It must differ from the other two ports |
+| `OCC_DEVELOPMENT_KUBERNETES_CLUSTER` | `occ-dev-doublea` | Needs the `occ-dev-` prefix and at most 32 characters |
+| `OCC_DEVELOPMENT_STATE_DIRECTORY` | `.data/oce/state` | Keeps the kubeconfig, key, password and CA across restarts |
+| `OCC_DEVELOPMENT_COMPUTE_DRIVER` / `OCC_DEVELOPMENT_SANDBOX_DRIVER` | `kubernetes` / `none` | OCE's default profile. No OpenShell on this Mac |
+| `OCC_DEVELOPMENT_CONTAINER_ENGINE` | `docker` | Our scripts do not support Podman |
+| `OCC_DEVELOPMENT_STARTUP_TIMEOUT_SECONDS` | `1800` (from `OCE_STARTUP_TIMEOUT_S`) | OCE's default is 600 |
+| `OCC_DEVELOPMENT_K3D_DNS_RESOLVER` | `OCE_K3D_DNS_RESOLVER`. If it is empty: `1.1.1.1` on macOS, OCE's default on Linux. Used only when the cluster is made | Docker Desktop's VM resolver is unreachable from the k3d network, so image pulls stall. Loopback is refused. On a restart, `oce-up.sh` re-checks the node's DNS instead |
+| `OCC_DEVELOPMENT_CODEX_VERIFICATION_MODE` | Empty, or `danger-full-access` (from `OCE_CODEX_VERIFICATION_MODE`) | Only if the Codex sandbox probe fails on the VM kernel. It skips the probe and does not change Presets |
+| `OCC_DEVELOPMENT_CHANNEL_EGRESS` | Not set (off) | Only needed for Slack |
+
+### DoubleA settings (`.env`)
+
+| Name | Value | Set by | Today |
+|---|---|---|---|
+| `NON_AGENTIC` | `FALSE` | `make agentic-on` | <Status value="built" /> |
+| `OCE_API_PORT`, `OCE_BROWSER_PORT`, `OCE_K8S_API_PORT` | `3000`, `8443`, `6443` | `.env.example:67-69`. If they are missing, the defaults apply | <Status value="built" /> |
+| `OCE_K3D_DNS_RESOLVER` | Empty (`1.1.1.1` on macOS) or a reachable non-loopback IPv4 | `.env.example:70-73` | <Status value="built" /> |
+| `OCC_URL` | `http://127.0.0.1:3000` | `make oce-key` | <Status value="built">written</Status> |
+| `OCC_API_KEY` | The bootstrap service key, or a renewed one (never printed). `make oce-up` keeps one that still works | `make oce-key`, or `OCC_KEY_FILE=FILE make oce-key` | <Status value="built" /> |
+| `OCE_MAX_RUNNING_AGENTS`, `OCE_AGENT_IDLE_S`, `OCE_DEPLOY_WAIT_S`, `OCE_DEPLOY_TIMEOUT_S`, `OCE_CHAT_HISTORY`, `OCE_RECONCILE_S` | `2`, `1800`, `300`, `900`, `label`, `600` (`services/oce-svc/docs/oce.md`, Settings). `OCE_AGENT_IDLE_S` replaces `OCE_VARIANT_IDLE_S` (R90; the old name is still read). Agents are always Embedded: there is no `OCE_EXECUTION_MODE` | `.env.example` | <Status value="built" /> |
+| `OCE_CONSOLE_URL` | where a browser opens the OCE Console, for the links on the status page (R90). Empty = `OCC_URL`. Locally the Console is on another origin than the API: set the origin that `make oce-console` prints | `.env.example` | <Status value="built" /> |
+| `OPENAI_API_KEY` | Only a dev fallback. The workspace key in Organization settings wins | You | <Status value="built" /> |
+
+### What `make oce-check` does
+
+This is the check that the local configuration is okay. All three checks passed on 2026-12-17. It prints only `ok` or `FAIL`
+lines, never a password or a key, and exits non-zero on any `FAIL` (`Makefile` `oce-check`; `scripts/oce-check.sh`):
+
+1. **Console page**: loads `browserOrigin` from `state.json` + `/console/`, using the local CA.
+2. **Admin sign-in**: signs in as `admin@development.openclaw.invalid`, reads the session and signs out again.
+3. **OCC API + service key**: `GET /installation` with `OCC_API_KEY` from `.env`.
+
+### Checklist: local is okay
+
+- [ ] `.env` has `NON_AGENTIC=FALSE`.
+- [ ] Docker Desktop has 12 GiB of memory (`docker info` shows about 11.7 GiB) and about 20 GB of free disk.
+- [ ] The Compose infra is up (`make infra-up`), also after every Docker Desktop restart.
+- [ ] On macOS, `OCE_K3D_DNS_RESOLVER` is empty (so `1.1.1.1`) or another reachable non-loopback IPv4.
+- [ ] `make oce-up` ends with "OCC_API_KEY and OCC_URL=… saved in .env" (first run) or "OCC_API_KEY in .env still works
+      against …: kept" (later runs).
+- [ ] `make oce-check` prints three `ok` lines. This is the main check.
+- [ ] The browser opens the Console with no certificate warning, and the admin can sign in.
+- [ ] The Console shows Namespace `default` with the Standard Codex and Standard OpenClaw Presets, with status ready
+      (`OCE docs/guides/quickstart.md:86-89,108-114`).
+- [ ] `make oce-pods` shows the `oce-system` pods Running, and none stuck in `ContainerCreating`, `CrashLoopBackOff` or `ImagePullBackOff`.
+- [ ] A reminder is set: a new `OCC_API_KEY` before day 30 (`OCC_KEY_FILE=FILE make oce-key`), and a new cluster before month 3.
+- [ ] Once the OpenAI account has credits: a chat run in the app gets an answer from OCE, and `GET /api/v1/agentic/status` shows the agent `running`.
+
+### Watch out
+
+- **Ports are fixed** when the cluster is created. To change one, run `make oce-destroy CONFIRM=1`, then `make oce-up`. Port 3000 is a
+  common dev-server port (`r88-step3-design.md:468`).
+- **The bootstrap key expires after 30 days.** The Console cannot issue service keys (`ref/console.md:32-33`). Renew with
+  `OCC_URL=http://127.0.0.1:3000 OCC_SERVICE_KEY_FILE=<current key file> .data/oce/src/bin/occ service-key create --service-principal ID --name NAME --expires-in-days N --out FILE`
+  (N is 1 to 365, default 30). It writes the new key to a 0600 file and prints no key. Then `OCC_KEY_FILE=FILE make oce-key`
+  checks it against OCC and replaces `OCC_API_KEY` in `.env`. Without `OCC_KEY_FILE`, `oce-key.sh` keeps a working
+  `OCC_API_KEY` already in `.env`, so `make oce-up` never puts the bootstrap key back over a renewed one (`scripts/oce-key.sh`).
+  The API route is `POST /api/auth/service-keys` with the still-valid key. There `expiresIn` is in seconds, up to 31,536,000
+  (365 days), and 30 days if left out (`ref/authentication/service-api-keys.md:229-238`). Both need the principal ID of the
+  Installation service administrator, which the bootstrap files do not hold, so renewal is an open item for step 3.
+- **The local CA and certificates expire after 3 months** and are not renewed. Then run `make oce-destroy CONFIRM=1` and
+  `make oce-up`, and trust the new CA. Chat transcripts are lost (`guide/local-kubernetes-development.md:315-318`;
+  `r88-step3-design.md:465`).
+- **A failed first run usually cleans up after itself.** When `occ dev up` fails or you press Ctrl-C, occ rolls back. A clean
+  rollback deletes the cluster and `.data/oce/state`, so the next `make oce-up` starts fresh (seen twice on 2026-12-17). occ keeps
+  `.data/oce/state` when its rollback cleanup fails (it reports "rollback incomplete; preserving …"), when
+  `OCC_DEVELOPMENT_KEEP_ON_FAILURE` is set, or after a hard kill. For example, while DNS is broken, the rollback can hang on
+  deleting a namespace until the 2-minute cleanup timeout ends it as incomplete. `make oce-up` detects the leftover state (no
+  cluster, or no service key) and tells you to run `make oce-destroy CONFIRM=1`, then `make oce-up`. It also refuses to start
+  while another `occ dev up` is running (`scripts/oce-up.sh`).
+- **Docker Desktop restarts stop the infra.** Postgres, Redis, Neo4j and MinIO have no restart policy. Run `make infra-up`
+  again; the data is kept.
+- **Disk**: the node evicts pods when less than 5% of the disk is free (`ref/settings/development.md:45`).
+- **macOS + Docker Desktop is not tested in OCE's CI.** DNS stalls and out-of-memory kills (exit 137) have been reported (`r88-step3-design.md:462`).
+  On 2026-12-17 a 7.65 GiB VM stopped the image build (out of Node heap), and image pulls stalled on DNS. The 12 GiB VM fixed
+  the build. Public resolvers set live on the node (`1.1.1.1`, `8.8.8.8`) fixed the pulls; the `oce-up.sh` default for a new
+  cluster has not run yet. If the Codex sandbox probe fails on the VM kernel, set `OCE_CODEX_VERIFICATION_MODE`.
+- **Ready is not proof.** A ready stack does not prove that Agent deploys or model turns work
+  (`guide/local-kubernetes-development.md:421-425`). Each Agent deploy also runs one model turn on the workspace key
+  (`guide/installation-profiles.md:44-46`).
+- **Sign in at the HTTPS Console address**, not at `http://127.0.0.1:3000`. The session cookie is Secure and scoped to the
+  Console host (`ref/authentication/service-api-keys.md:102-107`).
+- **Stop or delete.** `make oce-down` (also run by `make agentic-off`) pauses the cluster and keeps the data. It runs
+  `scripts/oce-down.sh`, which stops the cluster named in `.data/oce/state/state.json` and refuses without that file or a cluster
+  name. `make oce-destroy CONFIRM=1` deletes the cluster, database, Agents, credentials and audit history. After that, remove the
+  CA from Keychain by its fingerprint (`scripts/oce-down.sh`; `Makefile` `oce-destroy`; `OCE docs/guides/quickstart.md:162-163`).
+
+## 2–7. Other single-machine options
+
+- **2. OCE hybrid.** A normal OCE profile with fewer features. It has no browser endpoint, no private workspace routing, no
+  repository service and no Slack egress. You sign in as `admin@openclaw.local` with `OPENCLAW_DEV_PASSWORD`, not with the
+  generated password file. Our `oce-up.sh` and `oce-destroy` would need `OCC_DEVELOPMENT_CONTROL_PLANE`. It also uses port 3000,
+  so run only one stack at a time (`guide/local-kubernetes-development.md:120-139`; `OCE compose.yaml:5,79`).
+- **3. Docker Compute.** An OCE preview. It rejects every Agent `harnessAuth`, so no Agent deploys and there is no chat. It is only
+  useful for trying Namespace and Credential Source API calls (`ref/drivers/docker-compute.md:24-31`).
+- **4. Podman.** OCE supports rootful Podman; rootless is best effort. DoubleA would need an engine variable in
+  `scripts/oce-up.sh` (today `OCC_DEVELOPMENT_CONTAINER_ENGINE=docker`) and Podman Compose for the infra (`Makefile:4`). Access to the rootful socket is equivalent to root access
+  (`guide/local-kubernetes-podman.md:31-54`).
+- **5. Docker Desktop's own Kubernetes.** Not checked for OCE. `specs/deploy.md:8` plans `k8s/local/` for DoubleA's
+  ConfigMaps, ingress and infra pods. It does not mention OCE.
+- **6. SSH Compute.** Embedded OpenClaw runs as systemd units on Linux hosts. It supports no model Credential Sources and no
+  dedicated Codex, so it cannot carry step 3's per-workspace key (`ref/drivers/ssh-compute.md:19-29`).
+- **7. Linux AMD64 + OpenShell.** The sandboxed direction. OpenShell needs an AMD64 Linux host, and only Linux AMD64 image
+  digests are verified (`services/oce-svc/docs/oce.md:150`; `guide/local-openshell-images.md:99-104`). Before using it,
+  DoubleA needs a second Configuration builder (`r88-step3-design.md:464`). Startup readiness proves only the
+  infrastructure, not a model turn (`guide/local-kubernetes-development.md:421-423`).
+
+## 8. Any Kubernetes
+
+<Status value="planned" />
+
+This is OCE's documented production path: OCE's Helm chart, installed once with `occ installation install`, which wraps
+Helm (`guide/production-installation.md:13-17`).
+
+### Install, in order
+
+1. **Cluster:** Kubernetes 1.35 or later (the supported minimum; older versions only log a warning), IPv4, enforced NetworkPolicy,
+   and node pools labeled `oce-role=control` and `oce-role=agents` (`guide/kubernetes.md:24-35`; `ref/drivers/kubernetes-compute.md:242-243`).
+2. **Routing controllers** (the chart does not install them): Envoy Gateway 1.8.5+ or 1.9.2+, the Gateway API CRDs,
+   cert-manager and an accepted GatewayClass (`guide/workspace-routing.md:43-57`; `OCE docs/snippets/kubernetes-prerequisites.md:8`).
+3. **Images:** build the controller and runtime images from the pinned commit, because the published stable `338537b` does not match. Push them and
+   reference them by `@sha256`. Every node needs its own pull access (`r88-step3-design.md:461`;
+   `guide/private-registry-images.md:196-204`).
+4. **Values:** run `pnpm install`, then `node scripts/render-installation-profile.ts --profile openclaw|codex|stock-box …`.
+   This needs Node `>=24.22.1 <26` or `>=26.12.1`; this Mac has 22.12.0 (`guide/installation-profiles.md:305-325`;
+   `OCE package.json:8-9`).
+5. **Namespace and Secrets:** create `openclaw-system`, then `occ-private-gateway-key`, `occ-installation-startup`, `occ-database` and `occ-auth`.
+   Then run the validation render and a server dry-run (`guide/production-installation-preparation.md:307-373,451-466`).
+6. **Install:** `occ installation install --release oce --chart deploy/helm/openclaw-enterprise --kube-namespace openclaw-system --values values.yaml --receipt DIR --wait-timeout 5m`,
+   then `occ installation get` (`guide/production-installation.md:244-317`).
+7. **Per Namespace:** create the tenant RoleBindings, wait until it is ready, then add Agents (`guide/production-agents.md:40-103`).
+
+### OCE settings
+
+| Setting | What to put | Source |
+|---|---|---|
+| `images.controller`; Installation `images.gateway` / `images.agent` | `@sha256` references from one commit, and `requireImmutableDigest: true` | `chart/values.yaml:1-2`; `OCE deploy/examples/production/installation.yaml:60-65` |
+| `auth.baseUrl` | The Console origin. The chart accepts http, but OIDC, Google sign-in and operator access need HTTPS | `chart/templates/_helpers.tpl:254-255`; `guide/kubernetes.md:68` |
+| `agentNativeAdmin.domain` | Always required, even with native admin off. Shares a non-public DNS suffix with `auth.baseUrl` | `chart/templates/_helpers.tpl:479-483` |
+| `bootstrap.adminEmail`, `bootstrap.credentials.secretName` | The first admin. Its password ends up in the install receipt | `chart/values.yaml:165-170`; `guide/production-installation.md:272-276` |
+| `database.*` | Secret `occ-database` (`application-url`, `migration-url`), `sslmode=verify-full`, a CA Secret, exact `/32` `cidrs`, port 5432. PostgreSQL 18.6 (validated) or 17.11 (checks pass); other versions unqualified | `chart/values.yaml:300-311`; `ref/settings/operations.md:45-58` |
+| `cluster.cidrs` | The Kubernetes API server `/32` addresses, port 443 | `chart/values.yaml:369-371`; `guide/kubernetes.md:104-109` |
+| `api.clients` | Must not be empty. List oce-svc and the Console ingress pods | `chart/templates/networkpolicies.yaml:1-35` |
+| `api.trustedProxy` | `ingress-nginx`, `aws` or `generic`, when a proxy sits in front | `chart/values.yaml:322-339` |
+| `gatewayRouting` | Keep it enabled, because HTTP chat needs it. Set `private.apiKeySecretName: occ-private-gateway-key` | `chart/values.yaml:252-274`; `ref/agent-http-chat.md:68-70` |
+| `channelEgress.enabled` | `false`. The Helm default is true, and we use no Slack | `guide/production-installation.md:22-25` |
+| Node selectors | The control pool for OCC. `runtime.nodeSelector` = the agents pool, where Embedded Agents run | `OCE deploy/examples/production/installation.yaml:141-150`; `guide/kubernetes.md:29-31` |
+| `dns`, `network.dns` | Selectors for the cluster DNS pods | `chart/values.yaml:386-389` |
+
+### DoubleA settings
+
+| Where | What | Today |
+|---|---|---|
+| oce-svc `OCC_URL` | `http://openclaw-enterprise-api.openclaw-system.svc.cluster.local:8080` (with `oce-system` instead under Argo CD) (`chart/templates/service.yaml:4,15`) | <Status value="planned" /> not in `k8s/apps/services.yaml` |
+| oce-svc `OCC_API_KEY` | From a Secret, for example `doublea-occ`. Use a newly issued key (valid up to 365 days), not the bootstrap key | <Status value="planned" /> |
+| OCE `api.clients` | `{namespace: doublea, podLabels: {app: oce-svc}}` (pod label: `k8s/apps/services.yaml:86`) | <Status value="planned" /> |
+| oce-svc database and URLs | `OCE_DATABASE_URL`, or `PG_HOST` + `OCE_PG_USER` / `OCE_PG_PASSWORD`. `pg_port` defaults to 5442. Also set `CONTEXT_SVC_URL`, `REDIS_HOST` and `WORK_SVC_URL` (`services/oce-svc/app/config.py:17-29`) | Wrong today: `services.yaml:95-97` passes `DATABASE_URL`, which is not read |
+| `NON_AGENTIC` | ConfigMap `doublea-flags` (`k8s/flags.yaml:6-10`). If it is true, do not install OCE | <Status value="built">ConfigMap</Status> |
+| Tenant RoleBindings | Each `dw-<workspace>` needs 3 RoleBindings before it is `ready`. Use an automated binder, or `existingNamespace` (`guide/production-agents.md:69-76`; `ref/namespaces.md:76-99`) | <Status value="planned" /> |
+| Codex sandbox | Today it is `docker run -i`. On k8s it needs an attachable Pod, a shared run volume and RBAC (`services/oce-svc/app/runners/codex.py:40-54`) | open |
+| Egress | The agents pool and oce-svc must reach `api.openai.com:443` (`r88-step3-design.md:269`) | <Status value="planned" /> |
+
+### Checklist: the cluster is okay
+
+- [ ] Kubernetes 1.35 or later, IPv4, enforced NetworkPolicy, and node pools labeled `oce-role=control` and `oce-role=agents`.
+- [ ] Envoy Gateway 1.8.5+ or 1.9.2+, the Gateway API CRDs, cert-manager and an accepted GatewayClass.
+- [ ] The controller and runtime images are built from `96bbb2537e33`, referenced by `@sha256`, and every node can pull them.
+- [ ] OCC has its own PostgreSQL 18.6 (validated) or 17.11 (checks pass), with separate app and migrator roles and `sslmode=verify-full`.
+- [ ] `database.cidrs` and `cluster.cidrs` are exact `/32`s, refreshed before every upgrade.
+- [ ] `api.clients` lists oce-svc and the Console ingress pods.
+- [ ] `channelEgress.enabled: false`, `auth.baseUrl` is HTTPS, and `agentNativeAdmin.domain` is set.
+- [ ] `occ installation install` succeeded, and `occ installation get` works.
+- [ ] `OCC_API_KEY` is a newly issued key (not the bootstrap key) stored in a Secret, with its renewal date noted.
+- [ ] Each `dw-<workspace>` Namespace reaches `ready`.
+- [ ] The firewall lets the agents pool and oce-svc reach `api.openai.com:443`.
+- [ ] With `NON_AGENTIC=true`, OCE is not installed.
+
+### Watch out
+
+- **No high availability.** The API runs 1 replica with the Recreate strategy, and the worker runs 0 or 1. Upgrades give brief 503 errors
+  (`chart/templates/deployments.yaml:22-32`).
+- **Never expose the OCC API** through a NodePort, a LoadBalancer or a public endpoint. It refuses requests that carry `X-Forwarded-*`
+  unless `api.trustedProxy` is set or the ingress strips those headers (`ref/settings/production.md:12-16,190-198`).
+- **The ClusterIP uses plain HTTP**, so `x-api-key` crosses the pod network unencrypted unless the CNI or a service mesh encrypts it
+  (`ref/authentication/service-api-keys.md:11-13`; `chart/templates/service.yaml:8,13-16`).
+- **A proxy between oce-svc and OCC** must accept 20 MiB bodies, allow at least 660 s per request and per idle period, and relay SSE
+  unbuffered (`OCE docs/guides/agent-http-chat.md:6-9`).
+- **Key issuance:** the issuer must hold every grant of the target principal. A human admin bound only to the exact
+  Installation cannot issue a key for the bootstrap service administrator. Issue the new key before day 30
+  (`ref/authentication/service-api-keys.md:14-23,229-238`).
+- **Native admin and the production check:** the production check fails unless native admin, OIDC or Google sign-in is on.
+  DoubleA keeps native admin off, so plan OIDC from day one (`guide/production-installation-preparation.md:272,329-331`;
+  `r88-step3-design.md:236`).
+- **Storage grows:** Gateway claims are kept when an Agent stops. Disk use grows with every Agent created (one per DoubleA agent, R90), until it is
+  deleted (`ref/drivers/kubernetes-compute/storage-and-credentials.md:30-43`).
+- **Database IP changes:** only the init Job is limited to the `/32` lists. The API and worker have open egress. A changed IP
+  breaks the install and upgrade hooks (`chart/templates/networkpolicies.yaml:37-81`).
+- **Upgrades:** no canary and no automatic rollback. Migration 0037 cannot be rolled back. `--runtime-image` redeploys every
+  running Agent (`guide/production-upgrade.md:3-21,406-416`).
+- **Workspace keys get copies** in OCC PostgreSQL, tenant Secrets and the gateway env. A key change needs a PATCH and then a redeploy
+  (`guide/credential-lifecycle.md:63-89`).
+
+## 9. Kubernetes with Argo CD
+
+<Status value="planned" />
+
+- **Recommended:** Argo CD 3.6.4 syncs only Agent Sandbox 0.5.2 and OpenShell 0.1.11. `occ installation install` installs OCC once
+  (`guide/argocd.md:9-13,29,136-144`).
+- **Direct Argo ownership is experimental.** It covers only a fresh install and config changes within the same release. Bootstrap with
+  `installation.argoCD.phase: bootstrap` and `worker.replicaCount: 0`, then pin `installationId` and switch to
+  `verification`. Use manual full syncs only, with no auto-prune (`guide/argocd-control-plane.md:3-13,45-70`).
+- Never run `occ installation install`, a Helm upgrade or a Helm rollback against an Argo-owned release (`guide/argocd-control-plane.md:9`).
+- The namespace is `oce-system`, so `OCC_URL` = `http://openclaw-enterprise-api.oce-system.svc.cluster.local:8080`.
+- Keep the `OCC_API_KEY` Secret, the database URLs and the receipts out of Git (`guide/argocd.md:44`). Argo replays Helm hooks on every
+  sync, and a Git revert cannot restore the database (`guide/argocd.md:15,150`).
+
+## 10. AKS (Azure)
+
+<Status value="planned" />
+
+OCE has no AKS guide. AKS is a preview, checked only with mocked Terraform plans (`guide/kubernetes.md:16-20`). Use row 8 and
+add the Azure choices below. Rows marked "proposal" are our suggestions; OCE's docs do not cover them.
+
+| Topic | Choice | Basis |
+|---|---|---|
+| Network | An IPv4 cluster that enforces NetworkPolicy, for example Azure CNI powered by Cilium, or Calico | OCE needs enforcement (`guide/kubernetes.md:24-25`). The CNI choice is a proposal |
+| Nodes | AMD64 sizes (for example Dsv5) in pools `oce-role=control` and `oce-role=agents`. Control pool: at least 2 × 16 GiB | Proposal. OCE's sandbox templates target AMD64 (`guide/kubernetes-setup.md:57`) |
+| Images | Build at the pin, import into ACR, and give the kubelet identity AcrPull | Nodes need their own pull access (`guide/production-installation.md:54-62`). ACR is a proposal |
+| PostgreSQL | Azure Database for PostgreSQL Flexible Server 18 or 17, private access, a dedicated `occ` database. Start with password auth | OCE validates 18.6, its checks pass on 17.11, and other versions are unqualified. It needs verify-full (`ref/settings/operations.md:45-58`). Workload identity is optional, and the chart does not set it up (`guide/azure-postgresql.md:10,31-36`) |
+| Storage | Azure Disk CSI: block-backed, encrypted, WaitForFirstConsumer, for the 10Gi Gateway claims | Proposal. Requirement: `guide/kubernetes.md:63-65` |
+| Console ingress | An in-cluster ingress Pod listed in `api.clients` (Envoy Gateway or F5 NGINX Ingress), with `api.trustedProxy: generic` | There is no Azure preset (`chart/values.yaml:322-339`). An LB that sends traffic straight to Pod IPs is dropped (proposal) |
+| Console sign-in | Microsoft Entra through `auth.oidc`, issuer `https://login.microsoftonline.com/<tenant>/v2.0`, `auth.scim.anchor: oid`, `auth.recoveryUserId` set. Use a separate app registration from DoubleA's own Entra login | `guide/oidc-sign-in.md:31-36,58`; `OCE docs/guides/deploy/scim-users.md:15-22`. The separate registration is a proposal |
+| OCC key | Keep it in Key Vault, sync it to a Secret, and renew it before it expires | Proposal. Key Vault is not an OCE Secret Driver (`ref/drivers/secret.md:100-104`) |
+| Placement | OCE in its own AKS cluster in the same VNet. Use a shared cluster only for staging | Proposal (`ref/drivers/kubernetes-compute.md:244`) |
+
+### Checklist: AKS is okay (on top of row 8)
+
+- [ ] The region offers Kubernetes 1.35 or later.
+- [ ] NetworkPolicy enforcement is on, and the node pools are AMD64 and labeled.
+- [ ] The OCE images are in ACR, and the nodes can pull them.
+- [ ] PostgreSQL is 18.6 (validated) or 17.11 (checks pass), uses `verify-full`, and its CA is in `database.caSecretName`.
+- [ ] `cluster.cidrs` holds the AKS API server `/32`, re-checked after every AKS upgrade.
+- [ ] DNS and TLS cover the Console host, with `agentNativeAdmin.domain` set. Entra OIDC works.
+- [ ] The OCC key is in Key Vault, with its renewal date noted.
+- [ ] NAT egress reaches `api.openai.com:443`, and the API pod reaches the Entra token and JWKS hosts (`guide/oidc-sign-in.md:25-27`).
+- [ ] The Python services have Dockerfiles. They do not yet: see [Deploy on AKS](/en/docs/config/aks).
+
+## 11–13. EKS, GKE, OpenShift (not our targets)
+
+- **EKS:** OCE's only managed-cloud recipe, for evaluation only, because OpenShell is not production-qualified. Its "human-verified" tag
+  was copied from an older version of the page, which says the earlier checks do not verify the rewritten procedure
+  (`guide/eks-openshell-setup.md:3,11-12,40`). It uses VPC CNI in strict mode, EBS CSI, private RDS, and ECR with `linux/amd64`. The default
+  RuntimeDefault seccomp profile blocked Codex's bubblewrap sandbox, so dedicated Codex needs a custom `runtime.codexSeccompProfile` on every node
+  (`guide/codex-sandbox.md:65-73`). Deleting the cluster leaves EBS, RDS, ECR, NAT and load balancer resources running, and they keep costing money (`guide/eks-cleanup.md:15-17`).
+- **GKE:** a preview with mocked Terraform plans only. A live install is not verified (`guide/kubernetes.md:16-17`). Google
+  *sign-in* is a Console sign-in method and has nothing to do with GKE.
+- **OpenShift:** documented with `restricted-v2`. Set `controlPlane.podIdentity: admission` and the Installation's
+  `podIdentity: admission`. `cluster.port` is usually 6443. RuntimeDefault blocked the dedicated Codex sandbox, and OpenShell
+  is not qualified there (`guide/openshift.md:19-39,50-67`).
+
+## Open questions
+
+1. **Docker Desktop's own Kubernetes.** Not checked for OCE. Should k3d (row 1) stay the only local path?
+2. **Production placement.** OCE's production guide says Dedicated Codex + OpenShell. The design says Dedicated OpenClaw +
+   OpenShell, which the Console labels "Experimental" (`OCE docs/contributing/console-storybook-agent-workflows.md:45`).
+3. **Cloud sign-in.** Do we use Entra OIDC from day one (the production check needs it), or native admin with wildcard DNS?
+4. **Tenant RoleBindings.** Do we use an automated binder, or `existingNamespace` with RoleBindings an operator prepares?
+5. **Codex sandbox on Kubernetes.** Today it uses `docker run -i`, which does not work in a pod.
+
+<Cards>
+  <Card title="Deploy on AKS" href="/en/docs/config/aks" description="The planned cloud layout for DoubleA itself." />
+  <Card title="Feature flags" href="/en/docs/config/flags" description="NON_AGENTIC and the doublea-flags ConfigMap." />
+  <Card title="Integrations" href="/en/docs/config/integrations" description="The OpenAI key and GitHub App per workspace." />
+  <Card title="Run it locally" href="/en/docs/config" description="Compose infra and the services on this Mac." />
+</Cards>

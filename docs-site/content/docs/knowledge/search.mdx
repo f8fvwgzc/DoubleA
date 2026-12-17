@@ -1,0 +1,169 @@
+---
+title: Search (GraphRAG)
+description: How one query runs several retrieval legs over the graph, fuses them with RRF, reranks them, and is filtered by Cedar.
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/work-svc/app/features/search.py" />
+  <Src path="specs/rag-and-impact.md" />
+</Sources>
+
+This page answers: when someone types "login token" in the search box, which items come back, and in what order?
+The short answer: several searches run, their rank lists are merged with Reciprocal Rank Fusion, a light rerank fixes the order,
+and work-svc removes every hit the caller may not read.
+
+The vector leg only runs for a workspace with embeddings on. Embeddings have not yet run against the real OpenAI API
+(see [Vectors](/en/docs/knowledge/vectors)). Everything else on this page runs today.
+
+## GraphRAG vs traditional RAG
+
+Traditional RAG cuts documents into chunks, embeds them, and returns the chunks closest to the query vector.
+Each chunk stands alone. GraphRAG searches a graph: it finds nodes, and it uses the edges between them.
+An issue whose comments and referenced files also match the query is a stronger hit than an issue that only matches by title.
+
+| | Traditional RAG | DoubleA search |
+|---|---|---|
+| What it returns | text chunks | nodes: issues, tasks, comments, files, functions, … |
+| How it finds them | vector similarity | 4 full-text legs, a vector leg (when on), a graph-neighbour leg |
+| Relations | none | edges such as `CommentOn`, `IssueReferencesFile`, `ChunkOfFile` |
+| Needs embeddings | yes | no: without them the vector leg is skipped |
+| Ranking | similarity score | RRF over ranks, group-normalised, then rerank |
+| Why a hit is there | a score | `legs`: the list of legs that found it |
+
+## From query to ranked results
+
+```mermaid
+flowchart TD
+  Q["query text"] --> L["build Lucene query"]
+  Q --> V["vector leg, in the background<br/>only with embeddings on"]
+  L --> F["full-text legs one after another<br/>work, code, knowledge, chunk"]
+  F --> G["graph leg<br/>neighbours of the top 10 of each leg"]
+  V --> G
+  G --> R["RRF, k = 60"]
+  R --> N["normalise per group<br/>work, code, knowledge"]
+  N --> C["top 100 candidates"]
+  C --> RR["rerank: semantic score, closed-work penalty"]
+  RR --> M["MMR, same-file penalty, cut to limit"]
+  M --> W["work-svc: Cedar filter per hit"]
+  W --> U["results the caller may read"]
+```
+
+## The legs
+
+The query is first turned into Lucene syntax: special characters are escaped, terms are joined (Lucene's default OR),
+and the last term also matches as a prefix. `login bug` becomes `login (bug OR bug*)`.
+
+| Leg | What it searches | Rows asked for |
+|---|---|---|
+| `work` | full-text index `dx_ft_work_text`: Issue, Task, Comment, Project, Milestone, Artifact, Label, View, Document | `limit × 3` |
+| `code` | `dx_ft_code_text`: File, Function, Method, Class, Interface, Module, Endpoint, Package, Service, Script, Config | `limit × 3` |
+| `knowledge` | `dx_ft_knowledge_text`: Decision, Problem, Solution, Learning, Concept (empty today) | `limit × 3` |
+| `chunk` | `dx_ft_chunk_text`, then the chunk's owner; the hit is the File (or uploaded Document), with `line` and a 400-char `snippet` | `limit × 3` |
+| `vector` | HNSW search on `dx_vec_issue`, `dx_vec_task`, `dx_vec_comment`, `dx_vec_chunk`, filtered by workspace inside the index | `limit × 2` per label |
+| `graph` | nodes linked to the top 10 hits of every leg by `CommentOn`, `TaskOf`, `IssueReferencesFile`, `ChunkOfFile`, `DefinesFunction`; score = how many hits they touch | `limit` |
+
+The workspace filter of the full-text legs runs after Neo4j applied the row limit, so another workspace's hits can use up rows.
+The vector leg is skipped, not failed, when embeddings are off or the query cannot be embedded within 4 s.
+
+Only `dx_ft_work_text` sets an analyzer (`standard-no-stop-words`). The other three set none, and Neo4j's default analyzer
+is also `standard-no-stop-words` ([Neo4j full-text indexes](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/full-text-indexes/)).
+Neo4j's page says these indexes return "a Lucene relevance score" without naming the model. DoubleA never uses that score, only the order.
+See [BM25](/en/docs/math/bm25) for how Lucene-style relevance scoring works.
+
+## Reciprocal Rank Fusion
+
+Each leg is a ranked list. RRF ignores the raw scores and adds up ranks:
+
+$$
+\text{rrf}(d) = \sum_{\ell \in L(d)} \frac{1}{k + r_\ell(d)}
+$$
+
+- $d$: one hit (a node id).
+- $L(d)$: the legs that returned $d$. Each leg counts once: a File found through several chunks counts at its best chunk.
+- $r_\ell(d)$: the 1-based rank of $d$ among the distinct items of leg $\ell$ that pass the `kinds` filter.
+- $k$: the RRF constant, `search.rrf_k = 60`.
+
+Every leg has weight 1.0. There are no per-leg weights. More on the formula: [RRF](/en/docs/math/rrf).
+
+**Group normalisation.** Code hits often appear in three legs (code, chunk, graph), so their sums are larger.
+Left alone they would bury issues. So hits are split into three groups (work items, knowledge, code) and each score is divided by the best score in its group.
+The best hit of every group then scores 1.0, and the groups interleave.
+
+```python title="services/context-svc/app/features/search.py"
+fused: dict[str, dict] = {}
+for leg, rows in legs.items():
+    rank = 0  # among distinct items: several chunks of one file or document count once, at the best
+    for r in rows:
+        item = {key: v for key, v in r["item"].items() if v is not None}
+        if kinds and r["kind"] not in kinds:
+            continue
+        hit = fused.setdefault(item["id"], {"kind": r["kind"], **item, "score": 0.0, "legs": []})
+        if leg in hit["legs"]:
+            continue
+        hit["score"] += 1.0 / (rrf + rank + 1)
+        hit["legs"].append(leg)
+        rank += 1
+        if r.get("snippet"):
+            hit.setdefault("snippet", r["snippet"])
+            hit.setdefault("line", r.get("line"))
+# Group-normalised RRF: code hits appear in several legs (code, chunk, graph) and would bury work
+# items; each group's best hit scores 1.0, so issues, code and knowledge interleave fairly.
+top: dict[str, float] = {}
+for h in fused.values():
+    top[_group(h["kind"])] = max(top.get(_group(h["kind"]), 0.0), h["score"])
+for h in fused.values():
+    h["score"] = h["score"] / top[_group(h["kind"])] if top[_group(h["kind"])] else 0.0
+```
+
+`rank` is 0-based here, so `rrf + rank + 1` is $k + r$ with a 1-based $r$.
+
+## Rerank
+
+A rerank exists (`features/rerank.py`). It looks only at the top 100 candidates (`search.rerank.candidates`):
+
+1. **Semantic score** (only with a query vector): cosine between the query and each candidate's stored vector, computed in Neo4j.
+   A File or uploaded Document uses its best chunk. Scores are min-max scaled over the candidates. A candidate without a vector gets the mean.
+2. **Mix**: `(0.6 × fused + 0.4 × semantic) / (0.6 + 0.4)`, where fused is the group-normalised RRF score.
+3. **Closed work**: Done or Canceled issues and tasks lose 0.1.
+4. **MMR** with λ = 0.75: pick the best `0.75 × score − 0.25 × (its file was already picked)`, until `limit` hits are picked.
+
+Without embeddings only steps 3 and 4 apply. There is no cross-encoder or LLM rerank.
+
+## Cedar filters every hit
+
+Users never call context-svc. The search page calls work-svc `GET /api/v1/workspaces/{ws_id}/search` (limit 1 to 50).
+work-svc checks `workspace.read`, asks context-svc for `min(limit × 2, 50)` hits, and keeps a hit only if:
+
+| Hit kind | Kept when |
+|---|---|
+| Issue, Task, Comment | Cedar allows `issue.read` on the issue it belongs to |
+| Project, Milestone | Cedar allows `project.read` on the project |
+| Artifact | Cedar allows `artifact.read` |
+| Document (uploaded file) | the caller may read the issue of at least one upload of it; only those uploads and their names are shown |
+| View | it is shared, or the caller owns it |
+| code kinds (File, Function, …, Community, Insight) | Cedar allows `repository.read` on the workspace |
+| knowledge kinds, Label, User, Team | Cedar allows `workspace.read` |
+| anything else | dropped |
+
+Then the list is cut to `limit`. See [Cedar](/en/docs/auth/cedar).
+
+<Callout type="warn" title="Easy to miss">
+- The `kinds` filter is applied during fusion, after every leg already ran. Filtered rows were still fetched; they just do not get a rank.
+- An error inside the vector query itself (not the embedding call) is not caught, so it fails the whole search.
+</Callout>
+
+<Callout type="warn" title="Spec and code differ">
+`specs/rag-and-impact.md` §1 says the vector leg asks for "k·4 candidates" and that the legs run in parallel.
+The code asks `limit × 2` per label (the same spec's tuning note says 2 × limit), and only the vector leg runs in parallel; the full-text legs run one after another.
+</Callout>
+
+<Cards>
+  <Card title="RRF" href="/en/docs/math/rrf" description="Why ranks, and why k = 60." />
+  <Card title="BM25" href="/en/docs/math/bm25" description="Lucene-style keyword relevance." />
+  <Card title="Vectors" href="/en/docs/knowledge/vectors" description="Embeddings and the HNSW indexes." />
+  <Card title="Context packs" href="/en/docs/knowledge/context-packs" description="How agents use search." />
+</Cards>

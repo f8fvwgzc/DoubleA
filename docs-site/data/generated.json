@@ -1,0 +1,1910 @@
+{
+  "openapi": {
+    "source": "services/work-svc (app.openapi())",
+    "sha256": "00a6d5ef1190bf4c476429ae9454662d109f5f7493f18aed10533702d2f4d5a1",
+    "title": "DoubleA work-svc",
+    "version": "0.2.0",
+    "paths": 106,
+    "operations": 138,
+    "schemas": 127,
+    "tags": {
+      "admin": 5,
+      "agent-chats": 8,
+      "agent-runs": 8,
+      "agentic": 4,
+      "agents": 15,
+      "artifacts": 2,
+      "codex-threads": 4,
+      "comments": 2,
+      "favorites": 3,
+      "files": 7,
+      "inbox": 7,
+      "issues": 9,
+      "iterations": 8,
+      "json-rpc": 2,
+      "labels": 6,
+      "projects": 8,
+      "realtime": 2,
+      "relations": 3,
+      "repositories": 6,
+      "search": 1,
+      "session": 7,
+      "settings": 6,
+      "system": 2,
+      "tasks": 6,
+      "teams": 7,
+      "views": 5,
+      "voice": 2,
+      "workspaces": 5
+    }
+  },
+  "publicPaths": [
+    "/healthz",
+    "/docs",
+    "/docs/oauth2-redirect",
+    "/openapi.json",
+    "/api/v1/config",
+    "/api/v1/auth/login",
+    "/api/v1/auth/select-role",
+    "/api/v1/auth/providers",
+    "/api/v1/auth/entra/start",
+    "/api/v1/auth/entra/callback",
+    "/api/v1/auth/entra/redeem",
+    "/rpc",
+    "/rpc/methods"
+  ],
+  "rpc": {
+    "work-svc": [
+      {
+        "name": "agents.home",
+        "file": "services/work-svc/app/features/agent_rpc.py",
+        "line": 171,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": "oce-svc's reconcile (R90): every agent user, its home workspace (its first membership, as `agents.at_home`) and whether it is active"
+      },
+      {
+        "name": "artifacts.create",
+        "file": "services/work-svc/app/features/agent_rpc.py",
+        "line": 123,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "title",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "body",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "kind",
+            "type": "str",
+            "default": "\"report\""
+          },
+          {
+            "name": "run_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "content_type",
+            "type": "str",
+            "default": "\"text/markdown\""
+          }
+        ],
+        "returns": "dict",
+        "doc": "Save an agent output on an issue (team visibility, never public; R13)"
+      },
+      {
+        "name": "authz.check",
+        "file": "services/work-svc/app/features/rpc.py",
+        "line": 64,
+        "params": [
+          {
+            "name": "agent_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "action",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "resource_type",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "resource_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "authz.policies",
+        "file": "services/work-svc/app/features/rpc.py",
+        "line": 47,
+        "params": [],
+        "returns": "dict[str, str]",
+        "doc": "The Cedar schema and policies (the rules every agent follows)."
+      },
+      {
+        "name": "authz.rules",
+        "file": "services/work-svc/app/features/rpc.py",
+        "line": 53,
+        "params": [
+          {
+            "name": "agent_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "project_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "What Cedar allows this agent: tools_allow / tools_deny / actions."
+      },
+      {
+        "name": "files.url",
+        "file": "services/work-svc/app/features/files.py",
+        "line": 133,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "attachment_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "For context-svc (R77): a short presigned URL to an attachment's bytes, plus what to check them against."
+      },
+      {
+        "name": "issues.add_agent_comment",
+        "file": "services/work-svc/app/features/agent_rpc.py",
+        "line": 103,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "body",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "issues.create",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 230,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "project_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "title",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "description",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "priority",
+            "type": "int | None",
+            "default": "None"
+          },
+          {
+            "name": "estimate",
+            "type": "int | None",
+            "default": "None"
+          },
+          {
+            "name": "assignee_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "iteration_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "milestone_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "due_date",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "label_ids",
+            "type": "list[str] | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "A new issue (it starts in Backlog, R85)."
+      },
+      {
+        "name": "issues.get",
+        "file": "services/work-svc/app/features/agent_rpc.py",
+        "line": 73,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "issues.list",
+        "file": "services/work-svc/app/features/agent_rpc.py",
+        "line": 81,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "query",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "project_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "status",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "20"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": "Issues this agent may read (one batched Cedar call), newest first."
+      },
+      {
+        "name": "issues.update",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 246,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "changes",
+            "type": "dict",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "Change an issue"
+      },
+      {
+        "name": "projects.create",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 218,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "team_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "name",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "description",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "status",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "priority",
+            "type": "int | None",
+            "default": "None"
+          },
+          {
+            "name": "start_date",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "target_date",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "projects.list",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 171,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "team_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "query",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "repositories.status",
+        "file": "services/work-svc/app/features/sync.py",
+        "line": 241,
+        "params": [
+          {
+            "name": "repository_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "status",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "status_detail",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "head_sha",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "default_branch",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "indexed_at",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "secrets.github_token",
+        "file": "services/work-svc/app/features/sync.py",
+        "line": 273,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "full_name",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "access",
+            "type": "str",
+            "default": "\"read\""
+          }
+        ],
+        "returns": "dict",
+        "doc": "→ {token, expires_at} for one repository of the workspace"
+      },
+      {
+        "name": "secrets.openai_key",
+        "file": "services/work-svc/app/features/sync.py",
+        "line": 293,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "oce-svc (R59): the workspace's OpenAI connection and the only models agents may use"
+      },
+      {
+        "name": "secrets.run_credentials",
+        "file": "services/work-svc/app/features/agent_rpc.py",
+        "line": 147,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "repository_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "A code run's GitHub access (R34): a token for this one repository, contents + pull requests, ~1 h"
+      },
+      {
+        "name": "sync.events",
+        "file": "services/work-svc/app/features/sync.py",
+        "line": 140,
+        "params": [
+          {
+            "name": "since",
+            "type": "int",
+            "default": null
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "500"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "sync.export",
+        "file": "services/work-svc/app/features/sync.py",
+        "line": 168,
+        "params": [
+          {
+            "name": "kind",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "after",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "500"
+          },
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "sync.head",
+        "file": "services/work-svc/app/features/sync.py",
+        "line": 134,
+        "params": [],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "system.config",
+        "file": "services/work-svc/app/features/rpc.py",
+        "line": 42,
+        "params": [],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "tasks.create",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 277,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "title",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "description",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "status",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "estimate",
+            "type": "int | None",
+            "default": "None"
+          },
+          {
+            "name": "assignee_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "A task on an issue (ENG-12.3), marked as made by this agent."
+      },
+      {
+        "name": "tasks.list",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 188,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "tasks.update",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 299,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "task_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "changes",
+            "type": "dict",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "teams.create",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 195,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "name",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "key",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "description",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "A new team"
+      },
+      {
+        "name": "teams.get",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 136,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "team_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "One team and what an issue needs: members (assignees), labels, open iterations, estimates, projects."
+      },
+      {
+        "name": "teams.list",
+        "file": "services/work-svc/app/features/agent_actions.py",
+        "line": 126,
+        "params": [
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": "The workspace's teams; `you_are_member`: where the agent may create projects and work on issues."
+      }
+    ],
+    "context-svc": [
+      {
+        "name": "code.affected",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 343,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "target",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "repository_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "depth",
+            "type": "int",
+            "default": "2"
+          },
+          {
+            "name": "project_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "Blast radius (graphify `affected`): who calls / imports / inherits `target` (a path or a symbol name)."
+      },
+      {
+        "name": "code.callees",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 330,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "qualified_name",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "repository_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "project_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list",
+        "doc": ""
+      },
+      {
+        "name": "code.callers",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 323,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "name",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "repository_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "project_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list",
+        "doc": ""
+      },
+      {
+        "name": "code.deps",
+        "file": "services/context-svc/app/features/repos.py",
+        "line": 61,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "repository_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "code.file",
+        "file": "services/context-svc/app/features/repos.py",
+        "line": 37,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "repository_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "path",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "start",
+            "type": "int | None",
+            "default": "None"
+          },
+          {
+            "name": "end",
+            "type": "int | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "code.symbol",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 312,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "name",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "repository_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "project_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list",
+        "doc": ""
+      },
+      {
+        "name": "context.issue",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 141,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "context.neighbors",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 101,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "label",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "50"
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": "The knowledge graph around one node for agents (R90), shaped like `graph.neighbors`: at most 50, this workspace only"
+      },
+      {
+        "name": "context.propose",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 191,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "text",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "repository_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "8"
+          },
+          {
+            "name": "project_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "What an agent needs to propose an issue from a chat message: similar issues, files and symbols likely to change (with why), what they affect, people who know the area, and a priority hint"
+      },
+      {
+        "name": "context.search",
+        "file": "services/context-svc/app/features/agent.py",
+        "line": 78,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "q",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "kinds",
+            "type": "list[str] | None",
+            "default": "None"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "10"
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "RAG for agents (R90): `search.query` (full-text, chunks, vector, graph; fused and reranked), at most 10 hits, and only nodes of this workspace."
+      },
+      {
+        "name": "embeddings.backfill",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 125,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "recheck",
+            "type": "bool",
+            "default": "False"
+          }
+        ],
+        "returns": "dict",
+        "doc": "Embed everything pending now (every workspace by default); `recheck` hashes every node."
+      },
+      {
+        "name": "embeddings.status",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 119,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "On/off and why, model, per label: total, embedded, pending."
+      },
+      {
+        "name": "graph.apply",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 50,
+        "params": [
+          {
+            "name": "prune",
+            "type": "bool",
+            "default": "False"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "graph.ingest",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 23,
+        "params": [
+          {
+            "name": "events",
+            "type": "list[dict]",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "graph.neighbors",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 73,
+        "params": [
+          {
+            "name": "label",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "50"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "graph.plan",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 45,
+        "params": [],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "graph.query",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 84,
+        "params": [
+          {
+            "name": "name",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "params",
+            "type": "dict[str, Any] | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": "Run a stored, read-only query (graph/queries/<name>.cypher)"
+      },
+      {
+        "name": "graph.rebuild",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 28,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "wait",
+            "type": "bool",
+            "default": "False"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "graph.stats",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 55,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "graph.status",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 35,
+        "params": [],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "ontology.describe",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 93,
+        "params": [],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "ontology.render",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 104,
+        "params": [
+          {
+            "name": "types",
+            "type": "list[str] | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "repo.overview",
+        "file": "services/context-svc/app/features/repos.py",
+        "line": 84,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "repository_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "The graph report: what the code is made of and where to look first."
+      },
+      {
+        "name": "repos.index",
+        "file": "services/context-svc/app/features/repos.py",
+        "line": 13,
+        "params": [
+          {
+            "name": "repository",
+            "type": "dict",
+            "default": null
+          },
+          {
+            "name": "wait",
+            "type": "bool",
+            "default": "False"
+          }
+        ],
+        "returns": "dict",
+        "doc": "work-svc: a repository was connected or a sync was asked for"
+      },
+      {
+        "name": "repos.remove",
+        "file": "services/context-svc/app/features/repos.py",
+        "line": 29,
+        "params": [
+          {
+            "name": "repository_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "repos.status",
+        "file": "services/context-svc/app/features/repos.py",
+        "line": 24,
+        "params": [
+          {
+            "name": "repository_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "search.query",
+        "file": "services/context-svc/app/features/rpc.py",
+        "line": 114,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "q",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "kinds",
+            "type": "list[str] | None",
+            "default": "None"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "20"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      }
+    ],
+    "oce-svc": [
+      {
+        "name": "agent_proposals.decide",
+        "file": "services/oce-svc/app/features/proposals.py",
+        "line": 150,
+        "params": [
+          {
+            "name": "proposal_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "decision",
+            "type": "Literal[\"accepted\", \"rejected\"]",
+            "default": null
+          },
+          {
+            "name": "by",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "agent_proposals.get",
+        "file": "services/oce-svc/app/features/proposals.py",
+        "line": 141,
+        "params": [
+          {
+            "name": "proposal_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "agent_proposals.list",
+        "file": "services/oce-svc/app/features/proposals.py",
+        "line": 130,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "status",
+            "type": "str | None",
+            "default": "\"pending\""
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "agents.disable",
+        "file": "services/oce-svc/app/features/registry.py",
+        "line": 300,
+        "params": [
+          {
+            "name": "key",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "Disable an agent: new runs are refused from now, then its Agent leaves OpenClaw Enterprise"
+      },
+      {
+        "name": "agents.enhance_prompt",
+        "file": "services/oce-svc/app/features/registry.py",
+        "line": 335,
+        "params": [
+          {
+            "name": "description",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "name",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "key",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "Rough description → structured profile + diff against the current version"
+      },
+      {
+        "name": "agents.get",
+        "file": "services/oce-svc/app/features/registry.py",
+        "line": 104,
+        "params": [
+          {
+            "name": "key",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "The agent + its current prompt"
+      },
+      {
+        "name": "agents.list",
+        "file": "services/oce-svc/app/features/registry.py",
+        "line": 89,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": "Every agent, or only the ones whose home is this workspace."
+      },
+      {
+        "name": "agents.prompt_versions",
+        "file": "services/oce-svc/app/features/registry.py",
+        "line": 328,
+        "params": [
+          {
+            "name": "key",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "agents.upsert",
+        "file": "services/oce-svc/app/features/registry.py",
+        "line": 267,
+        "params": [
+          {
+            "name": "agent",
+            "type": "dict",
+            "default": null
+          },
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "created_by",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "new",
+            "type": "bool | None",
+            "default": "False"
+          }
+        ],
+        "returns": "dict",
+        "doc": "Create or edit an agent: the registry, then OpenClaw Enterprise (R90)"
+      },
+      {
+        "name": "harness.list",
+        "file": "services/oce-svc/app/features/catalog.py",
+        "line": 78,
+        "params": [],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "harness.upsert",
+        "file": "services/oce-svc/app/features/catalog.py",
+        "line": 87,
+        "params": [
+          {
+            "name": "harness",
+            "type": "dict",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "models.sync",
+        "file": "services/oce-svc/app/features/model_sync.py",
+        "line": 24,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "runs.approve",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 225,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "approval_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "decision",
+            "type": "Literal[\"accept\", \"acceptForSession\", \"decline\", \"cancel\"]",
+            "default": null
+          },
+          {
+            "name": "by",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "runs.by_number",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 135,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "number",
+            "type": "int",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "`runs.get` by the public number, inside one workspace (the drawer's `?run=12`, R79)."
+      },
+      {
+        "name": "runs.cancel",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 207,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "by",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "runs.control",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 189,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "action",
+            "type": "Literal[\"stop\", \"pause\", \"resume\"]",
+            "default": null
+          },
+          {
+            "name": "by",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "Stop, pause or resume a run (R55)."
+      },
+      {
+        "name": "runs.events",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 244,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "since",
+            "type": "int",
+            "default": "0"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "runs.get",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 130,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "runs.list",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 147,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "issue_id",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "agent_key",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "status",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "50"
+          },
+          {
+            "name": "offset",
+            "type": "int",
+            "default": "0"
+          },
+          {
+            "name": "viewer",
+            "type": "str | None",
+            "default": "None"
+          },
+          {
+            "name": "thread",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "list[dict]",
+        "doc": "Newest first"
+      },
+      {
+        "name": "runs.message",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 212,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "text",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "by",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "Send a message into the live thread: Codex steers the running turn (R55)."
+      },
+      {
+        "name": "runs.start",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 75,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "uuid.UUID",
+            "default": null,
+            "note": "minted by work-svc, also inside the run token"
+          },
+          {
+            "name": "workspace_id",
+            "type": "uuid.UUID",
+            "default": null
+          },
+          {
+            "name": "agent_key",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "agent_user_id",
+            "type": "uuid.UUID",
+            "default": null
+          },
+          {
+            "name": "kind",
+            "type": "Literal[\"chat\", \"propose\", \"plan\", \"code\"]",
+            "default": null
+          },
+          {
+            "name": "input",
+            "type": "dict",
+            "default": "{}"
+          },
+          {
+            "name": "trigger",
+            "type": "dict",
+            "default": "(…)"
+          },
+          {
+            "name": "rules",
+            "type": "dict",
+            "default": null,
+            "note": "Cedar's answer (R24); required"
+          },
+          {
+            "name": "run_token",
+            "type": "str",
+            "default": "Field(min_length=20)"
+          },
+          {
+            "name": "harness_key",
+            "type": "str | None",
+            "default": "None",
+            "note": "default: the agent's; code runs: code-sandboxed"
+          }
+        ],
+        "model": "RunStart",
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "runs.wait",
+        "file": "services/oce-svc/app/features/runs.py",
+        "line": 250,
+        "params": [
+          {
+            "name": "run_id",
+            "type": "str",
+            "default": null
+          },
+          {
+            "name": "timeout_s",
+            "type": "float",
+            "default": "120"
+          }
+        ],
+        "returns": "dict",
+        "doc": "Block until the run finishes (used for short runs such as task proposals)."
+      },
+      {
+        "name": "skills.delete",
+        "file": "services/oce-svc/app/features/catalog.py",
+        "line": 63,
+        "params": [
+          {
+            "name": "key",
+            "type": "str",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": "Removes the skill and takes it off every agent"
+      },
+      {
+        "name": "skills.list",
+        "file": "services/oce-svc/app/features/catalog.py",
+        "line": 42,
+        "params": [],
+        "returns": "list[dict]",
+        "doc": ""
+      },
+      {
+        "name": "skills.upsert",
+        "file": "services/oce-svc/app/features/catalog.py",
+        "line": 48,
+        "params": [
+          {
+            "name": "skill",
+            "type": "dict",
+            "default": null
+          }
+        ],
+        "returns": "dict",
+        "doc": ""
+      },
+      {
+        "name": "system.status",
+        "file": "services/oce-svc/app/features/registry.py",
+        "line": 392,
+        "params": [
+          {
+            "name": "workspace_id",
+            "type": "str | None",
+            "default": "None"
+          }
+        ],
+        "returns": "dict",
+        "doc": "OpenClaw Enterprise health, the Console link, the agent slots, and this workspace's Namespace, models and agents (R88, R90): one item per active agent with its state in OCE (absent, stopped, deploying, running, failed)"
+      }
+    ]
+  }
+}

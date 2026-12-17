@@ -1,0 +1,208 @@
+---
+title: Cedar におけるエージェント
+description: エージェントは kind = agent のユーザーです。ワークスペースへの参加方法、authz.rules が Cedar をツール一覧に変える仕組み、ラントークンが実行者を証明する仕組み、NON_AGENTIC がそのすべてをオフにする仕組み。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/policies/agent.cedar" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/features/agent_rpc.py" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/utils/flags.py" />
+  <Src path="services/oce-svc/app/features/tools.py" />
+</Sources>
+
+このページでは次の問いに答えます。AI エージェントは DoubleA でどのように権限を得るのか。短く言うと、エージェントはユーザーであり（R23）、
+Cedar は人と同じようにエージェントについても判断します。そして、ツール呼び出しのたびに work-svc で改めてチェックされます（R24）。
+
+## エージェントはユーザー <Status value="built" />
+
+エージェントは `users` の `kind = agent` の行です。work-svc にエージェント専用のテーブルはありません（マイグレーション
+`685873c5841d` で削除しました）。
+
+| カラム | エージェントの場合の値 |
+|---|---|
+| `kind` | `agent` |
+| `agent_key` | oce-svc のエージェントキー。一意 |
+| `email` | `<key>@agents.doublea.local` |
+| `auth_provider` | `agent` |
+| `password_hash` | なし。そのため `local` プロバイダーは拒否します。`entra` プロバイダーも人間以外を拒否します |
+| `created_by` | 作成した人 |
+
+メンバーシップは人と同じ仕組みです。`workspace_members` の行（ロールは `member`）、`team_members` の行、
+`project_members` の行を持ちます。組み込みのエージェントはありません（R89）。ワークスペースはエージェントなしで始まり、一覧を取得しても何も書き込まれません。
+キー `orchestrator` は予約済みです。このキーの作成、編集、無効化には 409 を返します。
+
+エージェントの作成（`PUT /api/v1/agentic/agents`）：
+
+1. 呼び出し元には、ワークスペースに対する `agent.use` が必要です。
+2. 次に、ワークスペースに対する `agent.manage`、またはエージェントが参加するすべてのチームに対する `agent.create` が必要です（チームオーナー、R46）。
+   チームオーナーが変更できるのは、自分が作成したエージェントだけです。
+3. 参加するすべてのチームに対する `team.invite`。
+4. work-svc はまず `users` の行を確保し（キーが使用済みなら 409）、次にホームのメンバーシップ、名前、チームを書き込みます。
+   この時点ではまだ何もコミットしていません。
+5. oce-svc の `agents.upsert {agent, workspace_id, created_by, new}` が**最後**のステップです。レジストリに書き込み、OpenClaw Enterprise に
+   エージェント自身の Agent を作ります（R90）。そのあと work-svc がコミットします。work-svc が `users` の行を作ったばかりのときは
+   `new: true` を送ります。これにより oce-svc は、失敗した作成が残したレジストリの行から何も引き継ぎません。
+6. oce-svc が断ると、リクエストはロールバックします。エージェントは work-svc、oce-svc、OpenClaw Enterprise のすべてにあるか、
+   どこにもないかのどちらかです。OpenClaw Enterprise がエージェントを受け取らなかったとき（停止中、処理中、拒否）は、
+   oce-svc 自身の文をそのまま付けて 503 を返します。たとえば
+   `OpenClaw Enterprise is still working on this workspace: the agent was not created` です。OpenAI が未設定のときは
+   400 を返します。
+
+作成と編集は同じ `PUT` です。ボディに `create: true` を送る呼び出し元（「+ 新しいエージェント」）は、編集になることがありません。
+このワークスペースのエージェントがすでにそのキーを持っていれば、有効でも無効でも、409
+`'<key>' is taken: pick another key` を返します。提案の承認は常に作成です。このフィールドがなければ、これまでどおり
+作成または編集になります。
+
+<Callout type="warn" title="アプリはまだ create を送りません">
+サーバー側は実装済みです。フロントエンドはまだ「+ 新しいエージェント」で `create: true` を送らないので、それまでは、
+ブラウザーからの作成が同じキーのエージェントを上書きすることがあります。
+</Callout>
+
+「May design new agents」（`can_propose_agents`）を設定できるのは、ワークスペース管理者（`agent.manage`）だけです。ほかの人が
+このフィールドを送ると 403 `Cedar denied 'agent.manage' (only workspace admins set 'May design new agents')` を返します。
+フィールドを送らなければ、保存済みの値が残ります。そのエージェントはツール `agents_propose` を持ち、
+`GET /api/v1/agentic/agent-proposals/designer` がそのエージェントを返します。それでもエージェントを作ることはできません。
+提案は 1 件ずつ人が承認します。承認されたエージェントがこのフラグを自動で持つことはありません。
+
+`DELETE /api/v1/agentic/agents/{key}` は無効化します。`is_active = false` にし、次に oce-svc の `agents.disable {key,
+workspace_id}` を呼び（OpenClaw Enterprise からも Agent を削除します）、そのあとコミットします。履歴は残ります。
+oce-svc に到達できないときや、oce-svc にそのキーの行がないときも、無効化は成功します。work-svc はそのままコミットし、
+oce-svc 側の無効化はあとで reconcile が行います。oce-svc がほかの理由で断った場合（たとえばエージェントが別のワークスペースの
+ものである場合）は、これまでどおり失敗します。
+
+oce-svc は 10 分ごとに RPC `agents.home` で結果を work-svc と照合し、違うところを直します
+（[oce-svc JSON-RPC](/ja/docs/api/rpc-oce#agentsupsert)）。
+
+## Cedar の principal としてのエージェント
+
+`for_agent()` は、1 つのワークスペースにおけるエージェントの `Principal` を組み立てます。ユーザーが `kind = agent` で、有効で、
+そのワークスペースに `workspace_members` の行を持っていない限り、何も返しません。このとき Cedar の principal は
+`Role::"agent"` にも含まれるため、`member.cedar` に加えて `agent.cedar` が適用されます。
+
+| ルール（`agent.cedar`） | 効果 | 内容 |
+|---|---|---|
+| `agent-no-admin` | forbid | `platform`、`manage`、`create` のアクションは不可 |
+| `agent-artifacts` | permit | エージェントが所属するチームの Issue に対する `artifact.create` |
+| `agent-tools-read` | permit | アクティブなワークスペース内のどこでも `tools.read` |
+| `agent-tools-write` | permit | `tools.write` はエージェントがメンバーの `Project` に対してのみ |
+| `agent-tools-run` | permit | `tools.run` はエージェントがメンバーの `Project` に対してのみ |
+
+ガード `non-agentic-agents`（`guards.cedar`）は、`NON_AGENTIC=TRUE` のときエージェントのすべてのアクションを禁止します。
+`workspace_admin` と `team_owner` のルールは `tools` を除外しているため、人がツールアクションを得ることはありません。
+
+## `authz.rules`：Cedar をツール一覧にする <Status value="built" />
+
+oce-svc に必要なのはポリシーではなく単純なリストです。`authz.rules(db, agent_principal, scope)` がそれを作ります。
+
+<Steps>
+<Step>
+### リソースを選ぶ
+
+プロジェクトのスコープが指定されていればその `Project` エンティティ、なければエージェントの `Workspace` です。
+</Step>
+<Step>
+### Cedar に一度だけ問い合わせる
+
+問い合わせるアクションは、11 個の `tool.*` アクションに加えて、プロジェクトなら 4 つのプロジェクトアクション（`project.read`、`project.update`、
+`milestone.write`、`issue.create`）、それ以外なら 11 個のワークスペースアクションです。バッチ呼び出しは 1 回です。
+</Step>
+<Step>
+### 答えを返す
+
+`principal`（ユーザー ID）、`scope`（Cedar の uid）、`tools_allow` と `tools_deny`（`tool.` を除いたツール名）、
+`actions`（許可されたツール以外のアクション）を返します。
+</Step>
+</Steps>
+
+使われる場所：
+
+- サービス向けの JSON-RPC `authz.rules(agent_id, workspace_id, project_id?)`。
+- UI 向けの REST `GET /api/v1/agentic/agents/{key}/rules?project_id=`（呼び出し元には `agent.use` が必要）。
+- すべてのラン：`start_run()` がルールを計算し、ランが Issue に紐づいていれば許可された Issue アクション（`issue.read`、`comment.create`、
+  `artifact.create`、`task.write`）を加えて、oce-svc の `runs.start` に送ります。
+  コードランでは `tools_allow` に `exec` と `fs_write` も必要で、なければ 403 です。
+
+oce-svc はこのリストを**最初のフィルター**としてだけ使います。ランに見えるのは、ゲートがそのルールに含まれるツールだけです
+（`tools.py`、`available()`）。本当の判断は、呼び出しのたびに work-svc で改めて行われます。
+
+## ラントークン（R33） <Status value="built" />
+
+work-svc はランごとに 1 つの JWT を発行します（`app/utils/run_tokens.py`）。これが証明するのは**誰が**実行しているかだけで、何が許可されているかではありません。
+
+| クレーム | 値 |
+|---|---|
+| `typ` | `agent_run` |
+| `sub` | エージェントのユーザー ID |
+| `ws` | ワークスペース ID |
+| `run` | ラン ID |
+| `project`, `issue` | ランのプロジェクトと Issue、または null |
+
+- 署名はアクセストークンと同じです。HS256、`JWT_SECRET`、`JWT_ISSUER`、さらに `iat`、`exp`、`jti`。
+- 有効期間：**`code` ランは 60 分、それ以外の種類はすべて 30 分**。
+- `verify()` は、`NON_AGENTIC=TRUE` のときはすべてを JSON-RPC `-32003` で拒否し、無効または期限切れのトークンは
+  `-32003` "invalid or expired run token" で拒否します。
+- oce-svc はトークンをメモリと Redis のハッシュ `oce:run:<id>:secrets` に保持します（TTL は `run_token_ttl_s` = 1800 秒、ラン終了時に
+  削除）。プロンプト、イベント、Codex サンドボックスに入ることはありません。
+
+work-svc のエージェントツール RPC は、`agent_id` ではなく必ずトークンを受け取ります。`issues.get`、`issues.list`、
+`issues.add_agent_comment`、`artifacts.create`、`secrets.run_credentials` です。いずれもトークンを検証し、`for_agent()` で
+エージェントの principal を組み立て直し、リソースに対するアクションを Cedar に問い合わせます。
+
+```mermaid
+sequenceDiagram
+  participant X as Codex (sandbox)
+  participant O as oce-svc
+  participant R as Redis
+  participant W as work-svc /rpc
+  participant C as cedarpy
+  X->>O: /mcp tools/call issues_comment (ランごとのキー)
+  O->>R: GET oce:mcp:key = run id
+  O->>O: comment.create はこのランの actions にある?
+  O->>W: issues.add_agent_comment(run_token, issue_id, body)
+  W->>W: ラントークンを検証 (typ agent_run、NON_AGENTIC オフ)
+  W->>W: for_agent: 有効なエージェント、ws のメンバー
+  W->>C: Issue に対する comment.create、principal はエージェント
+  alt deny
+    C-->>W: deny
+    W-->>O: error -32003 Cedar denied
+  else allow
+    C-->>W: allow
+    W->>W: コメントを挿入、events.commit
+    W-->>O: コメント ID
+  end
+  O-->>X: ツールの結果
+```
+
+## NON_AGENTIC のガード <Status value="built" />
+
+`NON_AGENTIC` は `doublea_common.non_agentic()` が読みます。値がない場合は `TRUE`（エージェント機能オフ）とみなします。
+
+| 場所 | `NON_AGENTIC=TRUE` のときの動作 |
+|---|---|
+| work-svc の `/api/v1/agentic/*` ルーターと 3 つの OpenAI 設定ルート | 依存関係 `agentic_enabled`：403 "agentic features are disabled (NON_AGENTIC=TRUE)" |
+| Cedar のコンテキスト | `agentic: false`。そのため `non-agentic-actions` と `non-agentic-agents` が拒否します |
+| work-svc のエージェントツール RPC | `run_tokens.verify()` が `-32003` を返します |
+| `GET /api/v1/config` | `non_agentic: true`。UI はエージェント系のボタンとチャットサイドバーを隠します |
+| oce-svc | `/rpc` は `-32003`、`/mcp` とランのストリームは 403。シードもスケジューラーのワーカーも動きません |
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/feature-flags.md` は「レスポンスにエージェントのデータを含めない」としています。メンバー一覧（`GET /api/v1/workspaces/{ws_id}/members`）は
+エージェントユーザー（`kind = agent`）をフィルターせずに返します。
+</Callout>
+
+<Callout type="info" title="ラントークンの有効期間と Redis 上のコピー">
+コードランのトークンは 60 分有効ですが、oce-svc の Redis 上のコピーは 1800 秒で期限切れになります。それより長くキューで待ったコードランは、
+トークンなしで開始されます。
+</Callout>
+
+<Cards>
+  <Card title="Cedar ポリシー" href="/ja/docs/auth/cedar" description="すべてのアクショングループとポリシーファイル。" />
+  <Card title="エージェントツール" href="/ja/docs/agents/tools" description="oce-svc 側のツールレジストリ。" />
+  <Card title="エージェントのラン" href="/ja/docs/agents/runs" description="ランのキュー、ライフサイクル、イベント。" />
+  <Card title="Redis" href="/ja/docs/data/redis" description="ラン、リース、シークレット用の oce: キー。" />
+</Cards>

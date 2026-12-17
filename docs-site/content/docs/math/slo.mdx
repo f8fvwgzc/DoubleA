@@ -1,0 +1,191 @@
+---
+title: SLO math
+description: Availability, error budgets, burn rates with multi-window alerts, and serial vs parallel availability, worked on DoubleA's request path.
+status: planned
+---
+
+<Sources>
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="specs/architecture.md" />
+  <Src path="specs/deploy.md" />
+</Sources>
+
+This page is the arithmetic behind DoubleA's 99.9 % target: how much downtime it allows, how fast an incident eats
+that allowance, when to wake someone up, and why one copy of each part is not enough. The target and the SLO
+measurement are <Status value="planned" />; nothing here has been measured. The words SLI, SLO and error budget are
+introduced on [reliability targets](/en/docs/reliability).
+
+## 1. Availability
+
+Two ways to count it. By time:
+
+$$
+A = \frac{t_\text{up}}{t_\text{up} + t_\text{down}}
+$$
+
+where $t_\text{up}$ is the time the service answered correctly and $t_\text{down}$ the time it did not.
+
+By requests, which is what DoubleA's REST SLI uses:
+
+$$
+A = \frac{N_\text{good}}{N_\text{valid}}
+$$
+
+where $N_\text{good}$ is the number of valid requests answered without a server error and $N_\text{valid}$ the number
+of requests that count (4xx answers are left out).
+
+## 2. Error budget
+
+$$
+B = (1 - \text{SLO}) \cdot T
+$$
+
+where:
+- $B$ is the error budget, in the unit of $T$;
+- $\text{SLO}$ is the target as a fraction;
+- $T$ is the window: 30 days = 43 200 minutes, or a year = 525 600 minutes, or a number of requests.
+
+Worked example for 99.9 % over 30 days: $B = 0.001 \cdot 43\,200 = 43.2$ minutes.
+
+| SLO | Allowed failure | Minutes per 30 days | Minutes per year |
+|---|---|---|---|
+| 99 % | 1 in 100 | 432 | 5 256 |
+| 99.9 % | 1 in 1 000 | 43.2 | 525.6 |
+| 99.95 % | 1 in 2 000 | 21.6 | 262.8 |
+| 99.99 % | 1 in 10 000 | 4.32 | 52.56 |
+
+Each extra nine cuts the budget by ten. At 99.99 %, one slow deploy can spend the whole month.
+
+## 3. Burn rate
+
+The burn rate says how fast the budget is being spent, compared to the steady pace that would use it up exactly at
+the end of the window.
+
+$$
+b = \frac{e}{1 - \text{SLO}}
+\qquad
+t_\text{empty} = \frac{T}{b}
+$$
+
+where:
+- $b$ is the burn rate ($b = 1$: the budget lasts exactly the window);
+- $e$ is the error ratio measured over some recent window (bad / valid);
+- $t_\text{empty}$ is how long the budget lasts if the burn rate stays at $b$.
+
+Worked example at 99.9 %. An incident makes 1.44 % of requests fail:
+$b = 0.0144 / 0.001 = 14.4$, so a full 30-day budget would be gone in $720\ \text{h} / 14.4 = 50$ hours.
+
+## 4. When to alert: multi-window burn rates
+
+Alerting on every error is noise. Alerting when the 30-day SLI is already broken is too late. The common fix (from
+Google's SRE workbook) is to alert when a chosen **share of the budget** is burned within a chosen window.
+
+$$
+b^{*} = \frac{f \cdot T}{w}
+$$
+
+where:
+- $b^{*}$ is the burn-rate threshold;
+- $f$ is the share of the budget you accept to lose before acting;
+- $T$ is the SLO window (720 h for 30 days);
+- $w$ is the alert window.
+
+| Budget share $f$ | Long window $w$ | Threshold $b^{*}$ | Error ratio at 99.9 % | Short window | Action |
+|---|---|---|---|---|---|
+| 2 % | 1 h | $0.02 \cdot 720 / 1 = 14.4$ | 1.44 % | 5 min | page |
+| 5 % | 6 h | $0.05 \cdot 720 / 6 = 6$ | 0.6 % | 30 min | page |
+| 10 % | 3 days (72 h) | $0.10 \cdot 720 / 72 = 1$ | 0.1 % | 6 h | ticket |
+
+The alert fires only when **both** windows are over the threshold:
+
+$$
+\text{alert} \iff b_{w} > b^{*} \ \wedge\ b_{w/12} > b^{*}
+$$
+
+where $b_{w}$ is the burn rate over the long window and $b_{w/12}$ over the short one (one twelfth as long). The long
+window proves the problem is big enough; the short one proves it is still happening, so the alert stops soon after a fix.
+
+For DoubleA this needs request metrics in work-svc, which are <Status value="planned" />.
+
+## 5. Serial and parallel parts
+
+A request that must pass through several parts fails if **any** of them fails (serial). A part that has spare copies
+fails only if **all** copies fail (parallel).
+
+$$
+A_\text{serial} = \prod_{i=1}^{n} A_i
+\qquad
+A_\text{parallel} = 1 - \prod_{i=1}^{k} \left(1 - A_i\right)
+$$
+
+where:
+- $A_i$ is the availability of part $i$ (or copy $i$);
+- $n$ is the number of parts in the chain;
+- $k$ is the number of copies, of which one is enough.
+
+The parallel formula assumes copies fail **independently**. Two pods on the same node, in the same zone, or running
+the same bad release do not.
+
+### DoubleA's request path
+
+An authenticated REST call passes the ingress, a work-svc process, Redis (the token middleware checks
+`revoked:<jti>` on every call) and Postgres. context-svc is **not** in the chain: work-svc pushes graph changes in the
+background, so its availability does not multiply in.
+
+```mermaid
+flowchart LR
+  B["Browser"] --> I["Ingress"]
+  I --> W["work-svc"]
+  W --> R[("Redis")]
+  W --> P[("Postgres")]
+  W -. "async, not in the chain" .-> C["context-svc"]
+```
+
+All per-part numbers below are **assumptions** for the example, not measurements.
+
+**One copy of each** (today's shape):
+
+| Part | Assumed $A_i$ |
+|---|---|
+| Ingress | 99.99 % |
+| work-svc, one process | 99.95 % |
+| Redis, one instance | 99.95 % |
+| Postgres, one server | 99.95 % |
+
+$$
+A = 0.9999 \cdot 0.9995^{3} \approx 0.99840 = 99.84\ \%
+$$
+
+Expected downtime: $(1 - 0.99840) \cdot 43\,200 \approx 69$ minutes per 30 days, over the 43.2-minute budget. Four
+parts that each look better than the target still miss it together.
+
+**With spare copies** (the planned shape):
+
+| Part | Assumed per copy | Copies | Combined |
+|---|---|---|---|
+| Ingress | – | – | 99.99 % |
+| work-svc | 99.5 % | 2 | $1 - 0.005^{2} = 99.9975\ \%$ |
+| Redis, primary + replica | 99.9 % | 2 | $1 - 0.001^{2} = 99.9999\ \%$ |
+| Postgres with HA standby | – | – | 99.99 % (assumed for the managed HA server) |
+
+$$
+A = 0.9999 \cdot 0.999975 \cdot 0.999999 \cdot 0.9999 \approx 0.99977 = 99.977\ \%
+$$
+
+Expected downtime: about 9.8 minutes per 30 days, inside the budget. Note that the two work-svc copies are each
+*worse* (99.5 %) than the single one above, yet the pair is far better: redundancy beats perfection.
+
+### What if context-svc were in the chain?
+
+If graph sync were synchronous, an assumed 99.9 % context-svc would multiply in:
+$0.99840 \cdot 0.999 \approx 0.99740$, about 112 minutes of downtime per 30 days. Keeping optional work
+asynchronous is an availability decision, not only a speed one.
+
+<Cards>
+  <Card title="Reliability targets" href="/en/docs/reliability" description="The SLIs DoubleA would measure and what exists today." />
+  <Card title="Little's law" href="/en/docs/math/littles-law" description="Sizing queues and workers." />
+  <Card title="Resilience" href="/en/docs/reliability/resilience" description="Degradation when a part is down." />
+  <Card title="Capacity math" href="/en/docs/reliability/capacity" description="How many copies the load needs." />
+</Cards>

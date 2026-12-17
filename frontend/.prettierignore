@@ -1,0 +1,6 @@
+node_modules
+dist
+openapi
+src/api/gen
+src/components/ui
+package-lock.json

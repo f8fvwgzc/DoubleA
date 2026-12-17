@@ -1,0 +1,1497 @@
+---
+title: context-svc JSON-RPC
+description: "context-svc(:8101)のすべての JSON-RPC メソッド。グラフ同期、オントロジー、検索、埋め込み、リポジトリ、コードとエージェント用のコンテキストパック。"
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/rpc.py" />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="services/context-svc/app/features/repos.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/app/embed/worker.py" />
+  <Src path="services/context-svc/app/utils/work.py" />
+  <Src path="services/context-svc/app/main.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="specs/context-svc.md" />
+</Sources>
+
+このページでは、context-svc のすべての JSON-RPC メソッドについて、呼び出し元、チェック内容、戻り値をまとめます。
+context-svc はポート 8101 で待ち受け、`POST /rpc` で JSON-RPC 2.0 に応答します。内部専用のため、Ingress からはルーティングされません。
+現在のメソッド数は <Fact k="rpc.context-svc" /> 個です。
+
+## 呼び出し元
+
+```mermaid
+flowchart LR
+  subgraph callers [Callers]
+    W["<b>work-svc</b><br/>FastAPI · :8100"]
+    O["<b>oce-svc</b><br/>エージェントランタイム · :8102"]
+    A["オペレーター<br/>curl またはスクリプト"]
+  end
+  C["<b>context-svc</b><br/>POST /rpc · :8101"]
+  N[("Neo4j<br/>グラフ + ベクトル")]
+  M[("MinIO<br/>ファイル blob")]
+  W -->|"コミットごとに graph.ingest"| C
+  W -->|"search.query, repo.overview, code.deps"| C
+  O -->|"agent_id 付きの context.issue"| C
+  A -->|"graph.rebuild, graph.apply, embeddings.backfill"| C
+  C -->|"authz.check, sync.events, secrets.*"| W
+  C --> N
+  C --> M
+```
+
+1. **work-svc** は、コミットされた変更をすべて `graph.ingest` で送ります。バッチは最大 200 イベント、または 200 ms 単位です。
+   検索ルート `GET /api/v1/workspaces/{ws}/search` は `search.query` を呼び、ユーザーが閲覧できないヒットを除外します(Cedar)。
+   リポジトリのページは `repo.overview` と `code.deps` を呼びます。
+2. **oce-svc** は `context.issue` でコンテキストパックを取得します。プロンプトのレイヤー 6 と `context_issue` ツールで使い、`agent_id` を送ります。
+3. **オペレーター** は管理用メソッドを手動で呼びます。`graph.rebuild`、`graph.plan`、`graph.apply`、`embeddings.backfill` です。現在、これらを呼ぶコードはありません。
+
+context-svc は work-svc を呼び返します。キャッチアップと再構築には `sync.events`、`sync.head`、`sync.export`、エージェントには `authz.check`、
+埋め込みと GitHub には `secrets.openai_key` と `secrets.github_token`、インデックス作成の進捗には `repositories.status` を使います。
+
+## 呼び出し方
+
+- JSON-RPC 2.0 のオブジェクトを 1 つ送ります。バッチの場合は配列で送ります。`GET /rpc/methods` はソート済みのメソッド名を返します。
+- `SERVICE_RPC_TOKEN` が設定されている場合は、`x-service-token` ヘッダーで送ります。トークンがない、または誤っている場合は、
+  リクエスト全体に対して `"id": null` 付きの `-32003 "service token required"` が返ります。
+- `params` はオブジェクトでなければなりません。そのキーがハンドラーのキーワード引数になります。
+  未知のキーは `-32602 "Unknown params: [...]"` になります。必須キーが欠けていると、Python のエラーテキスト付きの `-32603` になります。
+- 型は RPC 層ではチェックされません。パラメーター表に示した型で送ってください。
+- `id` のない呼び出しは通知です。処理は実行されますが、応答はありません。
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "graph.status", "params": {}}
+```
+
+以下の例では、`0193…` は work-svc が発行する完全な UUID v7 を表します。ファイル ID は `<repository id>:f:<path>`、
+定義 ID は `<file id>#<qualified name>` です。
+
+## エージェントからの呼び出しと Cedar
+
+作業データやコードを読むメソッドは、任意で `agent_id` を受け取ります。チェックは何かを読む前に実行されます。
+
+<Steps>
+<Step>
+
+### エージェントなし
+
+`agent_id` がない場合、呼び出しはそのまま実行されます。work-svc がすでに本人をチェックしているため、context-svc は再チェックしません。
+
+</Step>
+<Step>
+
+### NON_AGENTIC がオン
+
+`agent_id` があり、`NON_AGENTIC=TRUE` の場合は、`-32003 "agents are turned off (NON_AGENTIC)"` で拒否されます。
+
+</Step>
+<Step>
+
+### Cedar が判定する
+
+context-svc は work-svc の `authz.check` を呼びます。渡すのは `agent_id`、アクション `tool.context_read`(yaml の `agents.cedar_action`)、
+リソース型 `Workspace`、ワークスペース ID です。拒否された場合は `-32003 "Cedar denies tool.context_read on this workspace"` になります。
+判定結果は 30 秒間キャッシュされます(`agents.decision_cache_s`)。work-svc が応答しない場合は拒否として扱います。
+
+</Step>
+</Steps>
+
+このチェックは `context.issue`、`context.propose`、`context.search`、`context.neighbors`、`code.symbol`、`code.callers`、`code.callees`、`code.affected`、
+`code.file`、`code.deps`、`repo.overview` に適用されます。ほかのメソッドにはエージェントのチェックがありません。呼ぶのはサービスだけです。
+
+## エラーコード
+
+| コード | 意味 | 発生条件 |
+|---|---|---|
+| `-32700` | パースエラー | ボディが JSON ではない。 |
+| `-32600` | 不正なリクエスト | `"jsonrpc": "2.0"` または `method` がない。 |
+| `-32601` | メソッドが見つからない | 未知のメソッド名。 |
+| `-32602` | 不正なパラメーター | 未知のパラメーター、キーが欠けた `repos.index`、未知の型を指定した `ontology.render`、未知のラベルを指定した `context.search` / `context.neighbors`。 |
+| `-32603` | 内部エラー | そのほかの例外。Neo4j の停止、必須パラメーターの欠落、未知のラベルを指定した `graph.neighbors` など。 |
+| `-32003` | アクセス拒否 | サービストークン、NON_AGENTIC、またはエージェントに対する Cedar の拒否。 |
+| `-32004` | 見つからない | ワークスペース内に Issue、リポジトリ、プロジェクト、ファイル、ノード(`context.neighbors`)、または保存済みクエリが見つからない。 |
+
+## すべてのメソッド
+
+<RpcTable service="context-svc" />
+
+## グラフ
+
+<Status value="built" /> Neo4j を Postgres と、グラフスキーマをオントロジーと、それぞれ同期させます。
+
+### `graph.ingest`
+
+work-svc の変更イベントのバッチをグラフに適用します。
+
+- **呼び出し元:** work-svc(`app/utils/context_sync.py`)。Postgres のコミットごとに呼びます。
+- **認証:** サービストークンのみ。
+- 各イベントは `sync_id` の順に 1 回だけ適用されます。`sync_id` が保存済みの位置(`DxSync`)以下のイベントはスキップされます。
+- バッチが欠番のあとから始まる場合は、何も適用しません。結果は `{"events": 0, "deferred": n, "gap": [from, to]}` となり、
+  キャッチアップが work-svc の `sync.events` から欠けたイベントを順番に取得します。
+- オントロジーに合わないイベントは RPC エラーにはなりません。`errors` に入り、ほかのイベントは引き続き適用されます。
+- `counters` には、バッチの Neo4j 書き込みカウンターのうち 0 でないものが入ります。
+
+<RpcParams service="context-svc" method="graph.ingest" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "graph.ingest",
+  "params": {
+    "events": [
+      {
+        "sync_id": 45,
+        "ws": "0193…e01",
+        "actor": "0193…f03",
+        "at": "2026-12-17T09:12:04.512000+00:00",
+        "entity": "issue",
+        "id": "0193…c42",
+        "action": "updated",
+        "changes": {"status": "InProgress"},
+        "data": {
+          "id": "0193…c42",
+          "team_id": "0193…d11",
+          "identifier": "ENG-5",
+          "number": 5,
+          "title": "SSE stream drops behind the Vite proxy",
+          "status": "InProgress",
+          "priority": 2
+        }
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "events": 1,
+    "skipped": 0,
+    "ops": 14,
+    "counters": {"nodes_created": 1, "relationships_created": 5, "properties_set": 31},
+    "errors": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が失敗すると `-32603`。不正なイベントは `errors` に `{sync_id, entity, error}` として列挙されます。
+
+### `graph.rebuild`
+
+Postgres から作業グラフを再構築し、そのあとキャッチアップします。
+
+- **呼び出し元:** オペレーター。呼び出すコードはありません。
+- **認証:** サービストークンのみ。
+- work-svc に `sync.head` を問い合わせ、`sync.backfill_order` の各種別について `sync.export` をページングで取得します
+  (17 種別。最初が `workspace`、最後が `repository`)。行を適用し、位置をヘッドに設定してから、キャッチアップを実行します。
+- `wait: false`(デフォルト)はバックグラウンドで開始し、`{"started": true}` を返します。再構築がすでに実行中の場合は `false` を返します。
+- `wait: true` はリクエスト内で実行し、種別ごとの件数を返します。`workspace_id` を指定すると、エクスポートを 1 つのワークスペースに限定します。
+
+<RpcParams service="context-svc" method="graph.rebuild" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "graph.rebuild",
+  "params": {"workspace_id": "0193…e01", "wait": true}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "exported": {"workspace": 1, "team": 3, "project": 3, "issue": 12, "task": 9, "comment": 5, "repository": 1},
+    "head": 44,
+    "caught_up": 0
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `wait: true` の場合、work-svc か Neo4j が失敗すると `-32603`。バックグラウンドでは、エラーはログに記録されるだけです。
+
+### `graph.status`
+
+同期位置、再構築の状態、起動以降に拒否されたイベントの数を返します。
+
+- **呼び出し元:** オペレーター。
+- `rebuild` は `running`、`done`、`never` のいずれかです(このプロセスの起動以降)。`refused_events` は `errors` に入ったイベントの数です。
+
+<RpcParams service="context-svc" method="graph.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 3, "method": "graph.status", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {"last_sync_id": 44, "rebuild": "never", "refused_events": 0}
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が停止していると `-32603`。
+
+### `graph.plan`
+
+宣言されたスキーマと Neo4j を比較します。読み取り専用です。
+
+- **呼び出し元:** オペレーターと `graph.apply`。
+- 宣言されたスキーマは、オントロジーと `context-graph.yaml` から作られます。制約と、range・text・リレーションシップ・
+  全文・ベクトルの各インデックスで、すべて `dx_*` という名前です。
+- `create`:欠けている項目とその Cypher。`rebuild`:設定がずれたベクトルインデックス。`stale`:もう宣言されていない `dx_*` 項目。
+
+<RpcParams service="context-svc" method="graph.plan" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 4, "method": "graph.plan", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "declared": 327,
+    "by_kind": {"constraint": 50, "range": 144, "text": 39, "rel_range": 86, "fulltext": 4, "vector": 4},
+    "create": [
+      {
+        "name": "dx_vec_task",
+        "kind": "vector",
+        "cypher": "CREATE VECTOR INDEX dx_vec_task IF NOT EXISTS FOR (n:Task) ON (n.embedding) WITH [n.ws] OPTIONS {indexConfig: {…}}"
+      }
+    ],
+    "rebuild": [],
+    "stale": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が停止していると `-32603`。
+
+### `graph.apply`
+
+Neo4j を宣言されたスキーマに合わせます。
+
+- **呼び出し元:** 起動時の context-svc 自身(`prune: false`)と、オペレーター。
+- 設定がずれたベクトルインデックスを削除して作り直し(`rebuilt`)、欠けている項目を `IF NOT EXISTS` で作成します。
+  古い `dx_*` 項目を削除するのは、`prune` が `true` のときだけです。そのあと、新しいインデックスを最大 300 秒待ちます。
+
+<RpcParams service="context-svc" method="graph.apply" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 5, "method": "graph.apply", "params": {"prune": false}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": {
+    "declared": 327,
+    "created": 1,
+    "rebuilt": [],
+    "dropped": [],
+    "by_kind": {"constraint": 50, "range": 144, "text": 39, "rel_range": 86, "fulltext": 4, "vector": 4}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** ステートメントが失敗するか、Neo4j が停止していると `-32603`。
+
+### `graph.stats`
+
+ラベルごとのノード数と型ごとのエッジ数を、グラフ全体または 1 つのワークスペースについて数えます。
+
+- **呼び出し元:** オペレーター。
+- `workspace_id` を指定すると、`ws` が一致するノードと、始点ノードが一致するエッジだけを数えます。
+- `edge_types_used` はデータ中に存在するエッジ型の数です。`edge_types_declared` はオントロジーが宣言するエッジ型の数です。
+
+<RpcParams service="context-svc" method="graph.stats" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 6, "method": "graph.stats", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": {
+    "nodes": {"Activity": 44, "Chunk": 744, "File": 321, "Function": 1015, "Issue": 12, "Task": 9},
+    "edges": {"ASSIGNED_TO": 9, "CALLS": 5442, "CHUNK_OF_FILE": 744, "COMMENT_ON": 5},
+    "edge_types_used": 96,
+    "edge_types_declared": 225
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が停止していると `-32603`。
+
+### `graph.neighbors`
+
+1 つのノードにつながるノードを、両方向について返します。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。
+- `label` はオントロジーのノード型でなければなりません。そのため、Cypher に渡るのは既知のラベルだけです。
+- 同じワークスペースの隣接ノードと、`ws` を持たない隣接ノードを返します。`limit` の上限は 500 です。
+- エッジが指定したノードから始まる場合、`out` は `true` です。`node` は常に同じ 6 つのキーを持ち、欠けているものは `null` です。
+
+<RpcParams service="context-svc" method="graph.neighbors" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "graph.neighbors",
+  "params": {"label": "Issue", "id": "0193…c42", "workspace_id": "0193…e01", "limit": 2}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": [
+    {
+      "rel": "ISSUE_OF",
+      "out": true,
+      "label": "Team",
+      "node": {"id": "0193…d11", "name": "Engineering", "title": null, "identifier": null, "path": null, "qualified_name": null}
+    },
+    {
+      "rel": "CHANGED_STATUS",
+      "out": false,
+      "label": "User",
+      "node": {"id": "0193…f03", "name": "Ada Admin", "title": null, "identifier": null, "path": null, "qualified_name": null}
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 未知のラベルを指定すると `-32603 "unknown node type 'X' [check: node_type]"`。
+
+### `graph.query`
+
+`graph/queries/<name>.cypher` に保存された、読み取り専用の Cypher クエリを実行します。`ws` は常に `workspace_id` にバインドされます。
+
+<Status value="planned" /> メソッドはありますが、`graph/queries/` にはまだクエリがありません。そのため、現在はどの呼び出しも `-32004` を返します。
+
+- **呼び出し元:** なし。
+
+<RpcParams service="context-svc" method="graph.query" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "graph.query",
+  "params": {"name": "open_issues", "workspace_id": "0193…e01"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "error": {"code": -32004, "message": "no stored query 'open_issues'", "data": {"available": []}}
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 名前が未知の場合は、`data.available`(保存済みクエリ名)付きの `-32004`。
+
+## オントロジー
+
+<Status value="built" /> グラフスキーマを、データとテキストの両方で提供します。起動時に `.pg` ファイルから読み込み、Neo4j は呼びません。
+
+### `ontology.describe`
+
+ノード型とエッジ型のグラフごとの数と、エッジの全一覧を返します。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。スキーマを必要とするエージェントやツール向けです。
+- `graphs` は型を `work`、`code`、`knowledge` に分けます。`edges_per_node` は、各ノード型に接するエッジ型の数です。
+- `queries` は保存済みクエリ名の一覧です(現在は空)。
+
+<RpcParams service="context-svc" method="ontology.describe" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 9, "method": "ontology.describe", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "result": {
+    "node_types": 45,
+    "edge_types": 225,
+    "graphs": {
+      "work": {"nodes": 14, "edges": 100},
+      "code": {"nodes": 24, "edges": 81},
+      "knowledge": {"nodes": 7, "edges": 44}
+    },
+    "edges_per_node": {"Workspace": 18, "User": 62, "Team": 15},
+    "edges": [
+      {"name": "TeamOf", "rel": "TEAM_OF", "from": "Team", "to": "Workspace", "feed": "via", "graph": "work"},
+      {"name": "IssueOf", "rel": "ISSUE_OF", "from": "Issue", "to": "Team", "feed": "via", "graph": "work"}
+    ],
+    "queries": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+<Callout type="warn" title="エッジ数:spec とコードが食い違っています">
+`specs/context-svc.md` ではエッジ型は 224 とされています。現在、オントロジーファイルは 225 を宣言しています(コードグラフでは 81)。
+</Callout>
+
+### `ontology.render`
+
+プロンプト用のコンパクトなテキストとしてスキーマを返します。型ごとに `node` 行が 1 行、続いてエッジごとに 1 行です。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。エージェント向けです。
+- `types` を指定すると、そのノード型と、それに接するエッジだけを返します。
+
+<RpcParams service="context-svc" method="ontology.render" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 10, "method": "ontology.render", "params": {"types": ["Team"]}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": {
+    "schema": "node Team {id: String, ws: String, key: String, name: String, description: String?, color: String?, estimate_type: String?}\n(Team)-[:TEAM_OF]->(Workspace)  feed=via\n(User)-[:MEMBER_OF_TEAM]->(Team)  feed=link\n(Issue)-[:ISSUE_OF]->(Team)  feed=via"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 未知の型を指定すると `-32602 "unknown node type 'X' [check: node_type]"`。
+
+## 検索
+
+<Status value="built" /> ベクトルのレッグはコードにありますが、フェイクのプロバイダーに対してしか実行していません。ランキングの仕組みは [検索](/ja/docs/knowledge/search) を参照してください。
+
+### `search.query`
+
+1 つのワークスペースを対象としたハイブリッド検索です。対象は作業アイテム、コード、ナレッジです。
+
+- **呼び出し元:** work-svc の `GET /api/v1/workspaces/{ws}/search`。work-svc は `workspace.read` をチェックし、ページサイズの 2 倍(最大 50)を要求して、
+  ユーザーが閲覧できるヒットだけを残します。`context.propose` も context-svc の内部で同じ検索を使います。
+- **認証:** サービストークンのみ。ここではヒットごとのチェックはありません。呼び出し側でフィルターする必要があります。
+- レッグ:全文検索の `work`、`code`、`knowledge`、ファイルの `chunk` ヒット、`vector`(ワークスペースで埋め込みがオンのときのみ)、`graph`
+  (複数のヒットにつながるアイテム)。これらをグループ正規化した RRF(k = 60)で融合し、上位 100 件をリランクします。
+  リランクでは、クエリベクトルがある場合の意味的類似度、Done と Canceled の作業へのペナルティ、同一ファイルの多様性(MMR)を使います。
+- `kinds` を指定すると、そのラベルのヒットだけを残します。結果の `legs` はレッグごとの行数です。`q` が空の場合、アイテムは返りません。
+
+<RpcParams service="context-svc" method="search.query" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "search.query",
+  "params": {"workspace_id": "0193…e01", "q": "sse stream proxy", "limit": 2}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "result": {
+    "q": "sse stream proxy",
+    "items": [
+      {
+        "kind": "Issue",
+        "id": "0193…c42",
+        "identifier": "ENG-5",
+        "title": "ENG-5 SSE stream drops behind the Vite proxy",
+        "status": "Done",
+        "score": 0.9,
+        "legs": ["work"]
+      },
+      {
+        "kind": "File",
+        "id": "0193…b07:f:specs/architecture.md",
+        "repo": "0193…b07",
+        "path": "specs/architecture.md",
+        "name": "architecture.md",
+        "title": "architecture.md",
+        "score": 0.52446,
+        "legs": ["chunk"],
+        "snippet": "# Architecture\n\nbrowser (frontend :5173, IndexedDB cache)\n   │  /api/*  (Vite proxy in dev; …)",
+        "line": 1
+      }
+    ],
+    "legs": {"work": 1, "code": 8, "knowledge": 0, "chunk": 12, "graph": 4}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が停止していると `-32603`。クエリの埋め込みが失敗してもエラーにはならず、ベクトルのレッグなしで検索します。
+
+## 埋め込み
+
+<Status value="in-progress" /> フェイクのプロバイダーで構築・テスト済みです。実際のランには、ワークスペースの OpenAI キーと `NON_AGENTIC=FALSE` が必要です。まだ実施していません。
+
+`EMBEDDINGS_PROVIDER=none` のとき、NON_AGENTIC がオンのとき、またはワークスペースに OpenAI キーがないとき、埋め込みはオフになります。
+対象は、Issue とタスク(タイトルと説明)、コメント(本文)、コードのチャンク(パスとテキスト)です。詳しくは [ベクトル](/ja/docs/knowledge/vectors) を参照してください。
+
+### `embeddings.status`
+
+ワークスペースで埋め込みがオンかどうか、その理由、使用するモデル、処理済みのノード数を返します。
+
+- **呼び出し元:** オペレーター。
+- `reason` は短いテキストです。`on`、`NON_AGENTIC is on`、`embeddings.provider is none`、`no OpenAI key (Organization settings)`、
+  `not checked yet`、または work-svc やキーのエラーのいずれかです。
+- `counts` は対象ラベルごとに 1 エントリです。`error` と `last_run` は、このプロセス内の情報だけです。
+
+<RpcParams service="context-svc" method="embeddings.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 12, "method": "embeddings.status", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "result": {
+    "on": false,
+    "reason": "NON_AGENTIC is on",
+    "model": "text-embedding-3-small@1536",
+    "counts": {
+      "Issue": {"total": 12, "embedded": 0, "pending": 12},
+      "Task": {"total": 9, "embedded": 0, "pending": 9},
+      "Comment": {"total": 5, "embedded": 0, "pending": 5},
+      "Chunk": {"total": 744, "embedded": 0, "pending": 744}
+    },
+    "error": null,
+    "last_run": null
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が停止していると `-32603`。
+
+### `embeddings.backfill`
+
+保留中のものを、今すぐすべて埋め込みます。対象は 1 つのワークスペース、またはすべてのワークスペースです。
+
+- **呼び出し元:** オペレーター。同じ処理は `python -m app.embed backfill [--workspace ID] [--recheck]` でも実行できます。
+  バックグラウンドの埋め込み処理も、取り込みのあと、インデックス作成のあと、そして 120 秒ごとに、同じ処理を自動で行います。
+- ハッシュとモデルが変わっていないテキストは、API を呼びません(`unchanged`)。すでに Redis キャッシュにあるテキストは `cached` です。
+  `recheck: true` を指定すると、すべてのノードをハッシュし直します。
+- オフのワークスペースは `{"ws": …, "skipped": "<reason>"}` を返します。プロバイダーのエラーが起きると、そのワークスペースの処理を止め、`error` を追加します。
+
+<RpcParams service="context-svc" method="embeddings.backfill" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 13, "method": "embeddings.backfill", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "result": {
+    "workspaces": [
+      {
+        "ws": "0193…e01",
+        "model": "text-embedding-3-small@1536",
+        "Issue": {"embedded": 12, "cached": 0, "unchanged": 0, "empty": 0},
+        "Task": {"embedded": 9, "cached": 0, "unchanged": 0, "empty": 0},
+        "Comment": {"embedded": 5, "cached": 0, "unchanged": 0, "empty": 0},
+        "Chunk": {"embedded": 741, "cached": 0, "unchanged": 0, "empty": 3}
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が停止していると `-32603`。プロバイダーのエラーは RPC エラーではなく、ワークスペースごとに `error` で返ります。
+
+## リポジトリ
+
+<Status value="built" /> インデックス作成ジョブと、リポジトリ単位のビューです。実際の GitHub App でのランは、まだ検証していません。
+
+### `repos.index`
+
+1 つのリポジトリのインデックス作成をキューに入れます(または実行します)。
+
+- **呼び出し元:** 現在、直接の呼び出しはありません。work-svc は同じジョブを `graph.ingest` 経由で開始します。`repository` イベントが
+  `created` であるか、`changes.sync_requested` を持つ場合に、キューに入ります。
+- **認証:** サービストークンのみ。
+- `repository` は work-svc のリポジトリ行です。`id`、`workspace_id`、`provider`、`full_name` が必須で、
+  `default_branch` と `local_path` は任意です。
+- 1 つのワーカーが、一度に 1 つのリポジトリをインデックスします。すでに `queued` または `indexing` のリポジトリが、二重にキューに入ることはありません。
+- `wait: true` はリクエスト内で実行し、統計を返します。進捗は work-svc の `repositories.status` にも報告されます。
+
+<RpcParams service="context-svc" method="repos.index" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "method": "repos.index",
+  "params": {
+    "repository": {
+      "id": "0193…b07",
+      "workspace_id": "0193…e01",
+      "provider": "github",
+      "full_name": "acme/api",
+      "default_branch": "main"
+    }
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "result": {"status": "queued", "at": "2026-12-17T09:20:00.120000+00:00"}
+}
+```
+
+</Tab>
+</Tabs>
+
+`wait: true` の場合、結果は `status: "ready"` と、インデックス統計 `files`、`changed`、`removed`、`binary`、
+`seconds`、`head_sha`、`analysis`(グラフの件数)になります。スナップショットまたはインデックスが失敗した場合は `{"status": "error", "detail": "…"}` です。
+
+**エラー:** キーが欠けていると `-32602 "repository needs ['full_name', 'id', 'provider', 'workspace_id']"`。
+
+### `repos.status`
+
+1 つのリポジトリについて、最後に分かっているジョブの状態を返します。
+
+- **呼び出し元:** オペレーター。work-svc は、ジョブから報告された独自のコピーを持っています。
+- 状態はメモリ上にあります。再起動後や未知の ID の場合は `{"status": "unknown"}` です。
+
+<RpcParams service="context-svc" method="repos.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 15, "method": "repos.status", "params": {"repository_id": "0193…b07"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "result": {
+    "status": "ready",
+    "at": "2026-12-17T09:20:09.004000+00:00",
+    "head_sha": "6bc1cef2cf9ccf87ae0b2474897a71ed02135ea1",
+    "default_branch": "main",
+    "status_detail": "321 files, 321 changed, 8.4s",
+    "indexed_at": "2026-12-17T09:20:09.003000+00:00",
+    "stats": {"files": 321, "changed": 321, "removed": 0, "binary": 0, "seconds": 8.4, "head_sha": "6bc1cef2cf9ccf87ae0b2474897a71ed02135ea1"}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+### `repos.remove`
+
+1 つのリポジトリのコードグラフと、そのスナップショットキャッシュを削除します。
+
+- **呼び出し元:** 現在、直接の呼び出しはありません。`graph.ingest` 経由の `repository` の `deleted` イベントが、同じ処理を行います。
+
+<RpcParams service="context-svc" method="repos.remove" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "method": "repos.remove", "params": {"repository_id": "0193…b07"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "result": {"removed": "0193…b07"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** Neo4j が停止していると `-32603`。
+
+### `repo.overview`
+
+1 つのリポジトリのグラフレポートです。言語、定義の数、コミュニティ、インサイトを返します。
+
+- **呼び出し元:** work-svc の `GET /api/v1/repositories/{id}/overview`(Cedar `repository.read`。context-svc が停止していると 503)。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- `communities` は大きい順に 15 個で、それぞれ最大 3 つの依存先を持ちます。`insights` は種類ごとにまとめられます。
+  `god_node`、`bridge`、`import_cycle`、`surprise`、`question` などです。
+
+<RpcParams service="context-svc" method="repo.overview" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "method": "repo.overview",
+  "params": {"workspace_id": "0193…e01", "repository_id": "0193…b07"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "result": {
+    "full_name": "local/DoubleA",
+    "status": "ready",
+    "head_sha": "6bc1cef2cf9ccf87ae0b2474897a71ed02135ea1",
+    "provider": "local",
+    "default_branch": null,
+    "indexed_at": "2026-12-16T14:19:18.33772Z",
+    "languages": [
+      {"language": "tsx", "files": 110, "lines": 9730},
+      {"language": "python", "files": 99, "lines": 11294}
+    ],
+    "definitions": {"Class": 154, "Interface": 3, "Function": 1015, "Method": 79, "Endpoint": 138},
+    "communities": [
+      {
+        "name": "src/pages · ok",
+        "size": 274,
+        "files": 89,
+        "cohesion": 0.0212,
+        "depends_on": [{"name": "affect/components · cn", "weight": 59}]
+      }
+    ],
+    "insights": {
+      "god_node": [{"title": "`cn (utils.ts)` is a core abstraction", "why": "89 connections; hub of `affect/components · cn`"}],
+      "import_cycle": [{"title": "Import cycle: FilterMenu.tsx → FilterMenuChips.tsx", "why": "2 files import each other in a loop"}]
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、`-32004 "repository not found in this workspace"`。
+
+### `code.deps`
+
+リポジトリが依存するものと宣言するものを返します。パッケージ、compose サービス、CI ワークフロー、スクリプト、環境変数名、エンドポイントです。
+
+- **呼び出し元:** work-svc の `GET /api/v1/repositories/{id}/dependencies`(Cedar `repository.read`)。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- `env` には名前だけが入ります。`.env` ファイルは決して読みません。`endpoints` の上限は 300 です。
+
+<RpcParams service="context-svc" method="code.deps" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 18,
+  "method": "code.deps",
+  "params": {"workspace_id": "0193…e01", "repository_id": "0193…b07"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 18,
+  "result": {
+    "packages": [{"ecosystem": "docker", "name": "neo4j", "version": "2026-community", "scope": "runtime"}],
+    "services": [{"name": "redis", "image": "redis:8-alpine", "ports": ["127.0.0.1:${REDIS_PORT:-6389}:6379"], "depends_on": []}],
+    "workflows": [],
+    "scripts": [{"kind": "make", "name": "check", "command": "cd frontend && npm run typecheck"}],
+    "env": ["AUTH_PROVIDERS", "CONTEXT_SVC_URL"],
+    "endpoints": [{"kind": "http", "method": "GET", "path": "/agents"}]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、`-32004 "repository not found in this workspace"`。
+
+## コード
+
+<Status value="built" /> コードグラフの読み取りです。ファイルのテキスト、定義、呼び出し、影響範囲を扱います。
+`repository_id` を指定しない場合、コード系のメソッドはワークスペースのすべてのリポジトリを検索します。
+グラフの作り方は [コードのインデックス作成](/ja/docs/knowledge/code) を参照してください。
+
+### `code.file`
+
+1 つのファイルのテキスト、またはその行範囲を返します。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。エージェント向けです。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- テキストは MinIO(`blobs/<sha256>`)から取得します。blob ストアがない場合は、60 行単位のチャンクからつなぎ直します。
+- `start` と `end` は 1 始まりで、両端を含みます。ファイルの範囲内に収められます。
+
+<RpcParams service="context-svc" method="code.file" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "method": "code.file",
+  "params": {
+    "workspace_id": "0193…e01",
+    "repository_id": "0193…b07",
+    "path": "libs/common/doublea_common/__init__.py",
+    "start": 13,
+    "end": 16
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "result": {
+    "path": "libs/common/doublea_common/__init__.py",
+    "language": "python",
+    "lines": 16,
+    "start": 13,
+    "end": 16,
+    "text": "def non_agentic() -> bool:\n    \"\"\"NON_AGENTIC=TRUE (from ConfigMap doublea-flags) turns every agentic flow off.\n    Default is TRUE so a missing flag is the safe, non-agentic mode.\"\"\"\n    return env_flag(\"NON_AGENTIC\", default=True)"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、`-32004 "repository not found in this workspace"` または `"file not found in this repository"`。
+
+### `code.symbol`
+
+名前が定義されている場所を返します。`name` という名前のクラス、インターフェース、関数、メソッドが対象です。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。エージェント向けです。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- 定義は最大 50 件です。`def` には分析フィールド `degree`、`pagerank`、`community`、`god`、`bridge` が入ります。
+
+<RpcParams service="context-svc" method="code.symbol" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "method": "code.symbol",
+  "params": {"workspace_id": "0193…e01", "name": "service_guard"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "result": [
+    {
+      "kind": "Function",
+      "def": {
+        "id": "0193…b07:f:libs/common/doublea_common/jsonrpc.py#service_guard",
+        "name": "service_guard",
+        "qualified_name": "service_guard",
+        "signature": "async def service_guard(request: Request) -> None:",
+        "docstring": "Internal-only JSON-RPC: when SERVICE_RPC_TOKEN is set, callers must send it.",
+        "start_line": 149,
+        "end_line": 156,
+        "degree": 3,
+        "pagerank": 0.000337,
+        "community": 7,
+        "god": false,
+        "bridge": false,
+        "repo": "0193…b07"
+      },
+      "path": "libs/common/doublea_common/jsonrpc.py"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、未知の `repository_id` には `-32004`。
+
+### `code.callers`
+
+名前を呼び出している箇所を返します。数えるのは解決済みの呼び出し(`confidence` が設定されているもの)だけです。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。エージェント向けです。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- 最大 200 行です。よくある名前へのメンバー呼び出し(`x.get()`)は意図的に未解決のままにしているため、一覧には出ません。
+
+<RpcParams service="context-svc" method="code.callers" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "method": "code.callers",
+  "params": {"workspace_id": "0193…e01", "name": "non_agentic"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "result": [
+    {
+      "target": "non_agentic",
+      "id": "0193…b07:f:services/context-svc/app/features/agent.py#guard",
+      "name": "guard",
+      "qualified_name": "guard",
+      "kind": "Function",
+      "path": "services/context-svc/app/features/agent.py",
+      "file_id": "0193…b07:f:services/context-svc/app/features/agent.py",
+      "line": 29,
+      "confidence": "INFERRED"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、未知の `repository_id` には `-32004`。
+
+### `code.callees`
+
+関数やメソッドが呼び出しているものを、頻度の高い順に返します。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。エージェント向けです。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- 最大 200 行です。`kind` は `direct` または `member` です。`defined_in` は、呼び出された名前を定義するファイルを最大 3 つ列挙します。
+  解決されなかった呼び出しの `confidence` は `null` です。
+
+<RpcParams service="context-svc" method="code.callees" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 22,
+  "method": "code.callees",
+  "params": {"workspace_id": "0193…e01", "qualified_name": "guard"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 22,
+  "result": [
+    {"name": "RpcError", "count": 2, "confidence": "INFERRED", "kind": "direct", "defined_in": ["libs/common/doublea_common/jsonrpc.py"]},
+    {"name": "allowed", "count": 1, "confidence": "INFERRED", "kind": "member", "defined_in": ["services/context-svc/app/utils/work.py"]},
+    {"name": "get", "count": 1, "confidence": null, "kind": "member", "defined_in": ["services/context-svc/app/repos/blobs.py"]}
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、未知の `repository_id` には `-32004`。
+
+### `code.affected`
+
+ファイルまたは名前の影響範囲を返します。それを呼び出す、インポートする、継承するものを、レベルごとにたどります。
+
+- **呼び出し元:** 現在、コードからの呼び出しはありません。エージェント向けです(変更の影響調査)。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- `target` はパス(完全一致、またはパスの末尾一致)かシンボル名です。パスの場合は、そのファイルが定義する名前を起点にします。
+- `depth` の上限は 3 です。各レベルには、最大 300 の呼び出し元と、サブクラスおよび実装クラスが入ります。
+- `importers` は、対象ファイルをインポートしているファイルの一覧です。`files_affected` は、ヒットしたファイルをヒット数の多い順に並べます。
+
+<RpcParams service="context-svc" method="code.affected" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 23,
+  "method": "code.affected",
+  "params": {"workspace_id": "0193…e01", "target": "libs/common/doublea_common/jsonrpc.py", "depth": 1}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 23,
+  "result": {
+    "target": "libs/common/doublea_common/jsonrpc.py",
+    "files": ["libs/common/doublea_common/jsonrpc.py"],
+    "importers": [
+      {"path": "services/context-svc/app/features/rpc.py", "confidence": "INFERRED"},
+      {"path": "services/work-svc/app/utils/clients.py", "confidence": "INFERRED"}
+    ],
+    "levels": [
+      {
+        "depth": 1,
+        "hits": [
+          {
+            "target": "RpcError",
+            "id": "0193…b07:f:services/context-svc/app/features/repos.py#repos_index",
+            "name": "repos_index",
+            "qualified_name": "repos_index",
+            "kind": "Function",
+            "path": "services/context-svc/app/features/repos.py",
+            "file_id": "0193…b07:f:services/context-svc/app/features/repos.py",
+            "line": 14,
+            "confidence": "INFERRED"
+          }
+        ]
+      }
+    ],
+    "files_affected": ["services/context-svc/app/features/repos.py"]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、未知の `repository_id` には `-32004`。
+
+## エージェントのコンテキスト
+
+<Status value="built" /> エージェント向けのコンテキストパックです。oce-svc は `context.issue`、`context.search`、`context.neighbors`(R90)を使っています。`context.propose` にはまだ呼び出し元がありません。
+エージェントのチェックはチームごとではなくワークスペースごとです。あるチームのエージェントは、同じワークスペースのほかのチームの作業も読めます。
+詳しくは [コンテキストパック](/ja/docs/knowledge/context-packs) を参照してください。
+
+### `context.issue`
+
+1 つの Issue の周辺情報を、1 回の呼び出しで返します。Issue 本体、チーム、プロジェクト、関係者、ラベル、コメント、タスク、関連 Issue、
+Issue が言及するコード、プロジェクトのリポジトリ、最近のアクティビティです。
+
+- **呼び出し元:** oce-svc。Issue を持つランのプロンプトレイヤー 6 と、`context_issue` ツールで使います。context-svc が停止している場合、ランはパックなしで続行します。
+- **認証:** oce-svc は `agent_id` を送るため、エージェントのチェックが適用されます。
+- 上限:コメント 30 件(新しい順)、コードアイテム 50 件、アクティビティ 20 行(新しい順)。
+- `related` は `BLOCKS`、`RELATES_TO`、`DUPLICATE_OF` と Issue への言及を、両方向(`outgoing`)について扱います。
+- `code` には、Issue またはそのコメントで名前が挙がったファイルとシンボルが入ります。`repositories` は、Issue のプロジェクトにリンクされたリポジトリです(R76)。
+
+<RpcParams service="context-svc" method="context.issue" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 24,
+  "method": "context.issue",
+  "params": {"workspace_id": "0193…e01", "issue_id": "0193…c42", "agent_id": "0193…f09"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 24,
+  "result": {
+    "issue": {
+      "id": "0193…c42",
+      "ws": "0193…e01",
+      "identifier": "ENG-5",
+      "number": 5,
+      "title": "SSE stream drops behind the Vite proxy",
+      "status": "Done",
+      "priority": 2,
+      "estimate": 2.0,
+      "created_at": "2026-12-16T12:49:48.266562000+00:00"
+    },
+    "team": {"id": "0193…d11", "name": "Engineering", "key": "ENG"},
+    "project": {"id": "0193…d20", "name": "Web app", "status": "in_progress", "description": null},
+    "assignee": {"id": "0193…f04", "name": "Toma Owner", "kind": "human"},
+    "reporter": {"id": "0193…f04", "name": "Toma Owner"},
+    "labels": ["Bug"],
+    "comments": [{"id": "0193…a31", "body": "Seen again in app/stream.py", "at": "2026-12-16T13:02:10Z", "author": "Ada Admin"}],
+    "tasks": [{"task": {"id": "0193…a40", "title": "Disable proxy buffering", "status": "Done", "source": "human"}}],
+    "related": [
+      {"rel": "BLOCKS", "outgoing": true, "issue": {"id": "0193…c43", "identifier": "ENG-10", "title": "WebSocket transport option", "status": "Backlog", "priority": 3}}
+    ],
+    "code": [{"kind": "File", "id": "0193…b07:f:app/stream.py", "name": "app/stream.py"}],
+    "repositories": [],
+    "activity": [{"action": "updated", "changes": "{\"status\": \"Done\", \"priority\": 2}", "at": "2026-12-16T12:50:25.237665Z", "by": "Ada Admin"}]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(NON_AGENTIC または Cedar の拒否)、`-32004 "issue not found in this workspace"`。
+
+### `context.propose`
+
+チャットメッセージから Issue を提案するために、エージェントが必要とする情報を返します。類似の Issue、変更されそうなファイルとシンボル(理由付き)、
+それらが影響する範囲、領域、その領域に詳しい人、優先度とラベルのヒントです。
+
+- **呼び出し元:** まだありません。oce-svc から使うことは、U4 プランの未完了項目です(U5 に移動)。
+- **認証:** `agent_id` が送られた場合は、エージェントのチェックが適用されます。
+- `search.query` を 2 回実行します(40 ヒット、次に Issue 6 件)。ファイルは投票でスコア付けします。一致するチャンク(スコア × 40)、テキスト中で名前が挙がった
+  パス(3)、テキスト中で名前が挙がったシンボルの定義(2.5)、類似 Issue が参照するファイル(1.5)、一致するシンボルを
+  定義するファイル(1)です。上位 `limit` 件のファイルを返します。
+- `project_id`(R76、2026-12-17 に追加)は、コードをプロジェクトのリポジトリに絞り込みます。`repository_id` は 1 つのリポジトリに絞り込みます。
+- `priority_hint` は、類似 Issue の優先度の中央値、または `null` です。`people` のスコアは、担当者 3、コメント投稿者 1、そのファイルを参照する Issue の担当者 2 です。
+
+<RpcParams service="context-svc" method="context.propose" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 25,
+  "method": "context.propose",
+  "params": {
+    "workspace_id": "0193…e01",
+    "text": "Run events stream drops when the token expires",
+    "agent_id": "0193…f09",
+    "limit": 2
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 25,
+  "result": {
+    "similar_issues": [
+      {"kind": "Issue", "id": "0193…c42", "identifier": "ENG-5", "title": "ENG-5 SSE stream drops behind the Vite proxy", "status": "Done", "score": 0.9, "legs": ["work"]}
+    ],
+    "files": [
+      {"id": "0193…b07:f:services/work-svc/app/features/realtime.py", "path": "services/work-svc/app/features/realtime.py", "score": 27.862, "why": ["matches the text (line 101)"]},
+      {"id": "0193…b07:f:services/context-svc/app/graph/ingest.py", "path": "services/context-svc/app/graph/ingest.py", "score": 20.5, "why": ["matches the text (line 51)"]}
+    ],
+    "symbols": [{"name": "run", "file_id": "0193…b07:f:services/context-svc/app/graph/writer.py"}],
+    "impact": [{"symbol": "run", "callers": 3, "caller_files": ["services/context-svc/app/repos/jobs.py"]}],
+    "areas": [{"area": "app/features · check", "files": 1}],
+    "people": [{"id": "0193…f04", "name": "Toma Owner", "score": 6}, {"id": "0193…f03", "name": "Ada Admin", "score": 3}],
+    "priority_hint": 2,
+    "labels_hint": ["Bug"]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、未知の `repository_id` には `-32004 "repository not found in this workspace"`。
+
+### `context.search`
+
+<Status value="built" /> エージェント向けの RAG(R90)です。`search.query` と同じ検索(全文、チャンク、ベクトル、グラフの近傍。融合してから再ランク付け)を、エージェントのチェックの後ろで実行します。
+
+- **呼び出し元:** oce-svc の `knowledge_search` ツール。
+- **認可:** `agent_id` を送ると、エージェントのチェックが適用されます。
+- **上限:** `limit` の既定値は 10 で、最大も 10 です(大きい値は 10 に、小さい値は 1 に丸めます)。
+  `q` は 2,000 文字で切ります。oce-svc は結果を 12,000 文字で切ります。
+- **ワークスペース:** 返す前に、各ヒットが Neo4j でそのワークスペース(`ws`)のものか再確認します。
+- `kinds` はオントロジーのラベルです(例: `Issue`、`Task`、`File`、`Document`)。
+
+<RpcParams service="context-svc" method="context.search" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 26,
+  "method": "context.search",
+  "params": {"workspace_id": "0193…e01", "q": "SSE proxy buffering", "kinds": ["Issue", "File"], "agent_id": "0193…f09"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 26,
+  "result": {
+    "q": "SSE proxy buffering",
+    "items": [
+      {"kind": "Issue", "id": "0193…c42", "identifier": "ENG-5", "title": "ENG-5 SSE stream drops behind the Vite proxy", "score": 1.0, "legs": ["work", "vector"]},
+      {"kind": "File", "id": "0193…b07:f:app/stream.py", "path": "app/stream.py", "repo": "0193…b07", "title": "app/stream.py", "score": 0.82, "legs": ["chunk"], "snippet": "X-Accel-Buffering: no", "line": 41}
+    ],
+    "legs": {"work": 3, "code": 0, "knowledge": 0, "chunk": 2, "vector": 5, "graph": 4}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、オントロジーのラベルではない kind には `-32602 "unknown label 'X'"`、
+`-32602 "limit must be a number"`。
+
+### `context.neighbors`
+
+<Status value="built" /> エージェント向けに、1 つのノードの周りのナレッジグラフを返します(R90)。形は `graph.neighbors` と同じです。
+
+- **呼び出し元:** oce-svc の `graph_neighbors` ツール。
+- **認可:** `agent_id` を送ると、エージェントのチェックが適用されます。
+- **上限:** `limit` の既定値は 50 で、最大も 50 です。構造的なエッジが先に来て、リレーション、ラベル、id の順に並びます。
+  イベントごとのエッジ(`Activity` との間のエッジや、`CHANGED_STATUS` などの `@activity` エッジ)が残りを埋めます。これらはイベントの
+  たびに増えるので、上限までしか読まず、並べ替えもしません。
+- **ワークスペース:** 起点のノードも、すべての近傍もそのワークスペースのものでなければなりません。ユーザーには `ws` がありません
+  (1 人が複数のワークスペースに入れるため)。起点がユーザーなら、そのワークスペースのメンバーである必要があります。近傍のユーザーは、
+  そのワークスペースのノードの隣にあるときだけ返すので、ワークスペースを持たない `User → User` のエッジは出てきません。ユーザー以外で
+  `ws` のないノード(まだ同期されていないスタブ)は除きます。
+
+<RpcParams service="context-svc" method="context.neighbors" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 27,
+  "method": "context.neighbors",
+  "params": {"workspace_id": "0193…e01", "label": "Issue", "id": "0193…c42", "limit": 20, "agent_id": "0193…f09"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 27,
+  "result": [
+    {"rel": "ASSIGNED_TO", "out": true, "label": "User", "node": {"id": "0193…f04", "name": "Toma Owner"}},
+    {"rel": "BLOCKS", "out": true, "label": "Issue", "node": {"id": "0193…c43", "title": "WebSocket transport option", "identifier": "ENG-10"}},
+    {"rel": "ISSUE_REFERENCES_FILE", "out": true, "label": "File", "node": {"id": "0193…b07:f:app/stream.py", "path": "app/stream.py"}}
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32003`(エージェントのチェック)、`-32004 "Issue not found in this workspace"`(別のワークスペースのノードも同じ)、
+`-32602 "unknown label 'X'"`。
+
+## 計画中のメソッド
+
+<Status value="planned" /> オントロジーやプランに名前は出てきますが、ハンドラーはまだありません。
+
+- `graph.write`:エージェントが、決定、問題、解決策、学びをナレッジグラフ(`graph/ontology/knowledge.pg`)に書き込みます。ノード型と全文インデックスはありますが、書き込む処理はまだありません。
+- `context.similar`、`impact.get`、`impact.history`、`memory.render`:プラン U6(類似作業、インパクトエンジン、エージェントのメモリ)。
+
+<Cards>
+  <Card title="oce-svc JSON-RPC" href="/ja/docs/api/rpc-oce" description="context.issue を呼ぶエージェントランタイム。" />
+  <Card title="検索" href="/ja/docs/knowledge/search" description="レッグ、RRF、リランク、Cedar によるフィルタリング。" />
+  <Card title="コンテキストパック" href="/ja/docs/knowledge/context-packs" description="エージェントが開始前に受け取るもの。" />
+  <Card title="work-svc からの同期" href="/ja/docs/knowledge/sync" description="graph.ingest の背後にあるイベント、キャッチアップ、再構築。" />
+</Cards>

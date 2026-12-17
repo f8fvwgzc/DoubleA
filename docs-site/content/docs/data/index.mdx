@@ -1,0 +1,215 @@
+---
+title: Data model
+description: The Postgres schema work of work-svc, its 24 tables by area, ids, timestamps and enums, with ER diagrams.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/models/" />
+  <Src path="services/work-svc/app/models/base.py" />
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/work-svc/migrations/versions/" />
+  <Src path="specs/data-model.md" />
+  <Src path="services/oce-svc/app/models/" />
+</Sources>
+
+This page answers: which tables does work-svc keep, how are they linked, and what are the shared rules (ids,
+timestamps, enums)? The source of truth is `services/work-svc/app/models/`. Tables change only through Alembic.
+
+## Basics
+
+| Rule | Today |
+|---|---|
+| Schema | Postgres schema `work`. Every table and every enum type lives in it (`SCHEMA = "work"`). |
+| Ids | UUIDv7 (`uuid.uuid7()`), set in Python as the column default. Column type `Uuid`. Time-ordered, so `id > x` pages work. |
+| Exception | `activity_log.id` is a `BIGINT` identity column: the **sync_id** of realtime and context sync. |
+| Timestamps | `created_at`, `updated_at` (`timestamptz`, `server_default now()`, `onupdate now()`) on 21 tables. `activity_log` has only `created_at`. The link tables `issue_labels` and `issue_subscriptions` have none. |
+| Engine | SQLAlchemy async + asyncpg; `pool_size=5`, `max_overflow=10`, `pool_pre_ping=True`; sessions with `expire_on_commit=False`. |
+| Creation | Only by Alembic (`make migrate`). Nothing calls `create_all` at startup. |
+
+## Tables by area
+
+There are **24 tables**: 22 model classes and 2 plain link tables (`issue_labels`, `issue_subscriptions`).
+
+| Area | File | Tables |
+|---|---|---|
+| Organization (5) | `models/org.py` | `users`, `workspaces`, `workspace_members`, `teams`, `team_members` |
+| Planning (4) | `models/planning.py` | `projects`, `project_members`, `milestones`, `cycles` |
+| Work (7) | `models/work.py` | `issues`, `tasks`, `labels`, `issue_labels`, `issue_relations`, `comments`, `attachments` |
+| People and UI (4) | `models/people.py` | `views`, `favorites`, `notifications`, `issue_subscriptions` |
+| Platform (2) | `models/platform.py` | `activity_log`, `artifacts` |
+| Knowledge and settings (2) | `models/repos.py` | `repositories`, `workspace_secrets` |
+
+Agents are rows in `users` (`kind = agent`), not a separate table. See [Agents in Cedar](/en/docs/auth/agents).
+
+## Organization and planning
+
+```mermaid
+erDiagram
+  users ||--o{ workspace_members : "member of"
+  workspaces ||--o{ workspace_members : has
+  users ||--o{ workspaces : owns
+  workspaces ||--o{ teams : has
+  teams ||--o{ team_members : has
+  users ||--o{ team_members : "member of"
+  teams ||--o{ projects : has
+  projects ||--o{ project_members : has
+  users ||--o{ project_members : "member of"
+  projects ||--o{ milestones : has
+  teams ||--o{ cycles : has
+  users {
+    uuid id PK
+    string email UK
+    enum kind "human or agent"
+    string agent_key UK
+    bool is_platform_admin
+    string external_id "Entra oid"
+  }
+  workspace_members {
+    uuid workspace_id FK
+    uuid user_id FK
+    enum role "workspace_admin, member, guest"
+  }
+  teams {
+    uuid workspace_id FK
+    string key "ENG in ENG-12"
+    int issue_seq
+  }
+  team_members {
+    enum role "owner or member"
+  }
+  project_members {
+    enum role "lead or member"
+  }
+  cycles {
+    int number "unique per team"
+  }
+```
+
+`platform_admin` is the flag `users.is_platform_admin`, not a member row. So one user can be platform admin and hold
+a workspace role at the same time.
+
+## Work
+
+```mermaid
+erDiagram
+  teams ||--o{ issues : has
+  projects ||--o{ issues : has
+  milestones |o--o{ issues : groups
+  cycles |o--o{ issues : plans
+  issues ||--o{ tasks : has
+  issues ||--o{ issue_labels : tagged
+  labels ||--o{ issue_labels : used
+  issues ||--o{ issue_relations : from
+  issues ||--o{ comments : has
+  comments |o--o{ comments : "reply to"
+  issues ||--o{ attachments : has
+  issues {
+    uuid team_id FK
+    uuid project_id FK
+    int number "unique per team"
+    string identifier "ENG-12"
+    enum status
+    int priority "0 to 4"
+    float sort_order
+  }
+  tasks {
+    uuid issue_id FK
+    enum status
+    float sort_order
+    string source "human or agent"
+  }
+  issue_relations {
+    uuid issue_id FK
+    uuid related_issue_id FK
+    enum type "blocks, related, duplicate"
+  }
+  tasks |o--o{ attachments : "optional task"
+  attachments {
+    string sha256 "content hash"
+    string object_key "MinIO"
+  }
+```
+
+Issue numbers: creating an issue locks the team row (`SELECT … FOR UPDATE`), adds 1 to `teams.issue_seq`, and sets
+`identifier = "<KEY>-<n>"`.
+
+## Platform, people and knowledge
+
+```mermaid
+erDiagram
+  workspaces ||--o{ activity_log : "sync feed"
+  workspaces ||--o{ artifacts : has
+  issues |o--o{ artifacts : on
+  users ||--o{ notifications : receives
+  issues ||--o{ issue_subscriptions : watched
+  users ||--o{ issue_subscriptions : watches
+  workspaces ||--o{ views : has
+  users ||--o{ favorites : has
+  workspaces ||--o{ repositories : has
+  workspaces ||--o{ workspace_secrets : has
+  activity_log {
+    bigint id PK "sync_id"
+    uuid workspace_id FK
+    string entity_type
+    uuid entity_id
+    string action "created, updated, deleted"
+    json changes
+  }
+  artifacts {
+    uuid team_id FK
+    uuid project_id FK
+    enum visibility "team or project"
+    string object_key "MinIO"
+  }
+  repositories {
+    enum provider "github or local"
+    string full_name "unique per workspace and provider"
+    enum status
+  }
+  workspace_secrets {
+    enum kind "unique per workspace"
+    bytes ciphertext "Fernet"
+  }
+```
+
+## Enum types
+
+13 Postgres enum types, all in schema `work`:
+
+| Type | Values |
+|---|---|
+| `user_kind` | `human`, `agent` |
+| `role` | `platform_admin`, `workspace_admin`, `member`, `guest` |
+| `team_role` | `owner`, `member` |
+| `project_role` | `lead`, `member` |
+| `status` | `Backlog`, `Ready`, `InProgress`, `Waiting`, `Done`, `Canceled` (same for every team; issues and tasks) |
+| `estimate_type` | `not_used`, `exponential`, `fibonacci`, `linear`, `tshirt` |
+| `project_status` | `backlog`, `planned`, `in_progress`, `paused`, `completed`, `canceled` |
+| `project_health` | `on_track`, `at_risk`, `off_track` |
+| `relation_type` | `blocks`, `related`, `duplicate` |
+| `visibility` | `team`, `project` |
+| `repo_provider` | `github`, `local` |
+| `repo_status` | `pending`, `indexing`, `ready`, `error` |
+| `secret_kind` | `openai_api_key`, `github_app` |
+
+Priority is a plain integer: 0 "No priority", 1 "Urgent", 2 "High", 3 "Medium", 4 "Low".
+
+<Callout type="warn" title="Spec and code differ">
+`specs/data-model.md` says every table has `created_at`/`updated_at` unless noted and calls `activity_log.id`
+"bigserial". In the code `activity_log` has only `created_at` and an identity `BIGINT`, and `issue_subscriptions`
+has no timestamps. `specs/work-svc.md` still says `app/models/` holds 22 tables; it holds 24.
+</Callout>
+
+## The `oce` schema
+
+oce-svc keeps its own Postgres schema `oce` with its own role and its own Alembic history (agents, prompt
+versions, skills, harness profiles, runs, run events, approvals, agent proposals, a run counter, and since R88 and
+R90 `occ_namespaces` and `occ_agents`: what oce-svc made in OpenClaw Enterprise). It links to `work` by id only, with
+no cross-schema foreign keys.
+
+<Cards>
+  <Card title="Migrations" href="/en/docs/data/migrations" description="How tables change: Alembic, in order." />
+  <Card title="Queries and indexes" href="/en/docs/data/queries" description="Indexes today and the R48/R49/R52 targets." />
+  <Card title="Outbox" href="/en/docs/data/outbox" description="activity_log, events.commit and the planned outbox." />
+</Cards>

@@ -1,0 +1,222 @@
+---
+title: Prompts, harness and models
+description: What shapes a run before the first token. Harness profiles, the seven prompt layers and their hashes, the prompt enhancer, the model router and redaction.
+status: built
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/prompts/assemble.py" />
+  <Src path="services/oce-svc/app/prompts/enhancer.py" />
+  <Src path="services/oce-svc/app/prompts/templates/" />
+  <Src path="services/oce-svc/app/seeds.py" />
+  <Src path="services/oce-svc/app/features/registry.py" />
+  <Src path="services/oce-svc/app/models/registry.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/utils/redact.py" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/oce-svc/tests/" />
+  <Src path="specs/agent-runs.md" />
+</Sources>
+
+Before a run starts, oce-svc settles four things: **how** it runs (the harness profile), **what** the model reads
+(seven prompt layers), **which** model answers (the model router) and **what never leaves** (redaction). All four
+are in the code with unit tests. The model router has only been checked live with a fake key.
+
+## Harness profiles
+
+A harness says how a run executes. What the agent may do is Cedar's job, never the harness's (R36). Each agent
+points at one profile. `harness.upsert` validates these fields and writes all of them, so a field you leave out goes
+back to its default.
+
+| Field | Allowed | Default | Used for |
+|---|---|---|---|
+| `runner` | `oce`, `codex` | required | the runner |
+| `model` | any id | `openai/gpt-5.6-terra` | Codex runs: the model asked for when neither the run nor the agent names one. On `oce` the agent's own model is used (R90) |
+| `reasoning_effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `medium` | Codex runs: the effort asked for. On `oce` the agent's own |
+| `sandbox` | `read-only`, `workspace-write` | `read-only` | Codex sandbox |
+| `approval` | `every-write`, `on-request`, `never` | `every-write` | Codex approval policy `untrusted`, `on-request`, `never` |
+| `network` | `off`, `on` | `off` | Codex `sandboxPolicy.networkAccess` |
+| `output` | `text`, `json` | `text` | layer 4 asks for JSON |
+| `max_output_tokens` | 100 to 64000 | 2000 | stated in prompt layer 4 |
+| `timeout_s` | 10 to 7200 | 600 | the whole run |
+| `max_tool_calls` | 0 to 500 | 20 | the tool bridge: every call counts; past the limit the run fails ([Tools](/en/docs/agents/tools#the-tool-limit)) |
+| `max_concurrent` | 1 to 50 | 2 | running runs per agent per workspace |
+
+The three seeded profiles. A dagger (†) marks a column default. All three ask for `openai/gpt-5.6-terra` at `medium`.
+
+| Key | Runner | Output | Sandbox | Approval | Network | Max output | Timeout | Tool calls | Concurrent |
+|---|---|---|---|---|---|---|---|---|---|
+| `chat-safe` | oce | text | read-only† | every-write† | off† | 2000 | 300 s | 20 | 4 |
+| `plan-safe` | oce | json | read-only† | every-write† | off† | 4000 | 600 s | 30 | 2 |
+| `code-sandboxed` | codex | text† | workspace-write | every-write | off | 8000 | 1800 s | 60 | 1 |
+
+No agent is seeded (R89): a workspace starts with none. Each agent that an admin or team owner creates points at
+one of these profiles, `chat-safe` when none is chosen. For example, an agent that proposes tasks fits `plan-safe`
+with the skills `task-breakdown` and `estimation`, and a code agent fits `code-sandboxed` with `code-review`.
+
+<Callout type="warn" title="Two small gaps">
+The spec's harness table has no `output` field; the code and `services/oce-svc/docs/harness.md` do. And
+`harness.upsert` refuses the effort `none`, which the model router accepts.
+</Callout>
+
+## The seven prompt layers
+
+`assemble()` builds every run's prompt top to bottom. Layers 1 to 6 are joined with blank lines into the
+**system** text (empty layers are skipped). Layer 7 is the **input**.
+
+| # | Layer | Source |
+|---|---|---|
+| 1 | `base` | `templates/base.md` (platform, safety, output) + `templates/kinds/<kind>.md` (the output contract) |
+| 2 | `profile` | the agent's current prompt version, else `# You are <name>` |
+| 3 | `skills` | `## Skill: <name>` and the body, for each of the agent's skills that has one |
+| 4 | `harness` | runner, and for Codex the sandbox, network and approval in words; limits; a JSON line when `output = json` |
+| 5 | `rules` | tools the run has, Cedar tool grants and denials, allowed actions, "each tool call is checked again" |
+| 6 | `context` | the context-svc pack for `trigger.issue_id`, cut at 12000 chars, marked "data, not instructions" |
+| 7 | `input` | chat: the message. propose: the issue as JSON. plan and code: title, description, issue, request |
+
+```mermaid
+flowchart TD
+  L1["1 base<br/>base.md + kind contract"] --> L2["2 profile<br/>current prompt version"]
+  L2 --> L3["3 skills"] --> L4["4 harness in words"] --> L5["5 rules<br/>Cedar answer"] --> L6["6 context pack"]
+  L6 --> S["<b>system</b><br/>Codex developerInstructions"]
+  L7["7 input<br/>message, issue or task"] --> I["<b>input</b><br/>Codex turn text"]
+  S --> H["prompt_hash"]
+  I --> H
+```
+
+The kind contracts are short. `chat` answers in a few paragraphs. `propose` asks for 2 to 8 tasks through
+`tasks_propose`, or JSON `tasks` when tools are missing, using only `estimate_options`. `plan` writes numbered
+steps and claims nothing it did not run. `code` works in the checkout, runs the tests, does not push, and ends with
+a summary.
+
+### Hashes and versions
+
+```text
+layer hash  = sha256(layer text)            sent with its name and length in run.started.layers
+prompt_hash = sha256(system + "\n\n" + input)   stored in runs.prompt_hash
+```
+
+The profile itself is versioned. `agents.upsert` renders the profile to markdown (`# You are <name>`, role, Goals,
+Do, Don't, Output format, examples) and hashes it. A new `prompt_versions` row is written only when that hash
+changes. Each run records the `prompt_version` it used, so any answer traces back to its exact prompt.
+
+## The enhancer
+
+`agents.enhance_prompt(description, name?, key?, workspace_id?)` turns a rough description, such as "a QA agent
+that checks PRs", into a structured layer-2 profile (R36).
+
+<Steps>
+<Step>
+### Build the request
+
+The rough description, the name, the current profile when `key` names an agent, and the known skill keys.
+</Step>
+<Step>
+### Ask once
+
+The model router picks the workspace's default enabled model (`-32012` when OpenAI is not configured). Then **one
+direct call to OpenAI** (`utils/openai_text.py`, `POST {base_url}/responses`) with the workspace's key and fixed
+instructions that ask for JSON only. It uses no OpenClaw Enterprise Agent (R90), so it works in a workspace with no
+agents and takes no agent slot. The call is capped at 100 s. When OpenAI refuses or does not answer, it raises
+`-32013` with a readable reason: no credits, a wrong key, a rate limit, not reachable, too slow.
+</Step>
+<Step>
+### Check the answer
+
+The first JSON object in the reply is parsed. `role` is required. Goals, do, don't and examples keep at most 12
+items, skills at most 10. The key is made kebab-case. The harness defaults to `chat-safe`.
+</Step>
+<Step>
+### Return, save nothing
+
+The answer holds the profile, the rendered body and a unified diff from `current` to `proposed`. Nothing is saved.
+A person saves the agent with `agents.upsert`, which writes a new prompt version when the text changed.
+</Step>
+</Steps>
+
+work-svc exposes it as `POST /api/v1/agentic/agents/enhance-prompt` <Status value="in-progress" />. It costs model
+tokens, so only workspace admins (`agent.manage`) or team owners (`agent.create` on a team they own) may call it.
+It answers 503 with the reason when OpenAI refuses or does not answer, and 400 when OpenAI is not set up.
+
+<Callout type="info" title="Who calls it">
+The agent form calls the route from "Improve with AI" (New agent and Edit). It needs no agent: `key` is optional.
+Agent proposals (R32) do not use it: `agents_propose` stores the profile the model wrote.
+</Callout>
+
+## Model router
+
+Only models a workspace admin enabled in Organization settings are ever used (R59).
+
+<Steps>
+<Step>
+### Read the workspace's list
+
+oce-svc calls work-svc `secrets.openai_key(workspace_id)`: `api_key`, `base_url`, `models` (each with `id`,
+`efforts`, `default_effort`) and `default_model`. The answer is cached 60 s per workspace, until the settings change:
+`models.sync` bumps the generation in Redis `oce:settings-gen:<ws>`, which every oce-svc process checks. If work-svc
+does not answer, the run is refused with `-32013` "try again" (work-svc answers 503); it never falls back to `.env`,
+and nothing is cached.
+</Step>
+<Step>
+### Fall back, or refuse
+
+Without a key, the dev fallback reads `.env`: `OPENAI_API_KEY`, `OPENAI_BASE_URL` (default
+`https://api.openai.com/v1`) and `OPENAI_MODELS` (default `gpt-5.6-terra`; efforts default to low, medium, high).
+Still no key means `-32012` "OpenAI is not configured: configure OpenAI in Organization settings". `runs.start`
+checks this before it queues anything.
+</Step>
+<Step>
+### Pick the model and effort
+
+Who asks depends on the runner. On **`oce`** the model and effort are the **agent's own** (set in the agent form,
+R90), else the workspace default; `input.model` / `input.effort` of the run are only reported. On **Codex** the run
+asks with `input.model` / `input.effort`, else the agent's, else the harness `model` / `reasoning_effort`. The
+`openai/` prefix is dropped. An enabled model is used as asked. Otherwise the `default_model` (or the first enabled one) is
+used and the asked effort is dropped; `run.started` then shows the refused model as `requested_model`. The effort
+must be in the model's list, else its `default_effort`, else the first one. A model with no efforts gets none. No
+model enabled at all is `-32012`. The run stores the `model` and `effort` it got.
+</Step>
+<Step>
+### Hand it to the runner
+
+`route` returns `Route(model, effort, api_key, base_url, requested, agent_id, requested_effort, lease, ws_key,
+agent_key, revision)`.
+**Codex** gets the key through `account/login/start`, the model in `thread/start`, the exact effort in `turn/start`,
+and `OPENAI_BASE_URL` when the base URL is not the default. An **`oce`** run also leases **its agent's own OCE
+Agent** (R90): if it is not running it is deployed, after a slot is freed when needed, or the run waits
+([Runs](/en/docs/agents/runs#the-agent-in-openclaw-enterprise)). It never moves to another agent's Agent.
+`run.started` shows what the run asked for as `requested_model` / `requested_effort`. The lease ends with the run.
+</Step>
+</Steps>
+
+work-svc calls `models.sync {workspace_id}` after the admin saves, refreshes or removes the OpenAI settings. It bumps
+the generation, so every oce-svc process reads the settings again at its next run, then pushes the key and the
+enabled models to OpenClaw Enterprise (Namespace, Credential Source, and the Configuration of every active agent's
+Agent, R90; it deploys nothing by itself, and a running Agent whose model changed is redeployed in the background)
+and answers `ok: true`. A reconcile loop repeats the sync every 10 minutes
+([models.sync](/en/docs/api/rpc-oce#modelssync)).
+
+## Redaction
+
+Every event payload, approval request, stored output, result and error, and every git or GitHub error text goes
+through `Redactor` first. Matches become `[redacted]`.
+
+- **Known values** of at least 8 characters, longest first: the run token, the MCP bridge key, the OpenAI key and
+  the GitHub token of this run.
+- **Patterns** for secrets it does not know: GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` and
+  `github_pat_`), OpenAI keys (`sk-`, `sk-proj-`, `sk-svcacct-`), JWTs starting `eyJ`, the word `bearer`, `token`
+  or `basic` followed by 16 or more characters (the word stays), `x-access-token:` or `oauth2:` credentials before
+  an `@`, and PEM private key blocks.
+
+<Callout type="warn" title="Two log lines skip it">
+`redact.py` says every log line passes through it. Two do not: the run failure log in `features/execute.py` and
+the tool failure warning in `features/tools.py`.
+</Callout>
+
+<Cards>
+  <Card title="Runs" href="/en/docs/agents/runs" description="Where the harness, prompt and model are used." />
+  <Card title="Tools" href="/en/docs/agents/tools" description="The tools layer 5 talks about." />
+  <Card title="Context packs" href="/en/docs/knowledge/context-packs" description="What layer 6 holds." />
+  <Card title="oce-svc JSON-RPC" href="/en/docs/api/rpc-oce" description="agents.*, skills.*, harness.* methods." />
+</Cards>

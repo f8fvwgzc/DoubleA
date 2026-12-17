@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="DoubleA: issues, projects and teams, with optional AI agents." />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+    <title>DoubleA</title>
+    <!-- Inter latin (every page needs it). Vite rewrites this to the same hashed file the CSS uses. -->
+    <link
+      rel="preload"
+      as="font"
+      type="font/woff2"
+      crossorigin
+      href="/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2"
+    />
+    <!-- Before first paint: dark class, color-scheme, theme-color and lang from the saved prefs
+         (src/stores/prefs.ts, localStorage "doublea.ui" = {state: {theme, lang}, version}; the old bare
+         object works too).
+         Any edit changes its CSP hash: the Dockerfile recomputes it (scripts/csp-hashes.mjs). -->
+    <script>
+      (function () {
+        var r = document.documentElement;
+        var s = {};
+        try {
+          s = JSON.parse(localStorage.getItem("doublea.ui") || "{}") || {};
+          s = s.state || s;
+        } catch (e) {}
+        // Anything but "light"/"dark" counts as "system", as in prefs.ts.
+        var t = s.theme;
+        var d = t === "dark" || (t !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+        r.classList.toggle("dark", d);
+        r.style.colorScheme = d ? "dark" : "light";
+        // Browser UI color for the saved theme, not the OS one (same values as src/lib/theme.ts).
+        var m = document.querySelectorAll('meta[name="theme-color"]');
+        for (var i = 0; i < m.length; i++) m[i].setAttribute("content", d ? "#0a0a0a" : "#ffffff");
+        r.lang =
+          s.lang === "ja" || s.lang === "en" ? s.lang : /^ja\b/i.test(navigator.language) ? "ja" : "en";
+        // The app toggles only the class later: keep scrollbars and form controls in step with it.
+        new MutationObserver(function () {
+          r.style.colorScheme = r.classList.contains("dark") ? "dark" : "light";
+        }).observe(r, { attributes: true, attributeFilter: ["class"] });
+      })();
+    </script>
+  </head>
+  <body>
+    <noscript>
+      DoubleA needs JavaScript. Please turn it on and reload. / DoubleA を使うには JavaScript
+      を有効にしてください。
+    </noscript>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

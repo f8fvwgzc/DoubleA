@@ -1,0 +1,124 @@
+---
+title: The math behind DoubleA
+description: A map of the formulas DoubleA relies on, from search ranking to code analysis to reliability, and which part of the system uses each.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/app/code/analysis.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/work-svc/app/models/work.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+</Sources>
+
+This section explains the math that sits under DoubleA's features, one formula per page. Each page starts
+with the idea in plain words, then gives the formula, defines every symbol, works a small example by hand,
+and ends with what DoubleA does today, linked to the code.
+
+<StatusLegend />
+
+## Which part uses which formula
+
+```mermaid
+flowchart LR
+  subgraph CS["<b>context-svc</b>"]
+    S["search.query<br/>full-text legs"]
+    V["vector leg<br/>and rerank"]
+    A["code analysis<br/>NetworkX graph"]
+  end
+  subgraph WS["<b>work-svc</b>"]
+    O["list order<br/>sort_order"]
+  end
+  R["reliability<br/>targets and capacity"]
+  S --> RRF["RRF"]
+  S --> BM["BM25"]
+  V --> RRF
+  V --> COS["cosine"]
+  V --> HN["HNSW"]
+  A --> PR["PageRank"]
+  A --> LV["Louvain"]
+  O --> FI["fractional indexing"]
+  R --> SLO["SLO math"]
+  R --> LL["Little's law"]
+  R --> EST["estimates"]
+```
+
+## The pages
+
+| Page | The math in one line | Where DoubleA uses it |
+|---|---|---|
+| [Reciprocal Rank Fusion](/en/docs/math/rrf) | $\sum_r \frac{1}{k+\mathrm{rank}_r(d)}$: merge ranked lists by position only | `search.query` fuses its legs with $k = 60$, then normalises per group |
+| [BM25](/en/docs/math/bm25) | rare terms × saturating term frequency × length normalisation | Lucene scoring inside the four Neo4j full-text indexes |
+| [Cosine similarity](/en/docs/math/cosine) | angle between two vectors; a dot product for unit vectors | the four vector indexes and the rerank |
+| [HNSW](/en/docs/math/hnsw) | layered neighbour graph, about $O(\log n)$ hops per search | Neo4j vector indexes, $M = 16$, efConstruction 100 |
+| [PageRank](/en/docs/math/pagerank) | share of time a random walker spends on a node | `pagerank` on files, classes and functions |
+| [Communities and modularity](/en/docs/math/louvain) | groups denser than random wiring, found by Louvain | `Community` nodes of a repository |
+| [Fractional indexing](/en/docs/math/fractional-indexing) | a new position between two existing ones | the float `sort_order` of issues, tasks and projects |
+| [SLO math](/en/docs/math/slo) | availability, error budgets, burn rates | reliability targets on the request path |
+| [Little's law](/en/docs/math/littles-law) | $L = \lambda W$, and queues near full utilisation | request pools, the oce-svc run queue, the index worker |
+| [Estimates](/en/docs/math/estimates) | estimate scales: the numbers each scale stores, sums and velocity | issue estimates (exponential, fibonacci, linear, t-shirt) |
+
+## Search, step by step
+
+A search touches four of these pages in a row.
+
+<Steps>
+<Step>
+### Full-text legs rank by BM25
+The work, code, knowledge and chunk legs ask Neo4j full-text indexes, which score with Lucene's BM25.
+DoubleA keeps only the order. See [BM25](/en/docs/math/bm25).
+</Step>
+<Step>
+### The vector leg ranks by cosine through HNSW
+When a workspace has embeddings on, the query vector goes to the HNSW vector indexes, which return the
+nearest issues, tasks, comments and text chunks by cosine. See [HNSW](/en/docs/math/hnsw) and
+[cosine](/en/docs/math/cosine).
+</Step>
+<Step>
+### RRF merges the lists
+Every list contributes $\frac{1}{60+\mathrm{rank}}$ per item; scores are then divided by the best score in
+each group (work, code, knowledge). See [RRF](/en/docs/math/rrf).
+</Step>
+<Step>
+### The rerank adds meaning back
+The top 100 fused items get 0.6 × fused score + 0.4 × scaled cosine, a penalty for closed work, and a
+same-file diversity pass (MMR). The formula is on the [cosine](/en/docs/math/cosine) page.
+</Step>
+</Steps>
+
+## Code analysis, step by step
+
+After a repository is indexed, context-svc loads its files and definitions into a NetworkX graph and
+computes two of these measures in one pass.
+
+- **PageRank**, by a hand-written power iteration ($d = 0.85$, 40 rounds). See
+  [PageRank](/en/docs/math/pagerank).
+- **Communities**, by NetworkX's Louvain with resolution 1.0 and a fixed seed. See
+  [Communities and modularity](/en/docs/math/louvain).
+
+The same pass also computes betweenness ("bridges"), import cycles and the insights; those have no math page
+of their own.
+
+## Conventions on these pages
+
+- $\ln$ is the natural logarithm. Ranks start at 1.
+- Bold letters such as $\mathbf{a}$ are vectors; $\lVert\mathbf{a}\rVert$ is the length of a vector.
+- Numbers in worked examples are rounded, usually to 4 to 6 decimals.
+- A value written as "default" is a library default, with a link to the library's docs. A value DoubleA
+  sets comes with a link to the file that sets it.
+- Status badges follow the site rule: **Built** is in the code today, **In progress** is partly there or
+  not yet verified, **Planned** exists only in specs.
+
+<Callout type="info" title="Library facts versus DoubleA facts">
+  Some numbers on these pages belong to libraries, not to DoubleA: Lucene's BM25 constants, Neo4j's vector
+  index defaults and NetworkX's algorithm defaults. They can change with a library upgrade. The pages say
+  which version or page they come from.
+</Callout>
+
+<Cards>
+  <Card title="Reciprocal Rank Fusion" href="/en/docs/math/rrf" description="Start here for search ranking." />
+  <Card title="PageRank" href="/en/docs/math/pagerank" description="Start here for code analysis." />
+  <Card title="Search" href="/en/docs/knowledge/search" description="The search pipeline these formulas serve." />
+</Cards>

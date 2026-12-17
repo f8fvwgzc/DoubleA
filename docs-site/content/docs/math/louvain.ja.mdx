@@ -1,0 +1,146 @@
+---
+title: コミュニティとモジュラリティ
+description: モジュラリティ、Louvain 法、解像度のつまみと、DoubleA のコード解析がリポジトリをコミュニティに分割する仕組みを説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/code/analysis.py" line={262} />
+  <Src path="services/context-svc/app/features/repos.py" />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="services/context-svc/graph/ontology/code.pg" />
+</Sources>
+
+このページでは、DoubleA がリポジトリのコードを「コミュニティ」にまとめる仕組みを説明します。コミュニティとは、
+密接に連携して動くファイル、クラス、関数の集合です。NetworkX の Louvain 法を使い、**モジュラリティ** が
+最も高くなる分割を探します。
+
+## 考え方をひとことで
+
+良いコミュニティは、内部のエッジが多く、外部へのエッジが少ないものです。しかし、大きく活発なノードはあらゆる場所に
+エッジを作るため、「エッジが多い」だけでは不十分です。モジュラリティは、各グループ内のエッジを、同じノードが次数を
+保ったままランダムに配線された場合に期待される数と比較します。スコアが正なら、グループは偶然より密に結びついています。
+
+## 数式
+
+$$
+Q = \frac{1}{2m}\sum_{i,j}\left[A_{ij} - \gamma\,\frac{k_i k_j}{2m}\right]\delta(c_i,c_j)
+$$
+
+各記号の意味は次のとおりです。
+
+- $A_{ij}$ はノード $i$ と $j$ の間のエッジの重みです（エッジがなければ 0）。
+- $k_i = \sum_j A_{ij}$ は $i$ の（重み付き）次数、$m$ はエッジの重みの合計で、$2m = \sum_i k_i$ です。
+- $\frac{k_i k_j}{2m}$ はランダムな配線のもとで $i$ と $j$ の間に期待される重みです。
+- $c_i$ は $i$ のコミュニティです。$\delta(c_i,c_j)$ は両者が同じコミュニティにあれば 1、そうでなければ 0 です。
+- $\gamma$ は解像度です。古典的な定義では $\gamma = 1$ です。
+
+コミュニティ $c$ ごとに合計すると、同じ値は次のように書けます。
+
+$$
+Q = \sum_{c}\left[\frac{L_c}{m} - \gamma\left(\frac{d_c}{2m}\right)^2\right]
+$$
+
+ここで $L_c$ は $c$ 内部のエッジの重み、$d_c$ は $c$ 内の次数の合計です。
+
+## Louvain のループ
+
+最良の分割を厳密に求めるのは大きなグラフでは遅すぎるため、Louvain（Blondel ら、2008 年、
+[arXiv:0803.0476](https://arxiv.org/abs/0803.0476)）は貪欲に分割を改善します。
+
+<Steps>
+<Step>
+### 単独から始める
+すべてのノードがそれぞれ独自のコミュニティになります。
+</Step>
+<Step>
+### ノードを移動する（フェーズ 1）
+各ノードについて、隣接する各コミュニティへの移動を試し、正の利得 $\Delta Q$ が最大になる移動を採用します。
+どの移動も改善しなくなるまで、すべてのノードについて繰り返します。
+</Step>
+<Step>
+### 統合する（フェーズ 2）
+各コミュニティを 1 つのノードにまとめます。コミュニティ間のエッジは重み付きエッジになり、内部のエッジは
+自己ループになります。
+</Step>
+<Step>
+### 繰り返す
+小さくなったグラフでフェーズ 1 と 2 を実行し、利得がしきい値を下回るまで続けます。
+</Step>
+</Steps>
+
+孤立したノード $i$ をコミュニティ $C$ に移動したときの利得は、局所的な数値だけで求められます。
+
+$$
+\Delta Q = \frac{k_{i,\mathrm{in}}}{m} - \gamma\,\frac{\Sigma_{\mathrm{tot}}\,k_i}{2m^2}
+$$
+
+ここで $k_{i,\mathrm{in}}$ は $i$ から $C$ へのエッジの重み、$\Sigma_{\mathrm{tot}}$ は $C$ 内の次数の合計です。
+
+## 計算例: 2 つの三角形
+
+ノード 1、2、3 が三角形を作り、ノード 4、5、6 がもう 1 つの三角形を作り、1 本のエッジが 3 と 4 を結びます。したがって $m = 7$ です。ノード 3 と
+4 の次数は 3、それ以外は 2 です。
+
+| 分割 | モジュラリティ $Q$ ($\gamma = 1$) |
+|---|---|
+| $\{1,2,3\}$ と $\{4,5,6\}$ | $2\left[\frac{3}{7} - \left(\frac{7}{14}\right)^2\right] = 0.3571$ |
+| すべてを 1 つに | $\frac{7}{7} - 1^2 = 0$ |
+| すべてのノードを単独に | $-\left[4\left(\frac{2}{14}\right)^2 + 2\left(\frac{3}{14}\right)^2\right] = -0.1735$ |
+
+フェーズ 1 で $\{1,2\}$ がすでにまとまっているとき、ノード 3 は 2 つの移動を比較します。
+
+- $\{1,2\}$ へ: $k_{i,\mathrm{in}} = 2$、$\Sigma_{\mathrm{tot}} = 4$ なので、$\Delta Q = \frac{2}{7} - \frac{4 \cdot 3}{98} = 0.1633$。
+- $\{4,5,6\}$ へ: $k_{i,\mathrm{in}} = 1$、$\Sigma_{\mathrm{tot}} = 7$ なので、$\Delta Q = \frac{1}{7} - \frac{7 \cdot 3}{98} = -0.0714$。
+
+ノード 3 は $\{1,2\}$ に加わります。NetworkX の `louvain_communities` に `seed=42` を指定すると、2 つの三角形が返ります。
+
+## 解像度
+
+$\gamma$ を大きくすると大きなコミュニティへのペナルティが強くなり、コミュニティは小さくなります。2 つの三角形では、
+`seed=42` を指定した NetworkX は、$\gamma = 0.2$ で 1 つのコミュニティを、$\gamma$ = 0.5、1、2 で 2 つの三角形を、
+$\gamma = 3$ で 4 つの断片を返します。厳密には、
+$\frac{6}{7} - \frac{\gamma}{2} > 1 - \gamma$、つまり $\gamma > \frac{2}{7}$ になると、2 つの三角形が「すべてを 1 つに」を上回ります。
+
+## DoubleA での実装
+
+解析はリポジトリごとに 1 つの有向 NetworkX グラフを構築し（ノードはファイル、クラス、インターフェース、関数、
+メソッド。エッジは contains、imports、inherits と重み付きの calls）、それを無向グラフにして Louvain を実行します。
+
+```python title="services/context-svc/app/code/analysis.py"
+def analyse(G: nx.DiGraph) -> dict:
+    U = G.to_undirected()
+    deg = dict(U.degree())
+    parts = (
+        nx.community.louvain_communities(U, weight="weight", resolution=1.0, seed=42)
+        if U.number_of_edges()
+        else []
+    )
+    parts = sorted((p for p in parts if len(p) >= 3), key=lambda p: (-len(p), min(p)))
+    comm = {n: cid for cid, p in enumerate(parts) for n in p}
+```
+
+- <Status value="built" /> アルゴリズムは **まさに** Louvain です。$\gamma = 1.0$、エッジの重み、`seed=42` を指定した
+  `louvain_communities` を使うため、同じグラフからは同じ分割が得られます。しきい値と深さは
+  [NetworkX のデフォルト](https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.community.louvain.louvain_communities.html)
+  のままです（`threshold=1e-07`、`max_level=None`）。<Src path="services/context-svc/app/code/analysis.py" line={262} />
+- <Status value="built" /> メンバーが 3 未満のコミュニティは除外されます。残りはサイズ順に並べ、0 から番号を付けます
+  （`cid`）。
+- <Status value="built" /> 各コミュニティには、ハブ（ファイル以外で次数が最も高いメンバー）、名前
+  （`"<last two folders> · <hub>"`）、そして **凝集度** が与えられます。凝集度は、存在しうる内部エッジのうち実際に存在する割合で、
+  $\min\left(1, \frac{e_{\mathrm{in}}}{n(n-1)/2}\right)$ を小数点以下 4 桁に丸めた値です。三角形の凝集度は 1 です。
+- <Status value="built" /> 結果は `Community` ノードとして書き戻され、`<Label>InCommunity`、`CommunityOf`、
+  `CommunityHub` のエッジに加えて、コミュニティ間で最も強い 200 本のリンクには `CommunityDependsOn {weight}` が付きます。
+- <Status value="built" /> `repo.overview`（凝集度と依存関係を含むコミュニティ）と `context.propose`（提案するファイルの
+  「areas」）が読み取ります。コミュニティをまたぐエッジは、インサイトの「surprise」スコアも引き上げます。<Src path="services/context-svc/app/features/repos.py" />
+
+<Callout type="info" title="ブリッジはグラフ理論のブリッジではない">
+  同じ解析は「ブリッジ」も判定しますが、媒介中心性（値が 0 より大きい上位 10 件）によるもので、NetworkX の
+  `bridges`（取り除くとグラフが非連結になるエッジ）によるものではありません。
+</Callout>
+
+<Cards>
+  <Card title="PageRank" href="/ja/docs/math/pagerank" description="同じ解析から得られるもう 1 つのスコアです。" />
+  <Card title="コードグラフ" href="/ja/docs/knowledge/code" description="リポジトリがこのグラフになる仕組みです。" />
+  <Card title="DoubleA を支える数学" href="/ja/docs/math" description="すべての数学ページの一覧です。" />
+</Cards>

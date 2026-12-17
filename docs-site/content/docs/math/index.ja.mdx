@@ -1,0 +1,121 @@
+---
+title: DoubleA を支える数学
+description: 検索のランキングからコード解析、信頼性まで、DoubleA が頼っている数式の地図と、それぞれをシステムのどの部分が使っているか。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/app/code/analysis.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/work-svc/app/models/work.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+</Sources>
+
+このセクションでは、DoubleA の機能の下にある数学を、1 ページに 1 つの数式で説明します。各ページはまず考え方を平易な言葉で述べ、
+次に数式を示してすべての記号を定義し、小さな例を手で計算し、最後に DoubleA が現在何をしているかをコードへのリンク付きで述べます。
+
+<StatusLegend />
+
+## どの部分がどの数式を使うか
+
+```mermaid
+flowchart LR
+  subgraph CS["<b>context-svc</b>"]
+    S["search.query<br/>全文検索の経路"]
+    V["ベクトルの経路<br/>とリランク"]
+    A["コード解析<br/>NetworkX グラフ"]
+  end
+  subgraph WS["<b>work-svc</b>"]
+    O["リストの順序<br/>sort_order"]
+  end
+  R["信頼性<br/>目標とキャパシティ"]
+  S --> RRF["RRF"]
+  S --> BM["BM25"]
+  V --> RRF
+  V --> COS["コサイン"]
+  V --> HN["HNSW"]
+  A --> PR["PageRank"]
+  A --> LV["Louvain"]
+  O --> FI["フラクショナルインデックス"]
+  R --> SLO["SLO の数学"]
+  R --> LL["リトルの法則"]
+  R --> EST["見積もり"]
+```
+
+## ページ一覧
+
+| ページ | 数学を 1 行で | DoubleA での使いどころ |
+|---|---|---|
+| [Reciprocal Rank Fusion](/ja/docs/math/rrf) | $\sum_r \frac{1}{k+\mathrm{rank}_r(d)}$: 順位だけでランキングされたリストを統合する | `search.query` が $k = 60$ で各経路を統合し、その後グループごとに正規化する |
+| [BM25](/ja/docs/math/bm25) | まれな語 × 飽和する語の出現頻度 × 長さの正規化 | 4 つの Neo4j 全文インデックス内の Lucene のスコアリング |
+| [コサイン類似度](/ja/docs/math/cosine) | 2 つのベクトルのなす角。単位ベクトルなら内積 | 4 つのベクトルインデックスとリランク |
+| [HNSW](/ja/docs/math/hnsw) | 階層化された近傍グラフ。1 回の検索でおよそ $O(\log n)$ ホップ | Neo4j のベクトルインデックス、$M = 16$、efConstruction 100 |
+| [PageRank](/ja/docs/math/pagerank) | ランダムウォーカーがノードに滞在する時間の割合 | ファイル、クラス、関数の `pagerank` |
+| [コミュニティとモジュラリティ](/ja/docs/math/louvain) | ランダムな配線より密なグループを Louvain で見つける | リポジトリの `Community` ノード |
+| [フラクショナルインデックス](/ja/docs/math/fractional-indexing) | 既存の 2 つの位置の間に新しい位置を作る | Issue、タスク、プロジェクトの浮動小数点数の `sort_order` |
+| [SLO の数学](/ja/docs/math/slo) | 可用性、エラーバジェット、バーンレート | リクエスト経路上の信頼性の目標 |
+| [リトルの法則](/ja/docs/math/littles-law) | $L = \lambda W$、そして利用率が満杯に近いときのキュー | リクエストのプール、oce-svc のランのキュー、インデックスワーカー |
+| [見積もり](/ja/docs/math/estimates) | 見積もりスケール: 各スケールが保存する数値、合計、ベロシティ | Issue の見積もり（exponential、fibonacci、linear、t-shirt） |
+
+## 検索の流れ
+
+1 回の検索は、これらのページのうち 4 つを順に通ります。
+
+<Steps>
+<Step>
+### 全文検索の経路は BM25 で順位付けする
+work、code、knowledge、chunk の各経路は Neo4j の全文インデックスに問い合わせ、インデックスは Lucene の BM25 でスコアを付けます。
+DoubleA が保持するのは順序だけです。[BM25](/ja/docs/math/bm25) を参照してください。
+</Step>
+<Step>
+### ベクトルの経路は HNSW を通じてコサインで順位付けする
+ワークスペースで埋め込みが有効なとき、クエリのベクトルは HNSW のベクトルインデックスに送られ、コサインで最も近い Issue、タスク、
+コメント、テキストのチャンクが返ります。[HNSW](/ja/docs/math/hnsw) と [コサイン](/ja/docs/math/cosine) を参照してください。
+</Step>
+<Step>
+### RRF でリストを統合する
+各リストはアイテムごとに $\frac{1}{60+\mathrm{rank}}$ を寄与します。その後、スコアを各グループ（work、code、knowledge）の
+最高スコアで割ります。[RRF](/ja/docs/math/rrf) を参照してください。
+</Step>
+<Step>
+### リランクで意味を取り戻す
+統合後の上位 100 アイテムは、0.6 × 統合スコア + 0.4 × スケール済みコサインを得て、完了した作業にはペナルティが付き、
+同一ファイルの多様性のパス（MMR）がかかります。数式は [コサイン](/ja/docs/math/cosine) のページにあります。
+</Step>
+</Steps>
+
+## コード解析の流れ
+
+リポジトリのインデックス作成後、context-svc はそのファイルと定義を NetworkX のグラフに読み込み、
+1 回のパスでこれらの指標のうち 2 つを計算します。
+
+- **PageRank**: 手書きのべき乗法（$d = 0.85$、40 回）で計算します。
+  [PageRank](/ja/docs/math/pagerank) を参照してください。
+- **コミュニティ**: NetworkX の Louvain で、解像度 1.0、固定のシードで求めます。
+  [コミュニティとモジュラリティ](/ja/docs/math/louvain) を参照してください。
+
+同じパスで媒介中心性（「橋」）、import の循環、インサイトも計算しますが、これらには専用の数学のページはありません。
+
+## このセクションの表記
+
+- $\ln$ は自然対数です。順位は 1 から始まります。
+- $\mathbf{a}$ のような太字はベクトルで、$\lVert\mathbf{a}\rVert$ はベクトルの長さです。
+- 計算例の数値は丸めてあり、通常は小数点以下 4〜6 桁です。
+- 「デフォルト」と書いた値はライブラリのデフォルトで、ライブラリのドキュメントへのリンクを付けています。DoubleA が
+  設定する値には、それを設定しているファイルへのリンクを付けています。
+- ステータスバッジはサイトのルールに従います。**実装済み**は現在コードにあるもの、**実装中**は一部だけあるか
+  まだ検証していないもの、**計画中**は仕様にだけあるものです。
+
+<Callout type="info" title="ライブラリの事実と DoubleA の事実">
+  このセクションの数値の一部は DoubleA ではなくライブラリのものです。Lucene の BM25 の定数、Neo4j のベクトル
+  インデックスのデフォルト、NetworkX のアルゴリズムのデフォルトなどです。これらはライブラリの更新で変わることがあります。各ページには、
+  どのバージョンやページから取った値かを書いています。
+</Callout>
+
+<Cards>
+  <Card title="Reciprocal Rank Fusion" href="/ja/docs/math/rrf" description="検索のランキングはここから。" />
+  <Card title="PageRank" href="/ja/docs/math/pagerank" description="コード解析はここから。" />
+  <Card title="検索" href="/ja/docs/knowledge/search" description="これらの数式が支える検索パイプライン。" />
+</Cards>

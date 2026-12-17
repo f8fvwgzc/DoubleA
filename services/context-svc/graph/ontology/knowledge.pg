@@ -1,0 +1,109 @@
+// DoubleA knowledge graph: what agents learn while they work (R29).
+// Written by agents through context-svc `graph.write` (validated against this ontology,
+// Cedar-checked through work-svc). Decision traces, problems and fixes, runs and tool calls,
+// so the next agent starts from what the last one found.
+
+node Concept implements Entity {
+    name: String @index
+    description: String?
+}
+
+node Decision implements Entity {
+    title: String @index
+    body: String?
+    status: enum(proposed, accepted, rejected, superseded) @index
+    decided_at: DateTime?
+}
+
+node Problem implements Entity {
+    title: String @index
+    body: String?
+    kind: enum(bug, failing_test, build_error, performance, security, design) @index
+    status: enum(open, solved, wontfix) @index
+}
+
+node Solution implements Entity {
+    title: String @index
+    body: String?
+    outcome: enum(worked, partial, failed)
+}
+
+node Learning implements Entity {
+    title: String @index
+    body: String
+}
+
+node AgentRun implements Entity {
+    status: enum(running, succeeded, failed, canceled) @index
+    started_at: DateTime @index
+    ended_at: DateTime?
+    summary: String?
+}
+
+node ToolCall implements Entity {
+    tool: String @index
+    at: DateTime
+    ok: Bool
+}
+
+// ── Concepts (what things are about, who knows them) ───────────────────────
+
+edge ConceptIn: Concept -> Workspace @derived(knowledge) @card(1..1)
+edge RelatedConcept: Concept -> Concept @derived(knowledge)
+edge IssueAbout: Issue -> Concept @derived(knowledge)
+edge ProjectAbout: Project -> Concept @derived(knowledge)
+edge CommentAbout: Comment -> Concept @derived(knowledge)
+edge FileAbout: File -> Concept @derived(knowledge)
+edge TeamKnows: Team -> Concept @derived(knowledge)
+edge UserKnows: User -> Concept @derived(knowledge)
+
+// ── Decisions ──────────────────────────────────────────────────────────────
+
+edge DecisionIn: Decision -> Workspace @derived(knowledge) @card(1..1)
+edge DecisionForProject: Decision -> Project @derived(knowledge)
+edge DecisionForIssue: Decision -> Issue @derived(knowledge)
+edge DecidedBy: Decision -> User @derived(knowledge)
+edge DecisionEvidence: Decision -> Comment @derived(knowledge)
+edge ArtifactSupports: Artifact -> Decision @derived(knowledge)
+edge Supersedes: Decision -> Decision @derived(knowledge)
+
+// ── Problems and solutions ─────────────────────────────────────────────────
+
+edge ProblemIn: Problem -> Workspace @derived(knowledge) @card(1..1)
+edge ProblemFromIssue: Problem -> Issue @derived(knowledge)
+edge ProblemInFile: Problem -> File @derived(knowledge)
+edge ProblemInSymbol: Problem -> Symbol @derived(knowledge)
+edge SolutionFor: Solution -> Problem @derived(knowledge)
+edge SolutionPatch: Solution -> Artifact @derived(knowledge)
+edge SolutionByRun: Solution -> AgentRun @derived(knowledge)
+edge CommentResolves: Comment -> Problem @derived(knowledge)
+
+// ── Learnings ──────────────────────────────────────────────────────────────
+
+edge LearningIn: Learning -> Workspace @derived(knowledge) @card(1..1)
+edge LearningFrom: Learning -> AgentRun @derived(knowledge)
+edge LearningAbout: Learning -> Concept @derived(knowledge)
+
+// ── Agent runs (OpenClaw in codex app-server) ──────────────────────────────
+
+edge RunIn: AgentRun -> Workspace @derived(knowledge) @card(1..1)
+edge RunBy: AgentRun -> User @derived(knowledge) @card(1..1)
+edge RequestedBy: AgentRun -> User @derived(knowledge)
+edge RunForIssue: AgentRun -> Issue @derived(knowledge)
+edge RunForTask: AgentRun -> Task @derived(knowledge)
+edge RunOnRepository: AgentRun -> Repository @derived(knowledge)
+edge RunAtCommit: AgentRun -> Commit @derived(knowledge)
+edge RunProduced: AgentRun -> Artifact @derived(knowledge)
+edge RunCalled: AgentRun -> ToolCall @derived(knowledge)
+edge ToolRead: ToolCall -> File @derived(knowledge)
+edge ToolWrote: ToolCall -> File @derived(knowledge)
+edge ToolRan: ToolCall -> Script @derived(knowledge)
+
+// ── Planned and actual change (agents record what a task touches) ──────────
+
+edge TaskChangesFile: Task -> File @derived(knowledge)
+edge TaskChangesSymbol: Task -> Symbol @derived(knowledge)
+edge TaskDependsOn: Task -> Task @derived(knowledge)
+edge ArtifactPatchesFile: Artifact -> File @derived(knowledge)
+edge ArtifactTouchesSymbol: Artifact -> Symbol @derived(knowledge)
+edge ArtifactSupersedes: Artifact -> Artifact @derived(knowledge)

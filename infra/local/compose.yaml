@@ -1,0 +1,89 @@
+# Local infra for DoubleA. Services run on the host (see specs/local-dev.md).
+# Values come from the repo-root .env (made by scripts/dev-env.sh, git-ignored).
+# Never run `down -v`: volumes hold your dev data.
+name: doublea
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    container_name: doublea-postgres
+    environment:
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: ${PG_DB}
+    ports: ["127.0.0.1:${PG_PORT:-5442}:5432"]
+    volumes: [pg:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    container_name: doublea-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["127.0.0.1:${REDIS_PORT:-6389}:6379"]
+    volumes: [redis:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+
+  neo4j:
+    image: neo4j:2026-community
+    container_name: doublea-neo4j
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD}
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 128m
+    ports:
+      - "127.0.0.1:${NEO4J_HTTP_PORT:-7484}:7474"
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-7697}:7687"
+    volumes: [neo4j:/data]
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: doublea-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
+    ports:
+      - "127.0.0.1:${MINIO_PORT:-9100}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9101}:9001"
+    volumes: [minio:/data]
+
+  # Local ingress (R41): stands in for F5. One port, the same host names as in the cloud (doublea.localhost).
+  # infra/local/ingress.
+  ingress:
+    image: nginx:1.30.9-alpine # current stable branch
+    container_name: doublea-ingress
+    restart: unless-stopped
+    environment:
+      INGRESS_WORK_PORT: ${INGRESS_WORK_PORT:-8100} # work-svc on the host
+      INGRESS_VITE_PORT: ${INGRESS_VITE_PORT:-5173} # Vite on the host (make frontend binds 127.0.0.1)
+      NGINX_ENVSUBST_FILTER: ^(INGRESS_WORK_PORT|INGRESS_VITE_PORT)$
+    ports:
+      - "127.0.0.1:${INGRESS_PORT:-8080}:8080" # app, Entra callbacks
+    volumes: ["./ingress/templates:/etc/nginx/templates:ro"]
+    extra_hosts: ["host.docker.internal:host-gateway"] # work-svc :8100 and Vite :5173 run on the host
+
+  # Chat and plan runs go to OpenClaw Enterprise (R88), which runs outside this file (step 2 of
+  # aidlc-docs/construction/plans/r88-openclaw-enterprise.md).
+
+  # Code sandbox image (R54). Build only (`make sandbox-image`): oce-svc starts one container per Codex run.
+  sandbox:
+    image: doublea-sandbox:${CODEX_VERSION:-0.177.4}
+    profiles: ["sandbox"]
+    build:
+      context: ./sandbox
+      args:
+        CODEX_VERSION: ${CODEX_VERSION:-0.177.4} # npm @openai/codex, pinned
+    entrypoint: ["true"]
+
+volumes:
+  pg: { name: doublea_pg }
+  redis: { name: doublea_redis }
+  neo4j: { name: doublea_neo4j }
+  minio: { name: doublea_minio }

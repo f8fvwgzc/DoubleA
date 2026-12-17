@@ -1,0 +1,241 @@
+---
+title: 三つの入口
+description: DoubleA との通信方法。ブラウザには REST、サービス間には JSON-RPC、ライブ更新にはリアルタイムストリームを使います。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/utils/errors.py" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="services/work-svc/app/features/rpc.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="frontend/vite.config.ts" />
+  <Src path="frontend/openapi-ts.config.ts" />
+  <Src path="specs/api.md" />
+</Sources>
+
+DoubleA への入口は三つあります。このページでは、どの入口を使うか、誰が使えるか、呼び出し元をどう確認するか、
+メッセージとエラーがどんな形かを説明します。
+
+```mermaid
+flowchart LR
+  B["<b>ブラウザ</b><br/>frontend · :5173"]
+  subgraph W["work-svc · :8100"]
+    REST["<b>REST</b><br/>/api/v1/*"]
+    RT["<b>リアルタイム</b><br/>SSE /api/v1/stream<br/>WS /api/v1/ws"]
+    RPC["<b>JSON-RPC 2.0</b><br/>POST /rpc"]
+  end
+  C["<b>context-svc</b><br/>:8101 · 独自の /rpc"]
+  O["<b>oce-svc</b><br/>:8102 · 独自の /rpc"]
+  B -- "Bearer JWT" --> REST
+  B -- "Bearer または最初のフレーム" --> RT
+  C -- "x-service-token" --> RPC
+  O -- "x-service-token + ラントークン" --> RPC
+  REST -- "JSON-RPC クライアント" --> C
+  REST -- "JSON-RPC クライアント" --> O
+```
+
+| 入口 | エンドポイント | 呼び出す側 | 呼び出し元の確認方法 | ステータス |
+|---|---|---|---|---|
+| REST | `/api/v1/...` | ブラウザのみ | 公開パス以外のすべてで `Authorization: Bearer <access JWT>` | <Status value="built" /> |
+| JSON-RPC 2.0 | `POST /rpc`、`GET /rpc/methods` | ほかのサービスのみ | `SERVICE_RPC_TOKEN` が設定されているときは `x-service-token` ヘッダー | <Status value="built" /> |
+| リアルタイム | `GET /api/v1/stream`、`/api/v1/ws` | ブラウザ | Bearer ヘッダー (SSE) または最初のフレーム (WebSocket) | <Status value="built" /> |
+
+ブラウザが話す相手は work-svc だけです。work-svc は context-svc と oce-svc を、それぞれの `/rpc` 経由で呼びます。
+
+## 入口 1: REST (ブラウザ → work-svc)
+
+<Steps>
+<Step>
+
+### プレフィックスと形式
+
+すべてのルートは `/api/v1` の下にあり、JSON でやり取りします。ローカル開発では、Vite が `/api` (WebSocket も含む) を
+`http://127.0.0.1:8100` にプロキシします。Vite は `/rpc` をプロキシしません。
+
+</Step>
+<Step>
+
+### Bearer トークン
+
+`TokenMiddleware` は、どのルートよりも先に `Authorization: Bearer <access JWT>` を確認します。確認を飛ばすのは短い
+公開リスト (`token.py` の `PUBLIC`) だけです。対象はヘルスチェック、ドキュメント、`/openapi.json`、`/api/v1/config`、ログイン用のルート、
+`/rpc` と `/rpc/methods` です。不正、期限切れ、または失効したトークンには、`WWW-Authenticate: Bearer` 付きの 401 を返します。
+[ログインとトークン](/ja/docs/auth/login) を参照してください。
+
+</Step>
+<Step>
+
+### エラー
+
+形式は FastAPI と同じ `{"detail": "<message>"}` です。`utils/errors.py` のヘルパーは 401、403、404、409、422 を返します。
+リクエストの検証エラーは 422 で、リストを返します: `{"detail": [{"loc": [...], "msg": "...", "type": "..."}]}`。
+Cedar が拒否した場合は 403 `"Cedar denied '<action>'"` です。
+
+</Step>
+<Step>
+
+### PATCH
+
+PATCH は変更したフィールドだけを送ります。サーバーは `model_dump(exclude_unset=True)` でそれを読み、更新後の
+**完全な** オブジェクトを返します。そのため、クライアントはキャッシュのエントリーをそのまま置き換えられます。
+
+</Step>
+<Step>
+
+### OpenAPI とクライアント
+
+work-svc は OpenAPI を `/openapi.json` で提供します。フロントエンドはそれを `frontend/openapi/work-svc.json` にコピーし、
+**Hey API openapi-ts** で型付きクライアントを `frontend/src/api/gen/` に生成します (手で編集することはありません)。
+生成された REST リファレンスは [/ja/docs/api/rest](/ja/docs/api/rest) にあります。現在のオペレーション数は <Fact k="operations" /> です。
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="仕様とコードの相違: ステータスコード">
+`specs/api.md` には 401/403/404/409/422 が載っています。コードはこれに加えて、400 (いくつかのルートでの不正な入力)、413 (アップロードが
+大きすぎる)、502 (oce-svc が失敗した)、503 (oce-svc か context-svc に到達できない、oce-svc の `-32013`、または `SECRETS_KEY` がない) も返します。
+</Callout>
+
+## 入口 2: JSON-RPC 2.0 (サービス ↔ サービス)
+
+どのサービスも、`libs/common/doublea_common/jsonrpc.py` にある同じ小さなサーバーを持っています。`POST /rpc` はメソッドを実行し、
+`GET /rpc/methods` はメソッド名の一覧を返します。メソッド名は `area.verb` の形です (`issues.get`、`sync.events`)。
+
+<Steps>
+<Step>
+
+### 誰が呼べるか
+
+呼べるのはサービスだけです。`/rpc` は work-svc の公開リストに入っているため、Bearer のチェックはありません。代わりに次の二つで守ります。
+
+1. **サービストークン。** 環境変数 `SERVICE_RPC_TOKEN` が設定されているときは、すべての `POST /rpc` が同じ値を
+   `x-service-token` で送る必要があります (`hmac.compare_digest` で比較します)。値が違うか、ない場合はエラー `-32003`
+   `"service token required"` になります。未設定のとき (ローカル開発) は、`/rpc` は誰でも呼べます。`JsonRpcClient` は、環境変数が
+   設定されていればヘッダーを自動で付けます。
+2. **イングレスは `/rpc` をルーティングしません。** これは設計上のルールです。イングレスはまだ作られていません (`k8s/` は保留中です)
+   <Status value="planned" />。
+
+`GET /rpc/methods` にはガードがありません。名前の一覧を返すだけです。
+
+</Step>
+<Step>
+
+### エンベロープ
+
+リクエストは、`"jsonrpc": "2.0"`、文字列の `method`、名前付きの `params` (オブジェクトで、配列は使いません)、`id` を持つオブジェクトです。
+レスポンスは同じ `id` と、`result` か `error` のどちらかを持ちます。
+
+```json
+{"jsonrpc": "2.0", "id": 7, "method": "sync.head", "params": {}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 7, "result": {"sync_id": 4211}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 7, "error": {"code": -32004, "message": "repository not found"}}
+```
+
+エラーも含め、レスポンスはすべて HTTP 200 です。HTTP ステータスではなく `error.code` を見てください。
+
+</Step>
+<Step>
+
+### パラメーター
+
+params はキーワード引数としてハンドラーに渡されます。未知の名前は `-32602 "Unknown params: [...]"` になります。
+単純な params は型チェック **されません**。パラメーターの欠落、不正な UUID、不正な enum 値はハンドラーの中で失敗し、
+Python のエラーテキストを持つ `-32603` として返ります。検証されるのは、Pydantic モデルを一つだけ受け取るハンドラーだけです
+(`-32602 "Invalid params"` で、`data` に Pydantic のエラーが入ります)。現在、そうしている work-svc のメソッドはありません。
+
+</Step>
+<Step>
+
+### バッチと通知
+
+- **バッチ:** リクエストの JSON 配列を送ります。レスポンスの配列が同じ順で返ります。
+- **通知:** `id` のないリクエストです。成功しても応答はありません。バッチでは何も含まれず、単一のリクエストでは `{}` が返ります。
+  失敗した場合は、`"id": null` のエラーオブジェクトが返ります。
+
+```json
+[
+  {"jsonrpc": "2.0", "id": 1, "method": "sync.head", "params": {}},
+  {"jsonrpc": "2.0", "method": "system.config", "params": {}}
+]
+```
+
+```json
+[{"jsonrpc": "2.0", "id": 1, "result": {"sync_id": 4211}}]
+```
+
+</Step>
+</Steps>
+
+### エラーコード
+
+| コード | `jsonrpc.py` での名前 | 発生条件 |
+|---|---|---|
+| `-32700` | `PARSE_ERROR` | ボディが JSON ではない。`id` は `null`。 |
+| `-32600` | `INVALID_REQUEST` | `"jsonrpc": "2.0"` と文字列の `method` を持つオブジェクトではない。 |
+| `-32601` | `METHOD_NOT_FOUND` | その名前のメソッドがない。 |
+| `-32602` | `INVALID_PARAMS` | `params` がオブジェクトではない、または未知の名前を含む。サービスは不正な値にも使う (work-svc: 未知の `sync.export` の kind、未知のアーティファクトの kind)。 |
+| `-32603` | `INTERNAL_ERROR` | ハンドラー内のその他の例外。メッセージは例外のテキスト。 |
+| `-32000` | `APP_ERROR` | クライアントだけが、コードのないエラーのデフォルトとして使う。どのサーバーも返さない。 |
+| `-32003` | `FORBIDDEN` | サービストークンがない、または間違っている。Cedar が拒否した。`NON_AGENTIC=TRUE`。ラントークンが不正。 |
+| `-32004` | リテラル (work-svc)、`NOT_FOUND` (context-svc、oce-svc) | 要求したものが存在しない、またはそのワークスペースにない。 |
+
+サービス固有のコードもあります。work-svc は `-32010` (GitHub App が未設定) と `-32011` (GitHub API のエラー) を使います。
+oce-svc は `-32009` (ラン、提案、承認の状態が不正)、`-32010` (ランを保持するインスタンスがない)、`-32012` (モデルが未設定)、
+`-32013` (再試行。OpenClaw Enterprise が新しいエージェントを受け取らなかったとき、または OpenAI がプロンプトエンハンサーに応答しなかったとき、R90) を使います。
+同じ番号でも、サービスが違えば意味が異なることがあります。
+
+<Callout type="warn" title="仕様とコードの相違: RPC エラーコード">
+`specs/api.md` が挙げているのは `-32003` と `-32004` だけです。コードはこれに加えて、`-32602`、`-32603`、上記のサービス固有のコードも
+返します。
+</Callout>
+
+### curl で `/rpc` を呼ぶ方法
+
+ローカル開発では、work-svc は `:8100` で動きます。`SERVICE_RPC_TOKEN` が未設定なら、`x-service-token` の行は省いてください。
+
+```bash
+# list the methods
+curl -s http://127.0.0.1:8100/rpc/methods
+
+# call one method
+curl -s http://127.0.0.1:8100/rpc \
+  -H 'content-type: application/json' \
+  -H "x-service-token: $SERVICE_RPC_TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"system.config","params":{}}'
+```
+
+```json
+{"jsonrpc": "2.0", "id": 1, "result": {"non_agentic": false}}
+```
+
+`non_agentic` は環境変数 `NON_AGENTIC` に従います。変数がないときは `true` です。
+
+## 入口 3: リアルタイム (work-svc → ブラウザ)
+
+`events.commit()` を通る書き込みは、どれも `activity_log` 行を一つ追加します。その id が **sync_id** です。
+work-svc はそれを Redis に publish し、開いているストリームに配信します。
+
+| トランスポート | エンドポイント | 認証 |
+|---|---|---|
+| SSE | `GET /api/v1/stream?ws=<id>&since=<sync_id>` | Bearer ヘッダー。そのため、クライアントは `EventSource` ではなく `fetch` のストリーミングを使う |
+| WebSocket | `/api/v1/ws` | 最初のフレーム `{"type":"auth","token":"…","ws":"…","since":N}` |
+| キャッチアップ | `GET /api/v1/workspaces/{ws_id}/sync?since=N` | Bearer |
+
+三つとも Cedar の `workspace.read` を確認します。フレーム、キャッチアップのルール、再接続については [リアルタイム](/ja/docs/api/realtime) を参照してください。
+
+<Cards>
+  <Card title="REST リファレンス" href="/ja/docs/api/rest" description="work-svc のすべてのルート。OpenAPI から生成しています。" />
+  <Card title="work-svc JSON-RPC" href="/ja/docs/api/rpc-work" description="各メソッドのパラメーター、例、エラー。" />
+  <Card title="context-svc JSON-RPC" href="/ja/docs/api/rpc-context" description="グラフ、検索、コンテキストパック。" />
+  <Card title="oce-svc JSON-RPC" href="/ja/docs/api/rpc-oce" description="ラン、エージェント、スキル、ハーネス。" />
+  <Card title="リアルタイム" href="/ja/docs/api/realtime" description="SSE、WebSocket、キャッチアップ、ランのストリーム。" />
+</Cards>

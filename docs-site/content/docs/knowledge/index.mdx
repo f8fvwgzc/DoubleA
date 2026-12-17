@@ -1,0 +1,191 @@
+---
+title: Knowledge graph (context-svc)
+description: What context-svc keeps in Neo4j, why Postgres stays the source of truth, and how the ontology is declared as code.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/graph/ontology/" />
+  <Src path="services/context-svc/app/ontology/parser.py" />
+  <Src path="services/context-svc/app/ontology/model.py" />
+  <Src path="services/context-svc/app/graph/schema.py" />
+  <Src path="specs/context-svc.md" />
+</Sources>
+
+This page answers one question: what does context-svc know, and where does that knowledge come from?
+context-svc is an internal service on port 8101. It turns work items and source code into a graph in Neo4j.
+Search, "related items" and agent context packs are read from that graph.
+
+## One picture
+
+```mermaid
+flowchart LR
+  subgraph canon["Source of truth"]
+    PG[("<b>Postgres</b><br/>work-svc")]
+  end
+  subgraph ctx["context-svc · :8101"]
+    ING["graph.ingest<br/>mapping + refs"]
+    IDX["repository indexer<br/>tree-sitter + NetworkX"]
+    EMB["embedder"]
+  end
+  subgraph neo["Neo4j"]
+    WG["work graph"]
+    CG["code graph"]
+    KG["knowledge graph"]
+  end
+  GH["GitHub tarball<br/>or local folder"]
+  S3[("MinIO<br/>file blobs")]
+  AI["OpenAI-compatible<br/>embeddings API"]
+  PG -- "events after commit" --> ING --> WG
+  GH --> IDX --> CG
+  IDX --> S3
+  EMB --> AI
+  EMB --> WG
+  EMB --> CG
+```
+
+<Steps>
+<Step>
+### Postgres is canonical
+
+Every write goes to Postgres through work-svc first. The graph is a copy that can be thrown away.
+`graph.rebuild` fills it again from work-svc (see [Sync](/en/docs/knowledge/sync)).
+</Step>
+<Step>
+### Neo4j holds three graphs
+
+The work graph mirrors workspaces, teams, issues, tasks, comments and their activity.
+The code graph holds indexed repositories. The knowledge graph is declared but empty today.
+</Step>
+<Step>
+### Readers never write
+
+Search, agents and the UI only read. Users reach the graph through work-svc, which filters every hit with Cedar.
+Agents are checked with Cedar too (see [Context packs](/en/docs/knowledge/context-packs)).
+</Step>
+</Steps>
+
+## The three graphs
+
+Counted from the `.pg` files on 2026-12-17. `GET /healthz` and the `ontology.describe` RPC report the live numbers.
+
+| Graph | File | Node types | Edge types | Fed by | Status |
+|---|---|---|---|---|---|
+| work | `graph/ontology/work.pg` | 15 | 102 | work-svc events (+ the document worker) | <Status value="built" /> |
+| code | `graph/ontology/code.pg` | 24 | 82 | repository indexer + analysis | <Status value="built" /> |
+| knowledge | `graph/ontology/knowledge.pg` | 7 | 44 | nothing yet | <Status value="planned" /> |
+| **Total** | | **46** | **228** | | |
+
+The knowledge graph (Concept, Decision, Problem, Solution, Learning, AgentRun, ToolCall) has a schema and a full-text index.
+No code writes these nodes. The `graph.write` method its header describes does not exist yet.
+
+```mermaid
+flowchart LR
+  subgraph W["work graph (populated)"]
+    U[User] --- I[Issue]
+    I --- T[Task]
+    I --- C[Comment]
+    A[Activity] --- I
+  end
+  subgraph K["code graph (populated)"]
+    R[Repository] --- F[File]
+    F --- FN[Function]
+    F --- CH[Chunk]
+    FN -- "Calls" --> S[Symbol]
+  end
+  subgraph N["knowledge graph (schema only)"]
+    D[Decision]
+    P[Problem]
+  end
+  I -- "IssueReferencesFile" --> F
+  C -- "CommentReferencesSymbol" --> S
+  D -. "DecisionForIssue" .-> I
+```
+
+The counts match `specs/context-svc.md`. A test keeps at least 150 edge types and at least 15 per core type (`tests/test_ontology.py`).
+
+The work graph is growing right now: uploaded files become `Document` nodes with their own chunks (R77, R78) <Status value="in-progress" />.
+
+## The ontology is code
+
+Each `.pg` file uses omnigraph's syntax plus DoubleA mapping annotations.
+A node declares typed properties. An edge declares its endpoints and where its data comes from.
+This excerpt is real:
+
+```pg title="services/context-svc/graph/ontology/work.pg"
+edge IssueOf: Issue -> Team @via(team_id) @card(1..1)
+edge IssueInProject: Issue -> Project @via(project_id) @card(0..1)
+edge AssignedTo: Issue -> User @via(assignee_id) @card(0..1)
+edge HasLabel: Issue -> Label @via(labels[].id)
+edge Blocks: Issue -> Issue @link(relation, issue_id, related_issue_id, type=blocks)
+```
+
+Read the first line like this: an `issue` event carries `team_id`, so the writer draws `ISSUE_OF` from the issue to that team.
+Every edge type becomes its own Neo4j relationship type (`IssueOf` → `ISSUE_OF`).
+
+| Annotation | Meaning |
+|---|---|
+| `@source(entity)` on a node | events of this entity carry the node in `data` |
+| `@via(path)` | the From node's event holds the To id; old edges of this type are replaced |
+| `@via_dst(path)` | the To node's event holds the From id |
+| `@link(entity, src, dst, k=v)` | a link event (team member, issue relation); a non-matching `k=v` unlinks |
+| `@activity(action or field)` | actor → entity, one append-only edge per event |
+| `@activity_target` | Activity node → the entity of the event |
+| `@derived(kind)` | computed by context-svc: `refs`, `timeline`, `code`, `knowledge` |
+
+The parser (`app/ontology/parser.py`) refuses a bad schema at startup: unknown endpoint types, a missing `id: String @key`,
+a `@range` on a non-number, an invalid `@check` regex, a duplicate relationship type.
+On write, `coerce_node` checks types, enums, integer ranges, vector length, `@range` and `@check`.
+
+<Callout type="warn" title="@card is checked when the schema loads, not when data is written">
+The spec says "`@card(..1)` edges replaced". In the code, replacement comes from `@via`: a `Via` op deletes the source's old edges of that type.
+`@card` itself is parsed and checked for `lo ≤ hi`, and nothing else reads it.
+</Callout>
+
+## context-graph.yaml
+
+One file declares the whole graph. `${NAME:-default}` values come from the environment.
+
+| Section | What it sets | Read by code? |
+|---|---|---|
+| `graphs` | the three `.pg` files | yes |
+| `neo4j` | URI, user, database, `prune: false` | yes |
+| `indexes` | text props, 4 full-text indexes, HNSW settings, 4 vector indexes, extra relationship indexes | yes |
+| `sync` | catch-up every 30 s, page 500, backfill order | yes |
+| `sources`, `code` | GitHub API, local roots, snapshot cache, ignore lists, chunk size | yes, except `code.languages` |
+| `search`, `cache`, `embeddings` | legs, RRF k, rerank, Redis, embedding model | yes |
+| `agents` | Cedar action, decision cache | yes, except `context_pack` |
+| `queries` | folder of stored Cypher queries | yes, but the folder is empty |
+
+Because `graph/queries/` is empty, `graph.query` always answers "no stored query". Stored queries are <Status value="planned" />.
+
+## Schema plan and apply
+
+`graph.plan` lists what Neo4j still needs. `graph.apply` creates it with `IF NOT EXISTS`. Apply also runs at startup, without pruning.
+Everything DoubleA owns is named `dx_*`. From the files on 2026-12-17 the schema has 336 items (`graph.plan` gives the live number):
+
+| Kind | Count | Example |
+|---|---|---|
+| uniqueness constraint | 51 | `dx_issue_ws_identifier_unique` |
+| range index | 150 | `dx_issue_status` |
+| text index | 41 | `dx_file_path_text` |
+| relationship range index | 86 | `dx_r_changed_status_at` |
+| full-text index | 4 | `dx_ft_work_text` |
+| vector index | 4 | `dx_vec_issue` |
+
+A vector or full-text index whose settings drifted from the yaml (labels, props, analyzer, vector options) is dropped and created again. See [Vectors](/en/docs/knowledge/vectors).
+
+<Callout title="Issue keys are unique per workspace">
+`dx_issue_ws_identifier_unique` covers `(ws, identifier)`, so two workspaces can both have `ENG-1`. The old global
+`dx_issue_identifier_unique` is listed under `neo4j.retired` in `context-graph.yaml`: apply drops it at startup even
+without pruning, because it would refuse valid writes.
+</Callout>
+
+<Cards>
+  <Card title="Sync from work-svc" href="/en/docs/knowledge/sync" description="Events, batching, catch-up and rebuild." />
+  <Card title="Code indexing" href="/en/docs/knowledge/code" description="Snapshots, tree-sitter, chunks and analysis." />
+  <Card title="Search" href="/en/docs/knowledge/search" description="Hybrid legs, RRF and Cedar filtering." />
+  <Card title="Context-svc RPC" href="/en/docs/api/rpc-context" description="Every JSON-RPC method of context-svc." />
+</Cards>

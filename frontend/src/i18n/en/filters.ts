@@ -1,0 +1,40 @@
+/** English: filters (R85). Plain strings, or functions for values with parameters. Keep 1–2 levels deep, no arrays. */
+export default {
+  filter: "Filter",
+  hint: "Filter (F)",
+  menuLabel: "Filter by",
+  bar: "Filters",
+  search: "Filter by text",
+  searchLabel: "Filter issues by ID, title or description",
+  clear: "Clear",
+  clearLabel: "Clear all filters",
+  field: {
+    status: "Status",
+    priority: "Priority",
+    assignee: "Assignee",
+    labels: "Labels",
+    milestone: "Milestone",
+    iteration: "Iteration",
+  },
+  op: {
+    is: "is",
+    anyOf: "is any of",
+  },
+  more: (n: number) => `+${n}`,
+  /** Between values in a list ("Backlog, Ready"). */
+  sep: ", ",
+  edit: (field: string, values: string) => `Change ${field} filter: ${values}`,
+  remove: (field: string) => `Remove ${field} filter`,
+  group: (field: string) => `${field} filter`,
+  selected: (n: number) => `${n} selected`,
+  empty: {
+    assignee: "No members",
+    labels: "No labels",
+    milestone: "This project has no milestones",
+    iteration: "This team has no iterations",
+  },
+  unknown: "Unknown",
+  current: "Current",
+  agent: "agent",
+  loadFailed: "Couldn't load the options",
+};

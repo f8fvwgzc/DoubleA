@@ -1,0 +1,167 @@
+---
+title: Estimates
+description: DoubleA's estimate scales (exponential, fibonacci, linear, t-shirt, not used), the numbers each stores, sums and velocity per cycle, and why growing scales encode uncertainty.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/models/base.py" />
+  <Src path="services/work-svc/app/models/org.py" />
+  <Src path="services/work-svc/app/utils/access.py" />
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="services/work-svc/app/features/projects.py" />
+  <Src path="frontend/src/api/types.ts" />
+  <Src path="frontend/src/components/custom/issue/IssueMenus.tsx" />
+  <Src path="specs/data-model.md" />
+</Sources>
+
+An estimate is a number a team puts on an issue or task to say "how big is this?". This page answers: which numbers
+can a DoubleA team pick, what do they add up to, and why the useful scales grow faster and faster. The scales and
+their checks are <Status value="built" />; sums and velocity per cycle are <Status value="planned" />.
+
+## The scales
+
+Each team picks one scale (`teams.estimate_type`, default `fibonacci`). Every scale is **stored as integers** in
+`issues.estimate` and `tasks.estimate`, even t-shirt sizes.
+
+| Scale | Stored numbers | Shown as |
+|---|---|---|
+| `exponential` | 1, 2, 4, 8, 16, 32, 64 | the number |
+| `fibonacci` (default) | 1, 2, 3, 5, 8, 13, 21 | the number |
+| `linear` | 1, 2, 3, 4, 5, 6, 7 | the number |
+| `tshirt` | 1, 2, 3, 5, 8, 13, 21 | XS, S, M, L, XL, XXL, XXXL (0 shows as "0") |
+| `not_used` | none | the estimate picker is hidden |
+
+Two team switches shape the list a user can pick from:
+
+$$
+\text{options} = \underbrace{[\,0\,]}_{\text{if allow\_zero}} \ +\ \text{scale}[\,0 : m\,],
+\qquad
+m = \begin{cases} 7 & \text{if extended} \\ 5 & \text{otherwise} \end{cases}
+$$
+
+where:
+- $\text{options}$ is the list `estimate_options` returned with each team;
+- $\text{allow\_zero}$ is `teams.estimate_allow_zero` (adds 0 in front);
+- $\text{scale}[0:m]$ is the first $m$ numbers of the team's scale;
+- $\text{extended}$ is `teams.estimate_extended` (7 values instead of 5).
+
+So a default team offers 1, 2, 3, 5, 8. An extended exponential team with zero allowed offers 0, 1, 2, 4, 8, 16, 32, 64.
+
+**Checks.** Creating or updating an issue or task with a value outside the options answers
+`422 estimate X is not allowed for team KEY; allowed: [...]`. Tasks proposed by an agent keep their estimate only if it
+is one of the options; otherwise it is dropped. `GET /api/v1/config` lists every scale under `estimate_scales`.
+Changing a team's scale does not rewrite existing estimates: an old value outside the new options stays until someone
+edits it.
+
+## Sums and velocity <Status value="planned" />
+
+Because every scale stores numbers, estimates can be added up, t-shirt sizes included (an L is 5, an XL is 8). No sum
+is computed in the code yet; project progress today counts issues: done / (all − canceled).
+
+$$
+S_c = \sum_{i \in I_c} e_i
+\qquad
+V_c = \sum_{i \in D_c} e_i
+\qquad
+\bar{V} = \frac{1}{k} \sum_{j=1}^{k} V_{c-j}
+\qquad
+n = \left\lceil \frac{R}{\bar{V}} \right\rceil
+$$
+
+where:
+- $S_c$ is the scope of cycle $c$: the sum of estimates $e_i$ of all issues $I_c$ planned in it;
+- $V_c$ is the velocity of cycle $c$: the sum over the issues $D_c$ completed in it;
+- $\bar{V}$ is the average velocity over the last $k$ cycles;
+- $R$ is the remaining estimate of the backlog or project;
+- $n$ is the forecast number of cycles to finish it.
+
+Unestimated issues add 0 here; a real implementation should show how many there are, so a low sum is not mistaken
+for a small backlog.
+
+## Why the steps grow
+
+Look at the ratio between neighbouring steps:
+
+$$
+r_k = \frac{s_{k+1}}{s_k}
+$$
+
+where $s_k$ is the $k$-th value of the scale and $r_k$ the factor to the next one.
+
+| Scale | Ratios between neighbours | Long-run ratio |
+|---|---|---|
+| exponential | 2, 2, 2, 2, 2, 2 | 2 |
+| fibonacci | 2, 1.5, 1.67, 1.6, 1.625, 1.615 | $\varphi \approx 1.618$ |
+| linear | 2, 1.5, 1.33, 1.25, 1.2, 1.17 | 1 |
+
+People judge size the way they judge weight or loudness: by ratio. "Is it twice as big?" is easy; "is it 6 or 7?" is
+not. A scale with a steady ratio gives the **same relative precision at every size**, which matches how much we
+actually know. Rounding a true size to the nearest step (nearest in ratio terms) is off by at most:
+
+$$
+\varepsilon_\text{max} = \sqrt{r} - 1
+$$
+
+where $\varepsilon_\text{max}$ is the largest error relative to the chosen step, reached when the true size sits at the
+geometric middle $\sqrt{s_k \, s_{k+1}}$ of two steps.
+
+| Scale and step | $r$ | $\varepsilon_\text{max}$ |
+|---|---|---|
+| exponential, any step | 2 | $\sqrt{2} - 1 \approx 41\ \%$ |
+| fibonacci, large steps | 1.618 | $\sqrt{1.618} - 1 \approx 27\ \%$ |
+| linear, 6 → 7 | 1.17 | $\sqrt{7/6} - 1 \approx 8\ \%$ |
+| linear, 1 → 2 | 2 | $\sqrt{2} - 1 \approx 41\ \%$ |
+
+A linear scale claims 8 % precision for big items that nobody has, and offers no room for "much bigger". A
+growing scale admits that big work is uncertain: you only choose between 8 and 13, not between 8, 9, 10, 11, 12 and 13.
+
+### Errors partly cancel in a sum
+
+If estimates miss independently, the misses of a sum grow more slowly than the sum:
+
+$$
+\sigma_S = \sqrt{\sum_{i=1}^{n} \sigma_i^{2}}
+$$
+
+where $\sigma_S$ is the spread (standard deviation) of the sum and $\sigma_i$ that of estimate $i$. For $n$ equal items
+of relative error $\varepsilon$, the sum's relative error is $\varepsilon / \sqrt{n}$. This only holds for independent
+misses: a team that is optimistic on every issue does not cancel out. Velocity, measured from finished work, corrects
+that kind of bias.
+
+## Worked example
+
+Team ENG uses the default fibonacci scale (options 1, 2, 3, 5, 8) and two-week cycles (`cycle_weeks` = 2).
+
+<Steps>
+<Step>
+### Velocity of one cycle
+
+Done in cycle 12: issues estimated 1, 2, 3, 5 and 8. $V_{12} = 1 + 2 + 3 + 5 + 8 = 19$.
+</Step>
+<Step>
+### Average over three cycles
+
+Cycles 10, 11, 12 delivered 24, 17 and 19. $\bar{V} = (24 + 17 + 19) / 3 = 20$.
+</Step>
+<Step>
+### Forecast
+
+The project has $R = 100$ points left. $n = \lceil 100 / 20 \rceil = 5$ cycles, about 10 weeks.
+</Step>
+<Step>
+### How sure is that?
+
+Say the remaining work is 20 issues of about 5 points, each off by ±40 % (2 points). Then
+$\sigma_S = 2 \sqrt{20} \approx 8.9$ points, about ±9 % of 100: roughly 4.5 to 5.5 cycles, if the misses are
+independent. A steady bias would shift the whole range, which is why the forecast uses measured velocity.
+</Step>
+</Steps>
+
+<Cards>
+  <Card title="Fractional indexing" href="/en/docs/math/fractional-indexing" description="Ordering lists and board columns without renumbering." />
+  <Card title="Little's law" href="/en/docs/math/littles-law" description="Work in progress, throughput and time." />
+  <Card title="SLO math" href="/en/docs/math/slo" description="Error budgets and availability." />
+  <Card title="Capacity math" href="/en/docs/reliability/capacity" description="Sizing DoubleA with explicit assumptions." />
+</Cards>

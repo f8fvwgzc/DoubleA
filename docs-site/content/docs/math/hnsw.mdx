@@ -1,0 +1,150 @@
+---
+title: HNSW
+description: Hierarchical Navigable Small World graphs, the approximate nearest-neighbour index behind DoubleA's Neo4j vector indexes, and the settings DoubleA pins.
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/app/graph/schema.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/tests/test_live_rag.py" />
+</Sources>
+
+This page explains how a vector index finds the nearest embeddings without comparing the query with every
+stored vector. Neo4j's vector indexes use Lucene's HNSW graph. DoubleA sets its main knobs in
+`indexes.hnsw` and checks recall in a test against exact cosine.
+
+## The idea in plain words
+
+Comparing a query with all $n$ vectors costs $n \cdot d$ multiply-adds; for one million 1536-d vectors that is
+about $1.5 \times 10^9$ per query. HNSW instead links every vector to a few near neighbours, forming a graph,
+and walks that graph towards the query. To make long jumps cheap it stacks several graphs: a top layer with
+very few nodes and long links, and a bottom layer with every node and short links, like motorways above
+local roads.
+
+```mermaid
+flowchart TD
+  Q["query enters at the top"]
+  subgraph L2["Layer 2: very few nodes, long links"]
+    A2["A"] --- F2["F"]
+  end
+  subgraph L1["Layer 1: some nodes"]
+    A1["A"] --- C1["C"] --- F1["F"] --- H1["H"]
+  end
+  subgraph L0["Layer 0: every vector, short links"]
+    A0["A"] --- B0["B"] --- C0["C"] --- D0["D"] --- E0["E"] --- F0["F"] --- G0["G"] --- H0["H"]
+  end
+  Q --> A2
+  F2 -.-> F1
+  F1 -.-> F0
+```
+
+## Level assignment
+
+When a vector is inserted, it gets a random top layer $\ell$ and appears on layers $\ell, \ell-1, \dots, 0$:
+
+$$
+\ell = \lfloor -\ln(U)\cdot m_L \rfloor, \qquad U \sim \mathrm{Uniform}(0, 1)
+$$
+
+Where:
+
+- $U$ is a fresh random number for each inserted vector.
+- $m_L$ is the level factor. The HNSW paper (Malkov and Yashunin,
+  [arXiv:1603.09320](https://arxiv.org/abs/1603.09320)) suggests $m_L = 1/\ln M$.
+- $M$ is the number of links each node keeps per layer.
+
+With $m_L = 1/\ln M$ the chance of reaching layer $L$ or higher is
+$P(\ell \ge L) = P\left(U \le e^{-L/m_L}\right) = M^{-L}$. Each layer holds about $1/M$ of the one below.
+
+| Layer reached | Probability with $M = 16$ | Expected nodes out of 1 000 000 |
+|---|---|---|
+| ≥ 1 | 1/16 | 62 500 |
+| ≥ 2 | 1/256 | 3 906 |
+| ≥ 3 | 1/4 096 | 244 |
+| ≥ 4 | 1/65 536 | 15 |
+| ≥ 5 | 1/1 048 576 | about 1 |
+
+So a million vectors need only about $\log_{16} 10^6 \approx 5$ layers.
+
+## Greedy search
+
+<Steps>
+<Step>
+### Start at the top
+Begin at the entry point on the highest layer.
+</Step>
+<Step>
+### Walk greedily
+Move to whichever neighbour is closer to the query. Stop when no neighbour is closer.
+</Step>
+<Step>
+### Drop one layer
+Use the node you stopped at as the start on the layer below, and walk again.
+</Step>
+<Step>
+### Widen the search on layer 0
+On the bottom layer keep a list of the best `ef` candidates instead of one, explore their neighbours, and
+return the best `k`. A bigger `ef` finds more true neighbours but costs more distance computations.
+</Step>
+</Steps>
+
+Insertion runs the same search to find the new node's neighbours, with a candidate list of size
+`efConstruction`, then links it to up to $M$ of them on each of its layers.
+
+## Parameters and cost
+
+| Parameter | What it controls |
+|---|---|
+| $M$ | links per node per layer: more links, better recall, more memory |
+| efConstruction | candidate list while inserting: better graph, slower build |
+| efSearch | candidate list while querying: better recall, slower query |
+
+The paper reports logarithmic scaling of search: about $O(\log n)$ distance computations per query, each
+costing $O(d)$. Memory is the vectors themselves, $n \cdot d$ floats, plus $O(n \cdot M)$ links. For DoubleA's
+1536-d float32 vectors the vectors dominate: 6 KB each, about 6.1 GB per million. The paper reports that
+near-optimal $M$ values usually lie between 6 and 48; DoubleA's 16 is inside that range.
+
+| Raise … | Recall | Query latency | Build time | Memory |
+|---|---|---|---|---|
+| $M$ | up | up a little | up | up |
+| efConstruction | up | no change | up | no change |
+| efSearch (expansion) | up | up | no change | no change |
+
+## In DoubleA
+
+| HNSW knob | Neo4j index setting | DoubleA (`indexes.hnsw`) | Neo4j default |
+|---|---|---|---|
+| $M$ | `vector.hnsw.m` (1–512) | 16 | 16 |
+| efConstruction | `vector.hnsw.ef_construction` (1–3200) | 100 | 100 |
+| efSearch | no setting by that name; `vector.default_search_expansion_factor` scales the neighbours queried | 3.0 | 3.0 with binary quantization (1.5 scalar, 1.0 none) |
+| quantization | `vector.quantization.type` | not set | `binary` (`scalar` before Neo4j 2026.08) |
+
+Defaults and ranges are from the
+[Neo4j vector index docs](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/vector-indexes/).
+
+- <Status value="built" /> DoubleA pins $M = 16$, efConstruction 100 and expansion 3.0, the same values as
+  Neo4j's current defaults. Pinning keeps the index stable if a default changes, and `graph.apply` drops
+  and rebuilds a `dx_vec_*` index whose settings drift from the yaml.
+  <Src path="services/context-svc/app/graph/schema.py" />
+- <Status value="built" /> Each search asks every vector index for `2 × limit` neighbours, filtered by
+  workspace inside the index (`SEARCH … WHERE n.ws = $ws`). With the default limit 20 that is $k = 40$, and an
+  expansion of 3.0 scales the neighbours queried to about 120 per index.
+- <Status value="built" /> `tests/test_live_rag.py` builds an index with the same settings on 1 000
+  clustered 1536-d vectors and checks recall@10 against exact cosine over 20 queries. The plan records
+  1.000 on 2026-12-17. At 1 000 vectors the search is close to exhaustive, so this does not predict recall at
+  millions of vectors.
+- <Status value="in-progress" /> Real embeddings (workspace OpenAI key, `NON_AGENTIC=FALSE`) have not run yet,
+  so production indexes stay empty until a workspace turns embeddings on.
+
+<Callout type="warn" title="Spec and code differ">
+  The RAG table in specs/rag-and-impact.md says "HNSW kNN (k·4 candidates)". The code asks for `k * 2` per
+  label, which matches the same spec's tuning note ("Query `k` = 2 × limit per label").
+</Callout>
+
+<Cards>
+  <Card title="Cosine similarity" href="/en/docs/math/cosine" description="The distance the index uses." />
+  <Card title="Vectors" href="/en/docs/knowledge/vectors" description="Embedding pipeline and indexes in DoubleA." />
+  <Card title="Reciprocal Rank Fusion" href="/en/docs/math/rrf" description="What happens to the neighbours next." />
+</Cards>

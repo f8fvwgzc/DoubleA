@@ -1,0 +1,179 @@
+---
+title: Cedar ポリシー
+description: DoubleA の PARC モデル、エンティティ階層、アクショングループ、ポリシーファイル、単発チェックとバッチチェック、ポリシーのテスト。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/policies/schema.cedarschema" />
+  <Src path="services/work-svc/policies/" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/middleware/cedar.py" />
+  <Src path="services/work-svc/tests/test_cedar.py" />
+  <Src path="specs/auth.md" />
+</Sources>
+
+このページでは次の問いに答えます。work-svc は「許可」と「拒否」をどう決めるのか。ルールはすべて
+`services/work-svc/policies/` にある Cedar ポリシーです。Python がリクエスト（誰が、何を、どの対象に、どのコンテキストで）を組み立て、
+`cedarpy` エンジンが答えを返します（R22）。
+
+## PARC：リクエストを構成する 4 つの要素
+
+| 要素 | DoubleA での中身 | 組み立てる場所 |
+|---|---|---|
+| **P**rincipal | `User::<user_id>`。人またはエージェントです。親は、保持している `Role` エンティティ、アクティブな `Workspace`、メンバーになっているすべての `Team` と `Project`。属性は `owner_of`（オーナーであるチーム）と `lead_of`（リードしているプロジェクト）。 | `authz.principal_entity()` |
+| **A**ction | `DoubleA::Action::"issue.update"` など。ポリシーがグループ名で指定できるよう、グループに入れてあります。 | `schema.cedarschema` |
+| **R**esource | `Platform::"doublea"`、`Workspace`、`Team`、`Project`、`Issue`、`Artifact`。それぞれ親のチェーン全体を列挙します。 | `authz.workspace()`, `team()`, `project()`, `issue()`, `artifact()` |
+| **C**ontext | `workspace`（トークンにある場合はそこから）と `agentic`（`NON_AGENTIC` がオフのとき true）。 | `authz.context()` |
+
+principal が `in` となる Role エンティティは次のとおりです。
+
+1. トークンのログインロール：`platform_admin`、`workspace_admin`、`member`、`guest` のいずれか。
+2. `users.kind = agent` のときは `agent`。
+3. アクティブなワークスペースで 1 つ以上のチームのオーナーであれば `team_owner`。
+4. そこで 1 つ以上のプロジェクトをリードしていれば `project_lead`。
+
+principal エンティティはリクエストごとに 1 回だけ組み立てられ、`Principal.cedar` にキャッシュされます。
+
+## エンティティ階層
+
+矢印は「is in（含まれる）」を表します。どのリソースも親のチェーン全体を列挙しているため、ポリシーは追加の検索なしで
+`resource in context.workspace` と書けます。
+
+```mermaid
+flowchart BT
+  U["User<br/>owner_of · lead_of"] --> RO["Role"]
+  U --> W["Workspace"]
+  U --> T["Team"]
+  U --> P["Project<br/>team"]
+  T --> W
+  P --> T
+  P --> W
+  I["Issue<br/>team · project?"] --> P
+  I --> T
+  I --> W
+  A["Artifact<br/>team · project? · visibility"] --> P
+  A --> T
+  A --> W
+  PL["Platform"]
+```
+
+## アクショングループ
+
+スキーマには **42 個のアクション**と **10 個のグループアクション**があります。`tools` 自体が `agentic` に含まれ、
+`tools.read`、`tools.write`、`tools.run` は `tools` に含まれます。2 つのアクションは 2 つのグループに属します。
+`agent.manage` と `agent.create` です（`manage` と `agentic` の両方）。
+
+| グループ | アクション | 数 |
+|---|---|---|
+| `platform` | `platform.manage`, `workspace.create`, `workspace.list` | 3 |
+| `read` | `workspace.read`, `repository.read`, `team.read`, `project.read`, `issue.read` | 5 |
+| `create` | `team.create`, `label.create`, `view.create` | 3 |
+| `work` | `issue.create`, `issue.update`, `issue.delete`, `task.write` | 4 |
+| `manage` | `workspace.update`, `member.manage`, `settings.manage`, `repository.manage`, `team.update`, `team.invite`, `project.create`, `project.update`, `project.assign_lead`, `milestone.write`, `agent.manage`, `agent.create` | 12 |
+| `agentic` | `artifact.read`, `artifact.create`, `agent.use`, `agent.manage`, `agent.create`、および `tools` 経由のすべてのツール | 直接 5 |
+| `tools.read` | `tool.fs_read`, `tool.web_search`, `tool.web_fetch`, `tool.context_read` | 4 |
+| `tools.write` | `tool.fs_write`, `tool.fs_move`, `tool.fs_delete`, `tool.apply_patch` | 4 |
+| `tools.run` | `tool.exec`, `tool.shell`, `tool.spawn` | 3 |
+| グループなし | `comment.create` | 1 |
+
+## ポリシーファイル
+
+ロールごとに 1 ファイル、それにガードがあります。ルール（`@id`）は **22 個**で、forbid が 5、permit が 17 です。forbid は常に優先されます。
+
+| ファイル | ルール | 内容 |
+|---|---|---|
+| `guards.cedar` | forbid 3 | テナント境界：アクティブなワークスペースの外には何もできない（`Platform` を除く）。`NON_AGENTIC=TRUE` のときは、誰も `agentic` アクションを実行できず、エージェントは何もできない。 |
+| `platform_admin.cedar` | permit 1 | `Platform` に対する `platform` アクションのみ。 |
+| `workspace_admin.cedar` | permit 1 | アクティブなワークスペース内のすべてのアクション。ただしエージェントツールを除く。 |
+| `member.cedar` | permit 5 | 全員がワークスペースを読める。メンバーは作成できる。チームメンバーは自チームの Issue で作業できる。誰でもコメントできる。誰でもエージェントを使える。 |
+| `team_owner.cedar` | permit 2 | オーナーであるチームと、`team` がそのチームであるすべてのものに対するすべてのアクション。ただしツールを除く。 |
+| `project_lead.cedar` | permit 2 | リードしているプロジェクトに対する `project.update`、`milestone.write`、`issue.create`。その Issue に対する `work`。 |
+| `guest.cedar` | forbid 1 | ゲスト：`create`、`work`、`manage`、`agentic` は不可。 |
+| `artifact.cedar` | permit 2 | チーム単位（visibility `team`）またはプロジェクト単位（visibility `project`）の `artifact.read`。 |
+| `agent.cedar` | forbid 1、permit 4 | [Cedar におけるエージェント](/ja/docs/auth/agents) を参照。 |
+
+実際のルールを 2 つ示します。
+
+```cedar title="services/work-svc/policies/guards.cedar"
+@id("tenant-boundary")
+forbid (principal, action, resource)
+unless {
+  resource is DoubleA::Platform ||
+  (context has workspace && principal in context.workspace && resource in context.workspace)
+};
+```
+
+```cedar title="services/work-svc/policies/member.cedar"
+// Team members work on their team's issues and tasks.
+@id("team-member-work")
+permit (principal, action in DoubleA::Action::"work", resource)
+when { resource has team && principal in resource.team };
+```
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/auth.md` は `agent.cedar` が exec/shell/spawn を拒否するとしています。コードでは、エージェントがメンバーになっているプロジェクト内で
+`tools.run` を許可しています（`agent-tools-run`）。仕様のアクション一覧には `agent.create` も抜けています。
+</Callout>
+
+## 単発チェックか、まとめてチェックか
+
+| 呼び出し | 送るペア数 | 結果 | 用途 |
+|---|---|---|---|
+| `authz.check(db, p, action, resource)` | 1 | 何も返さないか、403 `Cedar denied '<action>'` | ほとんどのルート |
+| `authz.allowed(...)` | 1 | `bool` | エラーにせず分岐する場合 |
+| `authz.keep(db, p, action, rows, to_entity)` | 行ごとに 1 | 許可された行（順序はそのまま） | Artifact のリスト、検索ヒット、エージェントの `issues.list` |
+| `authz.allowed_actions(...)` | アクションごとに 1 | 許可されたアクション名 | `authz.rules`、ランのルール |
+| `authz.permissions(db, p)` | 3 + 11 | 許可されたプラットフォームとワークスペースのアクション | `GET /api/v1/auth/me` |
+
+どれも最後は `cedar.decide()` に行き着きます。同じ principal とコンテキストで `cedarpy.is_authorized_batch` を 1 回呼ぶだけです。
+エンティティは呼び出し前に重複を取り除きます。Cedar の診断情報はログに出すだけです。
+
+スキーマとポリシーセットは一度だけパースします（`lru_cache`）。起動時に `cedar.validate()` がポリシーをスキーマに対して検証し、
+一致しなければ work-svc は起動しません。
+
+`specs/auth.md` には設計上の値として「1 チェックあたり約 0.1 ms」とあります。これを測るベンチマークはリポジトリにありません。
+
+## Cedar でチェックされる Issue の PATCH
+
+```mermaid
+sequenceDiagram
+  participant UI as Browser
+  participant MW as TokenMiddleware
+  participant R as PATCH /api/v1/issues/:id
+  participant DB as Postgres
+  participant C as cedarpy
+  UI->>MW: Bearer トークン付きの PATCH
+  MW->>MW: JWT、revoked:jti、ユーザーとロールのチェック
+  MW->>R: state.principal
+  R->>DB: access.issue: issue + team (なければ 404)
+  R->>DB: ワークスペース内のメンバーシップ (リクエストごとに 1 回)
+  R->>C: is_authorized_batch: Issue に対する issue.update
+  C-->>R: allow または deny
+  alt deny
+    R-->>UI: 403 Cedar denied 'issue.update'
+  else allow
+    R->>DB: フィールドを設定、flush、events.commit
+    R-->>UI: 200 IssueOut
+  end
+```
+
+## テスト
+
+`make test` は work-svc で `pytest -q tests` を実行します（context-svc と oce-svc のユニットテストも実行）。Cedar のテストには
+データベースもサーバーも要りません。
+
+- `tests/test_cedar.py`：**84 個のテスト**。80 個のパラメータ化ケース（principal、action、resource、期待値）で、すべてのロール、
+  エージェント、ほかのワークスペースを扱います。ほかに、`NON_AGENTIC` がエージェントとエージェント系アクションを
+  オフにすることを確かめるテストが 1 つ、ポリシーがスキーマに対して検証を通ることを確かめるテストが 1 つ、
+  `authz.rules` の結果を確かめるテストが 2 つあります（R86）。
+- work-svc のテストスイート全体：19 ファイルに 253 個のテストがあり、2026-12-17 の時点ですべて成功しています（ほかのセッションがテストを追加中です）。
+
+ルールを変えるには、`.cedar` ファイルを編集し、`CASES` にケースを追加します。スキーマとポリシーは、oce-svc（`authz.policies` RPC）と
+UI（`GET /api/v1/agentic/policies`）にも読み取り専用で提供されます。
+
+<Cards>
+  <Card title="Cedar におけるエージェント" href="/ja/docs/auth/agents" description="agent.cedar、ラントークン、authz.rules。" />
+  <Card title="認証の概要" href="/ja/docs/auth" description="Cedar の手前にあるトークンミドルウェア。" />
+  <Card title="クエリ" href="/ja/docs/data/queries" description="authz.keep が 1 回の呼び出しでリストを絞り込む仕組み。" />
+</Cards>

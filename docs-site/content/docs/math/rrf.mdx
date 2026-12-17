@@ -1,0 +1,157 @@
+---
+title: Reciprocal Rank Fusion
+description: How search.query merges up to six ranked lists into one, using ranks only, k = 60 and a per-group normalisation.
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="specs/rag-and-impact.md" />
+</Sources>
+
+This page answers one question: search asks several indexes at once, and each answers in its own units.
+How does DoubleA turn those lists into one ranked list? The answer is Reciprocal Rank Fusion (RRF), followed
+by a normalisation per group of result kinds.
+
+## The idea in plain words
+
+Each search "leg" returns a ranked list. The full-text legs give Lucene scores with no upper bound, the
+vector leg gives a cosine score between 0 and 1, and the graph leg counts neighbours. Adding these numbers
+would be meaningless. RRF throws the scores away and keeps only the **position** of each item in each list.
+An item earns a few points for every list it appears in, a little more for a high position. Items that
+several legs agree on rise to the top.
+
+## The formula
+
+$$
+\mathrm{RRF}(d)=\sum_{r \in R} \frac{w_r}{k+\mathrm{rank}_r(d)}
+$$
+
+Where:
+
+- $d$ is one result (an issue, a file, a comment, …).
+- $R$ is the set of ranked lists (legs) that contain $d$. A list that does not contain $d$ adds nothing.
+- $\mathrm{rank}_r(d)$ is the 1-based position of $d$ in list $r$ (the top hit has rank 1). DoubleA counts
+  distinct items only: when several chunks of one file match, the file takes one position, its best.
+- $k$ is a constant that flattens the curve. The original paper used $k = 60$.
+- $w_r$ is an optional weight per list. DoubleA uses $w_r = 1$ for every leg.
+
+RRF comes from Cormack, Clarke and Büttcher, SIGIR 2009
+([paper](https://cormack.uwaterloo.ca/cormacksigir09-rrf.pdf)). They fixed $k = 60$ in a pilot run and
+report that it was near-optimal, but that the exact choice was not critical.
+
+## Why ranks beat raw scores
+
+- **Different units.** A Lucene score grows with rare terms and long queries. A cosine score sits in a fixed
+  range. A graph count is an integer. No single scale fits all three.
+- **Different spreads per query.** Min-max scaling a score list depends on its best and worst hits, so one
+  outlier changes every other value. Ranks do not move with outliers.
+- **No training.** RRF needs no labelled data and no per-leg calibration.
+- **The cost.** RRF forgets how far ahead a winner was. DoubleA puts some of that back in the rerank step
+  (cosine to the query, see [cosine similarity](/en/docs/math/cosine)).
+
+## What the constant k does
+
+The table shows one list's contribution for a few ranks, with $k = 60$ and, for contrast, $k = 0$.
+
+| Rank | $\frac{1}{60+\mathrm{rank}}$ | $\frac{1}{0+\mathrm{rank}}$ |
+|---|---|---|
+| 1 | 0.016393 | 1.0000 |
+| 2 | 0.016129 | 0.5000 |
+| 5 | 0.015385 | 0.2000 |
+| 10 | 0.014286 | 0.1000 |
+| 30 | 0.011111 | 0.0333 |
+
+With $k = 60$, first place is worth only about 15 % more than tenth place, so appearing in two lists beats
+being first in one. With $k = 0$, one first place outweighs everything else.
+
+The code reads $k$ from `search.rrf_k` (60) and computes `1.0 / (rrf + rank + 1)`, where `rank` comes from
+`enumerate` and starts at 0. That is the same as $\frac{1}{60 + \mathrm{rank}}$ with 1-based ranks.
+
+## Group normalisation
+
+A source file can collect points from the code leg, the chunk leg, the vector leg and the graph leg, once per
+leg. Issues usually match fewer legs, so plain RRF would bury them under code.
+DoubleA divides each score by the best score in its group:
+
+$$
+s'(d) = \frac{\mathrm{RRF}(d)}{\max_{e \in g(d)} \mathrm{RRF}(e)}
+$$
+
+Where:
+
+- $g(d)$ is the group of $d$: **work** (Issue, Task, Comment, Project, Milestone, Label, View, Artifact,
+  Document), **knowledge** (Decision, Problem, Solution, Learning, Concept) or **code** (every other kind, such as File
+  or Function).
+- $s'(d)$ is between 0 and 1. The best hit of every group scores exactly 1.0.
+
+## Worked example: 3 legs, 4 results
+
+The work, code and vector legs return these lists ($k = 60$):
+
+| Result (kind) | work leg | code leg | vector leg | RRF | group | $s'$ |
+|---|---|---|---|---|---|---|
+| ENG-12 (Issue) | 1 → 0.016393 | — | 2 → 0.016129 | 0.032522 | work | 1.00000 |
+| cm-7 (Comment) | 3 → 0.015873 | — | 1 → 0.016393 | 0.032266 | work | 0.99213 |
+| ENG-40 (Issue) | 2 → 0.016129 | — | 3 → 0.015873 | 0.032002 | work | 0.98400 |
+| auth.py (File) | — | 1 → 0.016393 | 4 → 0.015625 | 0.032018 | code | 1.00000 |
+
+Step by step for ENG-12: rank 1 in the work leg gives $\frac{1}{61} = 0.016393$, rank 2 in the vector leg
+gives $\frac{1}{62} = 0.016129$, and the sum is 0.032522. It is the best work item, so $s' = 1$. auth.py is
+the only code item, so it also scores 1.0. Ties sort by kind name, so `File` comes before `Issue`.
+After this, the top candidates go to the rerank step, which can still change the order.
+
+## The real code
+
+```python title="services/context-svc/app/features/search.py"
+    fused: dict[str, dict] = {}
+    for leg, rows in legs.items():
+        rank = 0  # among distinct items: several chunks of one file or document count once, at the best
+        for r in rows:
+            item = {key: v for key, v in r["item"].items() if v is not None}
+            if kinds and r["kind"] not in kinds:
+                continue
+            hit = fused.setdefault(item["id"], {"kind": r["kind"], **item, "score": 0.0, "legs": []})
+            if leg in hit["legs"]:
+                continue
+            hit["score"] += 1.0 / (rrf + rank + 1)
+            hit["legs"].append(leg)
+            rank += 1
+            if r.get("snippet"):
+                hit.setdefault("snippet", r["snippet"])
+                hit.setdefault("line", r.get("line"))
+    # Group-normalised RRF: code hits appear in several legs (code, chunk, graph) and would bury work
+    # items; each group's best hit scores 1.0, so issues, code and knowledge interleave fairly.
+    top: dict[str, float] = {}
+    for h in fused.values():
+        top[_group(h["kind"])] = max(top.get(_group(h["kind"]), 0.0), h["score"])
+    for h in fused.values():
+        h["score"] = h["score"] / top[_group(h["kind"])] if top[_group(h["kind"])] else 0.0
+```
+
+## In DoubleA
+
+- <Status value="built" /> `search.query` fuses the legs `work`, `code`, `knowledge`, `chunk`, `vector` and
+  `graph` with $k = 60$ and equal weights, then normalises per group.
+  <Src path="services/context-svc/app/features/search.py" />
+- <Status value="built" /> The `kinds` filter runs inside the fusion loop before a rank is given, so a
+  filtered-out row does not take up a position.
+- <Status value="built" /> The top `max(limit, 100)` fused items go to the rerank
+  (`search.rerank`: 0.6 fused + 0.4 cosine, −0.1 for Done or Canceled work, then MMR).
+  <Src path="services/context-svc/app/features/rerank.py" />
+- <Status value="in-progress" /> The vector leg joins only when the workspace has embeddings on; a real OpenAI
+  run is not verified yet. Without it, RRF fuses the other five legs.
+
+<Callout type="warn" title="Spec and code differ">
+  specs/rag-and-impact.md says the legs are retrieved in parallel. In the code the vector leg runs in the
+  background while the four full-text legs run one after another; the graph leg runs last, because it
+  starts from the other legs' top hits.
+</Callout>
+
+<Cards>
+  <Card title="Search" href="/en/docs/knowledge/search" description="All search legs, end to end." />
+  <Card title="BM25" href="/en/docs/math/bm25" description="How the full-text legs rank their lists." />
+  <Card title="Cosine similarity" href="/en/docs/math/cosine" description="How the vector leg and the rerank compare meaning." />
+</Cards>

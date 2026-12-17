@@ -1,0 +1,11 @@
+{
+  "title": "Data",
+  "icon": "Database",
+  "pages": [
+    "index",
+    "migrations",
+    "queries",
+    "redis",
+    "outbox"
+  ]
+}

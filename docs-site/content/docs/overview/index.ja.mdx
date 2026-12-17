@@ -1,0 +1,153 @@
+---
+title: システムマップ
+description: DoubleA とは何か、誰が使うのか、どの部分がどこと通信するのか。
+status: mixed
+---
+
+<Sources>
+  <Src path="spec.md" />
+  <Src path="specs/architecture.md" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="frontend/vite.config.ts" />
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/context-svc/app/main.py" />
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/work-svc/app/models/base.py" />
+</Sources>
+
+このページでは 3 つの問いに答えます。DoubleA とは何か。誰と、何と通信するのか。どんな構成要素が動いていて、
+どれがどれを呼び出すのか。まずここを読み、最後のカードから先へ進んでください。
+
+<StatusLegend />
+
+## DoubleA とは
+
+DoubleA は Linear 風のプロジェクト管理アプリで、AI エージェントのレイヤーをオプションで追加できます。
+
+- 作業の構造は 1 つに固定されています。**ワークスペース → チーム → プロジェクト → Issue → タスク** です。1 つの Issue は複数のタスクを持ちます。
+  サブ Issue はありません。
+- Issue のステータスは固定で、すべてのチームで共通です。`Backlog`、`Ready`、`InProgress`、`Waiting`、`Done`、
+  `Canceled` です（<Src path="services/work-svc/app/models/base.py" /> の enum `Status`）。
+- 優先度、見積もり、マイルストーン、サイクル、ラベル、ビュー、コメントは Linear と同じように動きます。
+- エージェントはオプションです。`NON_AGENTIC` という 1 つのスイッチで、すべてのエージェントフローをオフにできます。
+  値がない場合は `TRUE` になるため、初期状態ではシンプルなプロジェクト管理ツールとして動きます。[機能フラグ](/ja/docs/config/flags) を参照してください。
+
+```mermaid
+flowchart LR
+  W["<b>Workspace</b>"] -->|複数持つ| T["<b>Team</b>"]
+  T -->|複数持つ| P["<b>Project</b>"]
+  P -->|複数持つ| I["<b>Issue</b><br/>Backlog · Ready · InProgress<br/>Waiting · Done · Canceled"]
+  I -->|複数持つ| K["<b>Task</b>"]
+```
+
+## 誰が使うのか
+
+コード上のログインロールは `platform_admin`、`workspace_admin`、`member`、`guest` です（enum `Role`）。
+Cedar はさらに 2 つの派生ロールを加えます。`team_owner`（チームを作成した人）と `project_lead` です。エージェントもユーザーであり、
+`kind = agent` を持ちます。詳細は [認証と Cedar](/ja/docs/auth) を参照してください。
+
+<Callout type="warn" title="仕様とコードの相違">
+`spec.md` には `workspace_owner` ロールが記載されています。コードにはこのロールはありません。ログインロールは上記の 4 つで、
+オーナーという概念はチームレベル（`team_owner`）にしかありません。
+</Callout>
+
+## コンテキスト図
+
+外から見た図です（C4 レベル 1）。利用者はブラウザから DoubleA を使います。DoubleA は 2 つの外部システムと通信しますが、
+それは管理者が設定した場合に限られます。
+
+```mermaid
+flowchart TB
+  M["<b>ワークスペースのメンバーと管理者</b><br/>作業を計画・追跡する"]
+  PA["<b>プラットフォーム管理者</b><br/>コンソールでワークスペースを作成する"]
+  subgraph DX["DoubleA"]
+    S["<b>DoubleA</b><br/>Issue、タスク、ボード<br/>+ オプションのエージェント"]
+  end
+  GH["<b>GitHub</b><br/>ワークスペースごとに 1 つの GitHub App"]
+  OA["<b>OpenAI API</b><br/>モデル + 埋め込み"]
+  M -->|browser, HTTPS| S
+  PA -->|browser, HTTPS| S
+  S -->|"installation tokens, snapshots,<br/>branch + pull request"| GH
+  S -->|"list models, chat, Codex,<br/>embeddings"| OA
+```
+
+- **GitHub**: リポジトリのスナップショットを読み取ります。コードランでは、ブランチとプルリクエストも作成します。
+  [連携](/ja/docs/config/integrations) を参照してください。
+- **OpenAI**: エージェントがオンのときだけ使います。キーはワークスペースごとに「Organization」設定に保存されます。
+  `NON_AGENTIC=TRUE` の間は埋め込みもオフです。
+
+## コンテナ図
+
+内部から見た図です（C4 レベル 2）。ブラウザが通信する相手は work-svc **だけ** です。work-svc は他のサービスを
+JSON-RPC で呼び出します。
+
+```mermaid
+flowchart TB
+  B["<b>Browser</b><br/>frontend · Vite + SolidJS · :5173"]
+  IN["<b>Ingress</b><br/>Vite proxy または nginx :8080 · 将来は F5"]
+  W["<b>work-svc</b><br/>FastAPI · :8100"]
+  C["<b>context-svc</b><br/>FastAPI · :8101"]
+  O["<b>oce-svc</b><br/>FastAPI · :8102"]
+  GW["<b>OpenClaw Enterprise</b><br/>R88 · OCC 経由"]
+  SB["<b>Codex app-server</b><br/>ランごとのサンドボックスコンテナ"]
+  PG[("<b>Postgres + pgvector</b><br/>:5442 · schemas work, oce")]
+  R[("<b>Redis</b><br/>:6389")]
+  N[("<b>Neo4j</b><br/>:7484 / :7697")]
+  S3[("<b>MinIO</b><br/>:9100")]
+  B -->|"/api REST, SSE, WS"| IN --> W
+  W -->|JSON-RPC /rpc| C
+  W -->|JSON-RPC /rpc| O
+  C -->|JSON-RPC /rpc| W
+  O -->|"JSON-RPC /rpc (run token)"| W
+  O -.->|"チャット、プランのラン (R88)"| GW
+  O -->|"docker run, stdio"| SB
+  SB -->|MCP /mcp| O
+  W --> PG
+  W --> R
+  W --> S3
+  O --> PG
+  O --> R
+  C --> N
+  C --> S3
+  C --> R
+```
+
+図の読み方:
+
+1. ブラウザはすべての呼び出しを `/api` に送ります。現在は Vite の開発サーバーがそれを work-svc にプロキシしています。将来は
+   F5 イングレスがこの役割を担います（ローカルでは nginx が代わりを務めます）。<Status value="in-progress">ローカルイングレス</Status>
+2. work-svc はトークンを検証し、Cedar に問い合わせ、Postgres に書き込み、Redis にリアルタイムイベントを publish します。
+3. work-svc はコミットされたすべての変更を context-svc に送ります（`graph.ingest`）。context-svc 側も、取りこぼした
+   変更を work-svc から取得します（`sync.events`）。
+4. エージェントがオンのとき、work-svc は oce-svc でランを開始します。oce-svc はコードのタスクを Codex サンドボックスコンテナで
+   実行します。チャットとプランのランは OpenClaw Enterprise（R88）に送られます。DoubleA のエージェントは、それぞれ自分の OCE の Agent を持ちます（R90、実環境では未実施）。
+   エージェントのツールは有効期間の短いラントークンを使って work-svc を呼び返し、Cedar がすべての呼び出しをチェックします。
+5. `/rpc` はサービス間通信専用です。イングレスはこれをルーティングしません。
+
+<Callout type="warn" title="仕様とコードの相違">
+`spec.md` には、context-svc がデータを「Neo4j CE, Postgres + pgvector」に保存すると書かれています。コードが使っているのは Neo4j（グラフと
+ベクトルインデックス）、MinIO（コードの blob）、Redis（埋め込みキャッシュ）です。Postgres への依存はありません
+（<Src path="services/context-svc/pyproject.toml" />）。なお Postgres イメージには今も pgvector が含まれており、work-svc の最初の
+マイグレーションが `vector` 拡張を作成します。
+</Callout>
+
+## 各構成要素の場所
+
+| 構成要素 | フォルダ | ステータス |
+|---|---|---|
+| frontend | <Src path="frontend/src/" /> | <Status value="built" /> |
+| work-svc | <Src path="services/work-svc/" /> | <Status value="built" /> |
+| context-svc | <Src path="services/context-svc/" /> | <Status value="built" /> |
+| oce-svc | <Src path="services/oce-svc/" /> | <Status value="built">エンドツーエンドのランは未実施</Status> |
+| 共有 JSON-RPC + フラグ読み取り | <Src path="libs/common/doublea_common/" /> | <Status value="built" /> |
+| ローカルインフラ（Docker Compose） | <Src path="infra/local/" /> | <Status value="built" /> |
+| Kubernetes、F5、Azure | <Src path="k8s/" />（保留中） | <Status value="planned" /> |
+
+各構成要素のポート、スタック、make ターゲットは [サービス](/ja/docs/overview/services) にあります。
+
+<Cards>
+  <Card title="1 つのリクエストを順に追う" href="/ja/docs/overview/request-flow" description="ブラウザから Postgres、そして開いているすべてのタブまで。サービス間呼び出しも。" />
+  <Card title="サービス" href="/ja/docs/overview/services" description="各サービスの役割、ポート、スタック、ストア、フォルダ。" />
+  <Card title="実装状況" href="/ja/docs/overview/status" description="システム全体の実装済み・実装中・計画中。" />
+  <Card title="ローカルで動かす" href="/ja/docs/config" description="空のマシンからアプリが動くまで。" />
+</Cards>

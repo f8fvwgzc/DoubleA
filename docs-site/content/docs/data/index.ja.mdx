@@ -1,0 +1,215 @@
+---
+title: データモデル
+description: work-svc の Postgres スキーマ work、領域ごとの 24 テーブル、ID、タイムスタンプ、enum を ER 図とともに説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/models/" />
+  <Src path="services/work-svc/app/models/base.py" />
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/work-svc/migrations/versions/" />
+  <Src path="specs/data-model.md" />
+  <Src path="services/oce-svc/app/models/" />
+</Sources>
+
+このページでは次の問いに答えます。work-svc はどんなテーブルを持ち、それらはどうつながっているのか。共通のルール（ID、
+タイムスタンプ、enum）は何か。信頼できる情報源は `services/work-svc/app/models/` です。テーブルは Alembic を通してのみ変更します。
+
+## 基本
+
+| ルール | 現状 |
+|---|---|
+| スキーマ | Postgres スキーマ `work`。すべてのテーブルとすべての enum 型がここにあります（`SCHEMA = "work"`）。 |
+| ID | UUIDv7（`uuid.uuid7()`）。Python 側でカラムのデフォルトとして設定します。カラム型は `Uuid`。時刻順に並ぶため、`id > x` によるページングが使えます。 |
+| 例外 | `activity_log.id` は `BIGINT` の identity カラムです。リアルタイムとコンテキスト同期の **sync_id** です。 |
+| タイムスタンプ | `created_at`、`updated_at`（`timestamptz`、`server_default now()`、`onupdate now()`）を 21 テーブルが持ちます。`activity_log` は `created_at` のみです。リンクテーブル `issue_labels` と `issue_subscriptions` はどちらも持ちません。 |
+| エンジン | SQLAlchemy async + asyncpg。`pool_size=5`、`max_overflow=10`、`pool_pre_ping=True`。セッションは `expire_on_commit=False`。 |
+| 作成 | Alembic（`make migrate`）でのみ作成します。起動時に `create_all` を呼ぶ処理はありません。 |
+
+## 領域ごとのテーブル
+
+テーブルは **24 個**です。モデルクラスが 22 個と、単純なリンクテーブルが 2 個（`issue_labels`、`issue_subscriptions`）です。
+
+| 領域 | ファイル | テーブル |
+|---|---|---|
+| 組織（5） | `models/org.py` | `users`, `workspaces`, `workspace_members`, `teams`, `team_members` |
+| 計画（4） | `models/planning.py` | `projects`, `project_members`, `milestones`, `cycles` |
+| 作業（7） | `models/work.py` | `issues`, `tasks`, `labels`, `issue_labels`, `issue_relations`, `comments`, `attachments` |
+| 人と UI（4） | `models/people.py` | `views`, `favorites`, `notifications`, `issue_subscriptions` |
+| プラットフォーム（2） | `models/platform.py` | `activity_log`, `artifacts` |
+| ナレッジと設定（2） | `models/repos.py` | `repositories`, `workspace_secrets` |
+
+エージェントは別テーブルではなく、`users` の行（`kind = agent`）です。[Cedar におけるエージェント](/ja/docs/auth/agents) を参照してください。
+
+## 組織と計画
+
+```mermaid
+erDiagram
+  users ||--o{ workspace_members : "member of"
+  workspaces ||--o{ workspace_members : has
+  users ||--o{ workspaces : owns
+  workspaces ||--o{ teams : has
+  teams ||--o{ team_members : has
+  users ||--o{ team_members : "member of"
+  teams ||--o{ projects : has
+  projects ||--o{ project_members : has
+  users ||--o{ project_members : "member of"
+  projects ||--o{ milestones : has
+  teams ||--o{ cycles : has
+  users {
+    uuid id PK
+    string email UK
+    enum kind "human または agent"
+    string agent_key UK
+    bool is_platform_admin
+    string external_id "Entra oid"
+  }
+  workspace_members {
+    uuid workspace_id FK
+    uuid user_id FK
+    enum role "workspace_admin, member, guest"
+  }
+  teams {
+    uuid workspace_id FK
+    string key "ENG-12 の ENG"
+    int issue_seq
+  }
+  team_members {
+    enum role "owner または member"
+  }
+  project_members {
+    enum role "lead または member"
+  }
+  cycles {
+    int number "チーム内で一意"
+  }
+```
+
+`platform_admin` はメンバーの行ではなく、フラグ `users.is_platform_admin` です。そのため、1 人のユーザーがプラットフォーム管理者であると同時に
+ワークスペースのロールを持てます。
+
+## 作業
+
+```mermaid
+erDiagram
+  teams ||--o{ issues : has
+  projects ||--o{ issues : has
+  milestones |o--o{ issues : groups
+  cycles |o--o{ issues : plans
+  issues ||--o{ tasks : has
+  issues ||--o{ issue_labels : tagged
+  labels ||--o{ issue_labels : used
+  issues ||--o{ issue_relations : from
+  issues ||--o{ comments : has
+  comments |o--o{ comments : "reply to"
+  issues ||--o{ attachments : has
+  issues {
+    uuid team_id FK
+    uuid project_id FK
+    int number "チーム内で一意"
+    string identifier "ENG-12"
+    enum status
+    int priority "0 から 4"
+    float sort_order
+  }
+  tasks {
+    uuid issue_id FK
+    enum status
+    float sort_order
+    string source "human または agent"
+  }
+  issue_relations {
+    uuid issue_id FK
+    uuid related_issue_id FK
+    enum type "blocks, related, duplicate"
+  }
+  tasks |o--o{ attachments : "optional task"
+  attachments {
+    string sha256 "内容のハッシュ"
+    string object_key "MinIO"
+  }
+```
+
+Issue 番号：Issue を作成するとチームの行をロックし（`SELECT … FOR UPDATE`）、`teams.issue_seq` に 1 を足して、
+`identifier = "<KEY>-<n>"` を設定します。
+
+## プラットフォーム、人、ナレッジ
+
+```mermaid
+erDiagram
+  workspaces ||--o{ activity_log : "sync feed"
+  workspaces ||--o{ artifacts : has
+  issues |o--o{ artifacts : on
+  users ||--o{ notifications : receives
+  issues ||--o{ issue_subscriptions : watched
+  users ||--o{ issue_subscriptions : watches
+  workspaces ||--o{ views : has
+  users ||--o{ favorites : has
+  workspaces ||--o{ repositories : has
+  workspaces ||--o{ workspace_secrets : has
+  activity_log {
+    bigint id PK "sync_id"
+    uuid workspace_id FK
+    string entity_type
+    uuid entity_id
+    string action "created, updated, deleted"
+    json changes
+  }
+  artifacts {
+    uuid team_id FK
+    uuid project_id FK
+    enum visibility "team または project"
+    string object_key "MinIO"
+  }
+  repositories {
+    enum provider "github または local"
+    string full_name "ワークスペースとプロバイダーごとに一意"
+    enum status
+  }
+  workspace_secrets {
+    enum kind "ワークスペース内で一意"
+    bytes ciphertext "Fernet"
+  }
+```
+
+## enum 型
+
+Postgres の enum 型は 13 個で、すべてスキーマ `work` にあります。
+
+| 型 | 値 |
+|---|---|
+| `user_kind` | `human`, `agent` |
+| `role` | `platform_admin`, `workspace_admin`, `member`, `guest` |
+| `team_role` | `owner`, `member` |
+| `project_role` | `lead`, `member` |
+| `status` | `Backlog`, `Ready`, `InProgress`, `Waiting`, `Done`, `Canceled`（全チーム共通。Issue とタスクで使用） |
+| `estimate_type` | `not_used`, `exponential`, `fibonacci`, `linear`, `tshirt` |
+| `project_status` | `backlog`, `planned`, `in_progress`, `paused`, `completed`, `canceled` |
+| `project_health` | `on_track`, `at_risk`, `off_track` |
+| `relation_type` | `blocks`, `related`, `duplicate` |
+| `visibility` | `team`, `project` |
+| `repo_provider` | `github`, `local` |
+| `repo_status` | `pending`, `indexing`, `ready`, `error` |
+| `secret_kind` | `openai_api_key`, `github_app` |
+
+優先度は単純な整数です。0 "No priority"、1 "Urgent"、2 "High"、3 "Medium"、4 "Low"。
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/data-model.md` は、注記がない限りすべてのテーブルが `created_at`/`updated_at` を持つとし、`activity_log.id` を
+"bigserial" としています。コードでは `activity_log` は `created_at` のみで ID は identity の `BIGINT` であり、`issue_subscriptions`
+にはタイムスタンプがありません。`specs/work-svc.md` には今も `app/models/` のテーブルが 22 個とありますが、実際は 24 個です。
+</Callout>
+
+## `oce` スキーマ
+
+oce-svc は独自の Postgres スキーマ `oce` を持ち、ロールも Alembic の履歴も独自です（エージェント、プロンプトの
+バージョン、スキル、ハーネスプロファイル、ラン、ランイベント、承認、エージェントの提案、ランのカウンター。R88 と R90 以降は
+`occ_namespaces` と `occ_agents` も：oce-svc が OpenClaw Enterprise に作ったもの）。`work` とは ID だけでつながっており、
+スキーマをまたぐ外部キーはありません。
+
+<Cards>
+  <Card title="マイグレーション" href="/ja/docs/data/migrations" description="テーブルの変え方：Alembic で順番に。" />
+  <Card title="クエリとインデックス" href="/ja/docs/data/queries" description="現在のインデックスと R48/R49/R52 の目標。" />
+  <Card title="アウトボックス" href="/ja/docs/data/outbox" description="activity_log、events.commit、計画中のアウトボックス。" />
+</Cards>

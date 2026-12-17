@@ -1,0 +1,227 @@
+---
+title: レジリエンス
+description: DoubleA のリトライ、タイムアウト、冪等性、バックプレッシャー、縮退運転を、コード上の正確な数値とともに説明します。計画中のトランザクショナルアウトボックスも扱います。
+status: mixed
+---
+
+<Sources>
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="services/work-svc/app/utils/clients.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/repos.py" />
+  <Src path="services/work-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/graph/ingest.py" />
+  <Src path="services/context-svc/app/utils/openai_api.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/utils/events.py" />
+  <Src path="frontend/src/lib/realtime/index.ts" />
+  <Src path="frontend/src/lib/persist.ts" />
+</Sources>
+
+このページが答える問いは、部品が遅いとき、落ちているとき、同じリクエストを 2 回受けたときに DoubleA が何をするか、です。
+以下の数値はすべてコードから読み取ったものです。コードに欠けている部分があれば、そう書いています。
+
+## タイムアウト
+
+タイムアウトは「永遠に止まったまま」を明確なエラーに変えます。現在のコードにあるものは次のとおりです。
+
+| 呼び出し | タイムアウト | 場所 |
+|---|---|---|
+| JSON-RPC クライアントのデフォルト | 30 s | `JsonRpcClient(timeout=30.0)` |
+| work-svc → context-svc | 30 s | `clients.context()` |
+| work-svc → oce-svc | 120 s。oce-svc に待ち時間を伝える呼び出し（`runs.wait` のような `timeout_s` 付き）は、その時間 + 20 s | `clients.oce()`、`agents.oce` |
+| context-svc → work-svc | 60 s | context-svc `utils/work.py` |
+| oce-svc からのランのストリームを work-svc が中継 | 接続 5 s、読み取りのタイムアウトなし（oce-svc が 15 s ごとに `: ping` を送る） | `agent_runs.relay` |
+| WebSocket の認証フレーム | 10 s、その後クローズコード `4401` | `realtime.websocket` |
+| リアルタイムのハートビート | 15 s 無通信が続くと `: ping`（SSE）または `{"type":"ping"}`（WS） | `HEARTBEAT = 15` |
+| エージェントのラン | ハーネスの `timeout_s`: 300 s（`chat-safe`）、600 s（`plan-safe`）、1 800 s（`code-sandboxed`） | oce-svc `execute` |
+| 承認待ち | 900 s、その後 `decline` | `APPROVAL_TIMEOUT_S` |
+| `runs.wait` | デフォルト 120 s、最大 600 s | oce-svc `runs.py` |
+| oce-svc の Redis クライアント | ソケット 60 s、接続 5 s、ヘルスチェックは 30 s ごと | oce-svc `utils/redis.py` |
+| Embeddings API の呼び出し | 1 回あたり 60 s | context-svc `openai_api.embed` |
+| 検索時のクエリ埋め込み | 4 s、試行は 1 回。失敗するとベクトルの経路なしで検索する | context-svc `search.py` |
+
+<Callout type="info" title="タスクの提案は 180 s 待つ">
+`POST /api/v1/agentic/issues/{id}/propose-tasks` は oce-svc の `runs.wait` を `timeout_s: 180` で呼びます。この呼び出しでは
+work-svc のクライアントが 200 s 待つので、クライアントが先にあきらめることはなくなりました。180 s たっても終わっていないランには
+`504 the agent is still starting or working: try again in a minute` を返します。ランは oce-svc で続きます。失敗したランには
+502 を返します。
+</Callout>
+
+## リトライ
+
+リトライが役立つのは、障害が短く、操作を繰り返しても安全なときだけです。DoubleA は選んだ数か所でリトライします。
+
+| リトライする側 | 試行回数 | 試行間の待ち | 最後の失敗の後 |
+|---|---|---|---|
+| work-svc のグラフ同期のプッシュ（`graph.ingest`） | 3 | 0.5 s、1 s、2 s（`0.5 · 2^attempt`。3 回目の失敗の後にも 2 s のスリープが入る） | 警告を出してバッチを破棄。context-svc のキャッチアップが `activity_log` から取り込む |
+| context-svc のキャッチアップループ | 30 s ごと、永久に | 30 s | ログに記録し、次の周期で再試行 |
+| 埋め込み（context-svc → OpenAI） | 5 | 1 s から倍々、最大 30 s、さらに 0〜25 % のランダムなジッター。`Retry-After` は 60 s まで尊重 | `EmbeddingError`。リトライするのは 408、409、429、500、502、503、504 と通信エラーだけ |
+| ブラウザのリアルタイムストリーム | 永久に | 1 s から倍々で 30 s まで、`ready` 後は 1 s に戻る。**ジッターなし** | 試行を続け、サイドバーにオフラインと表示 |
+| ブラウザのクエリ（TanStack） | リトライ 1 回 | ライブラリのデフォルト | エラーを表示。ミューテーションはリトライしない |
+| 空きスロットがない oce-svc のワーカー | スロットが空くまで | ランはキューの末尾に戻り、ワーカーは 0.5 s スリープ | – |
+| ループ中の oce-svc ワーカーのクラッシュ | 永久に | 1 s | ワーカーは決して終了しない |
+| oce-svc 起動時のデータベース確認 | 30 | 2 s | 「database not reachable」で起動失敗 |
+| oce-svc のランのストリーム（`EventSource` のヒント） | クライアント側 | `retry: 2000`（2 s） | クライアントは `Last-Event-ID` で再開 |
+
+リトライ**しない**呼び出し: work-svc から oce-svc や context-svc への、ユーザー向けのすべての呼び出し。1 回試して、`502` か `503` を返します。
+
+### グラフ同期の 1 バッチの最悪ケース
+
+$$
+t_\text{drop} \le n \cdot t_\text{call} + \sum_{k=0}^{n-1} 0.5 \cdot 2^{k}
+= 3 \cdot 30 + (0.5 + 1 + 2) = 93.5\ \text{s}
+$$
+
+ここで:
+- $t_\text{drop}$ は、最初の試行からバッチが破棄されるまでの最長時間です。
+- $n = 3$ は試行回数です。
+- $t_\text{call} = 30\ \text{s}$ は work-svc → context-svc のクライアントのタイムアウトです。
+- $0.5 \cdot 2^{k}$ は失敗 $k$ の後のスリープです（0.5 s、1 s、2 s）。
+
+破棄しても安全なのは、データが失われないからです。イベントは `activity_log` に残っており、context-svc は復帰後 30 s 以内にそれを取り込みます。
+
+### 埋め込みのバックオフ
+
+$$
+d_k = \min\left(\max(2^{k}, r),\ 30\right) \cdot (1 + u_k), \qquad u_k \sim U[0,\ 0.25]
+$$
+
+ここで:
+- $d_k$ は失敗した試行 $k$ の後の待ち時間です（試行は 5 回なので、待ちは 4 回だけです）。
+- $2^{k}$ は秒単位の基本の待ち時間です（1、2、4、8）。
+- $r$ はプロバイダーの `Retry-After`（秒）で、上限は 60（なければ 0）です。基本の待ち時間を引き上げます。
+- $u_k$ は 0 から 0.25 のランダムなジッターで、多数のワーカーが同じ瞬間にリトライしないようにします。
+
+`Retry-After` がなければ 4 回の待ちの合計は 15 s で、ジッターが最大でも 18.75 s です。
+
+### リトライの流れ
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as ユーザーのリクエスト
+  participant W as work-svc events.commit
+  participant Q as context-sync ワーカー
+  participant C as context-svc
+  participant L as work-svc sync.events
+  U->>W: PATCH issue
+  W->>W: activity_log の行 42 を挿入、コミット
+  W->>Q: エンベロープ 42 をプッシュ
+  W-->>U: 200 と更新後の Issue
+  Q->>Q: 最大 200 ms 待ち、最大 200 件でバッチ化
+  Q-xC: graph.ingest 失敗
+  Q->>Q: 0.5 s スリープ
+  Q-xC: graph.ingest 失敗
+  Q->>Q: 1 s スリープ
+  Q-xC: graph.ingest 失敗
+  Q->>Q: 2 s スリープ、バッチを破棄、警告をログ
+  Note over C: context-svc が復帰
+  C->>L: 30 s ごとのキャッチアップ、前回以降
+  L-->>C: activity_log からイベント 42 以降
+  C->>C: 順に適用し、ウォーターマークを 42 に進める
+```
+
+## 冪等性
+
+2 回実行しても 1 回実行したときと同じ状態になる操作を、冪等と呼びます。これがあるからリトライが安全になります。
+
+| 操作 | 冪等か | 理由 |
+|---|---|---|
+| Issue、タスク、プロジェクトなどへの `PATCH` | 最終的な行は同じ: **はい**。ログは同じ: いいえ。 | ボディには変更したフィールドだけが入り（`exclude_unset`）、レスポンスはオブジェクト全体です。繰り返すと同じ値をもう一度書きますが、`activity_log` の行とイベントがもう 1 つ増えます。通知は実際に変化があったとき（ステータスが異なる、担当者が変わる）だけ発火するので、繰り返しても二重に通知しません。バージョンチェックはなく、最後の書き手が勝ちます。 |
+| `POST` による作成（Issue、コメント、タスク） | **いいえ** | 冪等キーがありません。タイムアウト後にリトライするクライアントは重複を作ることがあります。ブラウザはミューテーションをリトライしません。 |
+| `graph.ingest` | **はい、`sync_id` ごとに** | ウォーターマーク `(:DxSync {id:'work-svc'})` は増える方向にしか動きません。`fresh()` はそれ以下の id とバッチ内の重複を捨てます。欠落の後から始まるバッチはキャッチアップに回します。アクティビティのエッジは `MERGE … {sync_id}` で書きます。スナップショットの行（`sync_id` 0）は id による upsert です。 |
+| リアルタイムフレーム | **はい** | サーバーは、`sync_id` が最後に送ったものより大きくないライブ `sync` フレームを捨てます。クライアントは `since=<last sync_id>` で再開します。 |
+| `runs.start` | **二重実行なし** | ランの id は work-svc が発行します。同じ id での 2 回目の開始は `-32009 run id already used` で失敗します。 |
+| oce-svc へのエンキュー | **はい** | `RPUSH oce:queue` の前に `SADD oce:queued` を行うので、ランの id がキューに入るのは 1 回だけです。ワーカーは、ステータスがもう `queued` でないランをスキップします。 |
+| ランのイベントストリーム | **はい** | 各イベントにはランごとの `seq` があります。`Last-Event-ID` か `?since=` で再接続すると、それより新しいものだけを受け取ります。 |
+| ログアウト / 失効 | **はい** | `SET revoked:<jti> EX …` を 2 回実行しても 1 回と同じです。 |
+
+<Callout type="warn" title="要注意: コミット順は id 順ではない（コードからの推測）">
+`sync_id` は、コミットの前、`activity_log` の行をフラッシュした時点で採番されます。同時に走る 2 つの書き込みは、逆の順序で
+コミットすることがあります（id 11 が先、その後 id 10）。ライブストリームは、最後に送ったものより小さい id のフレームを捨てます。
+また、context-svc のウォーターマークは、10 がコミットする前に 10 を越えることがあります。この時間幅はミリ秒単位で、全体の再取得か
+グラフの再構築で修復されますが、現在は対処されていません。計画中のアウトボックスのリレー（R50）もこれを扱う必要があります。
+</Callout>
+
+## バックプレッシャー
+
+バックプレッシャーとは、処理できる速さより速く仕事が来たときに、メモリを使い果たすのではなく、制御された形で押し返すか負荷を捨てることです。
+
+| 場所 | 制限 | 制限に達したときの動作 |
+|---|---|---|
+| グラフ同期のキュー（work-svc のプロセスごと） | 10 000 イベント | 最も古いイベントを破棄。キャッチアップが復元する |
+| グラフ同期のバッチ | 200 イベントまたは 200 ms | バッチごとに `graph.ingest` を 1 回呼ぶ |
+| `sync.events`、`sync.export` | 1 回の呼び出しで最大 1 000（context-svc は 500 を要求） | 呼び出し側がページングする |
+| リアルタイムのキャッチアップ | 1 000 イベントの欠落 | `{"type":"reset"}`: クライアントはワークスペースのすべてのクエリを無効化して再取得する |
+| リアルタイムのキャッチアップフレーム | `data: null` | クライアントは部分更新せず、該当するクエリを無効化する |
+| エージェントのラン | ワークスペースあたり 4、エージェントごとにハーネスの `max_concurrent`、oce-svc のインスタンスあたり 5 ワーカー | ランは `oce:queue` で待つ |
+| ランあたりのツール呼び出し | ハーネスの `max_tool_calls`（シードでは 20 / 30 / 60） | ツールが `tool call limit reached` と応答する |
+| Redis 内のランのイベントストリーム | ランあたり約 20 000 エントリ、終了後 7 日間保持 | 古いエントリは Postgres から読む（ライブ専用の差分は含まない） |
+| リスト | Issue 5 000、通知 200、エージェントの `issues.list` 50、検索は context-svc に最大 50 件を要求 | リストを打ち切る |
+| アップロード | 20 MB | `413` |
+| エージェントのメッセージ本文 | 20 000 文字 | 本文を打ち切る |
+| レート制限（`429`） | 現在はなし | – |
+
+## 縮退運転: 部品が落ちたときにユーザーに見えるもの
+
+| 落ちているもの | 引き続き動くもの | 失敗するもの、その形 |
+|---|---|---|
+| **context-svc** | すべての作業データ: Issue、タスク、コメント、リアルタイム。書き込みがこれを待つことはありません。 | リポジトリ概要と依存関係 → `503 context-svc unavailable`、検索 → `503 search is unavailable`。グラフは遅れ、復帰すると（30 s ごとに）追いつきます。 |
+| **OpenAI の埋め込み** | 検索。ただしベクトルの経路なし（全文検索とグラフの経路は動きます）。 | 埋め込みの書き込みは 5 回リトライし、その後は次のスイープ（アイドル時は 120 s ごと）まで、そのワークスペースについて停止します。 |
+| **oce-svc** | エージェント系以外のすべて。 | エージェント系ルート → `503 oce-svc unreachable`。コードが -32000 未満の oce-svc のエラー → `502`。ランのストリームは `event: error` で「oce-svc unreachable; reconnect to resume」を送ります。エージェントの無効化は引き続きできます。work-svc がコミットし、oce-svc が復帰したときに reconcile が oce-svc 側でも無効化します。 |
+| **ラン中の oce-svc のクラッシュ** | キューにあるラン: 次の起動時に再びキューに入ります。 | 実行中だったランは 30 s のリースを失い、次の起動時に `failed`（「oce-svc restarted during the run」）になり、ランのスロットも返されます。oce-svc は起動時と、その 40 s 後にもう一度確認します。すぐに再起動した場合、古いリースがまだ残っているためです。 |
+| **Redis** | ログインが必要なものは何も動きません。 | トークンミドルウェアの `EXISTS revoked:<jti>` は保護されていないので、認証済みのリクエストはすべて 500 で失敗します。リアルタイムのストリームは終了し、ブラウザは再接続を続けます。publish のエラーだけは捕捉してログに記録します（「realtime is best effort」）。oce-svc ではキュー、スロット、リース、イベント、ランのトークンがすべて Redis にあるので、ランを開始もストリームもできません。 |
+| **Neo4j** | work-svc は上記のとおり。context-svc は `/healthz` とインデックスワーカーだけで起動します。 | `graph.ingest` が失敗し、work-svc は 3 回試した後でバッチを破棄し、後でキャッチアップが修復します。 |
+| **Postgres** | work-svc では何も動きません。信頼できる唯一の情報源だからです。 | リクエストが失敗します。 |
+
+<Callout type="info" title="現在、Redis は必須の依存先">
+設計ではリアルタイムを「ベストエフォート」としていますが、認証のせいで Redis はすべての呼び出しに必須になっています。99.9 % の目標を
+現実的にする前に、Redis にフェイルオーバー付きのレプリカを用意するか、失効チェックに Redis が応答しないときの明示的なルールを設ける必要があります。
+[信頼性の目標](/ja/docs/reliability) を参照してください。
+</Callout>
+
+## トランザクショナルアウトボックス <Status value="planned" />
+
+R50 の要件: すべての書き込みは同じトランザクション内にイベントを保存し、リレーがそれを publish する（通知、リアルタイム、
+context-svc の同期）。こうすれば Redis やコンシューマーが落ちていても何も失われません。
+
+**現在** <Status value="built" />: エンティティの行とその `activity_log` の行は 1 つのトランザクションでコミットされます。その行が
+永続的な記録です。コミット後、work-svc は Redis に publish し、context-sync のキューにプッシュします。どちらもベストエフォートです。
+コミットから publish までの間にプロセスが死ぬと、開いているストリームは再接続するまでそのフレームを取りこぼします（キャッチアップは
+`activity_log` を読みます）。context-svc は自分で `activity_log` から追いつきます。通知の行は保存されますが、そのライブのプッシュは失われます。
+
+**ギャップ**（コードより）: 一部の書き込みは `events.commit` を通らずにコミットするので、`activity_log` の行も、リアルタイムフレームも、
+グラフのイベントも生みません。例: 添付ファイルのアップロード、ビュー、インボックスの操作（通知、お気に入り）、プラットフォーム管理者によるユーザー変更。
+`specs/api.md` には「every write appends one row to `activity_log`」とありますが、コードはまだそうなっていません。
+
+```mermaid
+flowchart LR
+  subgraph today["現在"]
+    T1["書き込み + activity_log<br/>1 トランザクション"] --> T2["PUBLISH ws:id<br/>ベストエフォート"]
+    T1 --> T3["インメモリのキュー<br/>context-svc へ"]
+  end
+  subgraph planned["計画中 R50"]
+    P1["書き込み + outbox の行<br/>1 トランザクション"] --> P2["リレーが outbox を読む"]
+    P2 --> P3["Redis リアルタイム"]
+    P2 --> P4["通知"]
+    P2 --> P5["context-svc graph.ingest"]
+    P2 --> P6["送信済みにする、エラー時はリトライ"]
+  end
+```
+
+context-svc はすでに、2 回届けるリレーに対応できています。`graph.ingest` は `sync_id` ごとに冪等だからです。
+
+<Cards>
+  <Card title="ボトルネックを避ける" href="/ja/docs/reliability/bottlenecks" description="負荷が最初に集中する場所と、その確認方法。" />
+  <Card title="キャパシティの計算" href="/ja/docs/reliability/capacity" description="前提を明示した、キューの大きさ、プール、ファンアウト。" />
+  <Card title="信頼性の目標" href="/ja/docs/reliability" description="SLI、99.9 % の目標、エラーバジェット。" />
+  <Card title="SLO の数学" href="/ja/docs/math/slo" description="各部品が 1 つずつでは 99.9 % に届かない理由。" />
+</Cards>

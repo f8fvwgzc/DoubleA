@@ -1,0 +1,186 @@
+---
+title: Run it locally
+description: From an empty machine to a running DoubleA, step by step, with every make target explained.
+status: built
+---
+
+<Sources>
+  <Src path="Makefile" />
+  <Src path=".env.example" />
+  <Src path="scripts/dev-env.sh" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="frontend/vite.config.ts" />
+  <Src path="pyproject.toml" />
+  <Src path="specs/local-dev.md" />
+</Sources>
+
+This page answers "how do I run DoubleA on my machine?". Dev runs **locally, not on Kubernetes**: the four
+data stores run in Docker Compose, and every service runs on the host with `uv` (Python) or `npm` (frontend).
+Follow the steps in order; each one is a single `make` target.
+
+You need Docker, `uv`, Node and npm. Ask before installing anything globally.
+
+```mermaid
+flowchart TD
+  E["make env<br/>.env from .env.example"] --> I["make infra-up<br/>Postgres, Redis, Neo4j, MinIO"]
+  I --> S["make setup<br/>Python 3.15 + one .venv + npm install"]
+  S --> M["make migrate<br/>schema work"]
+  M --> SD["make seed<br/>dev users + demo workspace"]
+  SD --> RUN["make work · make context · make oce · make frontend<br/>one terminal each"]
+  RUN --> D["make docs<br/>this site on :4000"]
+```
+
+<Steps>
+<Step>
+
+### Make the `.env` file
+
+`make env` runs <Src path="scripts/dev-env.sh" />. It copies `.env.example` to a git-ignored `.env` at the repo
+root and fills random dev values for `PG_PASSWORD`, `NEO4J_PASSWORD`, `MINIO_SECRET_KEY`, `JWT_SECRET`,
+`SEED_PASSWORD` and `OCE_PG_PASSWORD`. If `.env` already exists it is kept; only a missing `OCE_PG_PASSWORD` is
+appended. Most targets run `make env` for you.
+
+The variable groups in `.env.example` (names only):
+
+| Group | Names |
+|---|---|
+| Flag | `NON_AGENTIC` |
+| Infra | `PG_USER`, `PG_PASSWORD`, `PG_DB`, `PG_PORT`, `REDIS_PORT`, `NEO4J_PASSWORD`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_PORT`, `MINIO_CONSOLE_PORT` |
+| work-svc | `JWT_SECRET`, `AUTH_PROVIDERS`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `ENTRA_REDIRECT_BASE`, `INGRESS_PORT`, `PUBLIC_URL`, `CONTEXT_SVC_URL`, `OCE_SVC_URL` |
+| Seed users | `SEED_PASSWORD`, `SEED_DUAL_EMAIL`, `SEED_OWNER_EMAIL`, `SEED_MEMBER_EMAIL`, `SEED_GUEST_EMAIL` |
+| Agents | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODELS`, `OCE_PG_USER`, `OCE_PG_PASSWORD`, `CODEX_VERSION`, `SANDBOX_IMAGE`, `OCE_RUNS_DIR`, `OCE_MCP_URL` |
+| GitHub App fallback | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_API_URL` |
+| Secrets | `SECRETS_KEY` |
+| context-svc | `WORK_SVC_URL`, `REPO_LOCAL_ROOTS`, `REPO_CACHE_DIR`, `CODE_BUCKET`, `EMBEDDINGS_PROVIDER` |
+| Internal RPC | `SERVICE_RPC_TOKEN` |
+
+<Callout type="info" title="SECRETS_KEY is not generated">
+`dev-env.sh` does not fill `SECRETS_KEY`. Without it, saving anything in Organization settings returns `503`.
+The comment above it in `.env.example` shows how to make a Fernet key. See [Integrations](/en/docs/config/integrations).
+</Callout>
+
+</Step>
+<Step>
+
+### Start the infra
+
+`make infra-up` runs `docker compose --env-file .env -f infra/local/compose.yaml up -d`.
+
+| Container | Image | Host port | Volume |
+|---|---|---|---|
+| `doublea-postgres` | `pgvector/pgvector:pg18` | 5442 | `doublea_pg` |
+| `doublea-redis` | `redis:8-alpine` (append-only file on) | 6389 | `doublea_redis` |
+| `doublea-neo4j` | `neo4j:2026-community` | 7484 HTTP, 7697 Bolt | `doublea_neo4j` |
+| `doublea-minio` | `cgr.dev/chainguard/minio:latest` | 9100 API, 9101 console | `doublea_minio` |
+| `doublea-ingress` | `nginx:1.30.9-alpine`, local ingress (R41) | 8080 (`INGRESS_PORT`) | none |
+
+Ports bind to `127.0.0.1` only. `make infra-ps` shows them. `make infra-down` **stops** them and keeps the
+volumes.
+
+<Callout type="error" title="Never delete the volumes">
+Never run `docker compose down -v` and never remove a `doublea_*` volume: they hold your dev data.
+</Callout>
+
+</Step>
+<Step>
+
+### Install Python and the packages
+
+`make setup` installs Python `3.15.2` into `.tools/python` inside the repo (`UV_PYTHON_INSTALL_DIR`), runs
+`uv sync --all-packages` to make **one** `.venv` for all services and `libs/common`, and runs `npm install` in
+`frontend/`.
+
+<Callout type="warn" title="Spec and code differ">
+`specs/local-dev.md` says each Python service has its own `.venv` and reads the `.env` in its own folder. The
+code has one uv workspace with one `.venv` (<Src path="pyproject.toml" />), and every service reads the
+**repo-root** `.env` through `uv run --env-file ../../.env`.
+</Callout>
+
+</Step>
+<Step>
+
+### Create the tables and the dev users
+
+- `make migrate`: `alembic upgrade head` in work-svc. It creates schema `work` and the `vector` extension.
+- `make seed`: dev users and a demo workspace. Safe to run twice. The emails and the shared dev password are
+  the `SEED_*` lines of your `.env`. One user is both platform admin and workspace admin, so login shows the
+  role picker.
+
+</Step>
+<Step>
+
+### Run the services
+
+One terminal each:
+
+| Command | Port | What it runs |
+|---|---|---|
+| `make work` | 8100 | `uvicorn --reload`, `--timeout-graceful-shutdown 2` so open SSE streams do not block a reload |
+| `make context` | 8101 | context-svc with `--reload` |
+| `make oce` | 8102 | oce-svc with `--reload`; idle while `NON_AGENTIC=TRUE` |
+| `make frontend` | 5173 | `npm run dev` (Vite) |
+
+Open `http://localhost:5173`. Vite forwards every `/api` path, WebSocket included, to `API_URL`
+(default `http://127.0.0.1:8100`). work-svc has no CORS middleware, so always use the proxy.
+
+</Step>
+<Step>
+
+### Optional: agents
+
+Agents stay off until you turn them on. In order:
+
+1. `make oce-db oce-migrate`: role and schema `oce`, then oce-svc's Alembic head.
+2. `make sandbox-image`: builds the Codex sandbox image once (large). Codex comes from npm
+   `@openai/codex@$CODEX_VERSION`.
+3. `make agentic-on`, then restart `make work` and `make oce`.
+4. Save an OpenAI key in Organization settings (or set `OPENAI_API_KEY` in `.env` as a dev fallback).
+
+Chat and plan runs go to OpenClaw Enterprise (R88): start it with `make oce-up`, which also writes `OCC_URL` and
+`OCC_API_KEY` to `.env` ([OpenClaw Enterprise](/en/docs/config/oce)). Codex code runs are unchanged. Details: [Feature flags](/en/docs/config/flags).
+
+</Step>
+<Step>
+
+### Optional: this docs site
+
+`make docs` runs the site on `http://localhost:4000` (pnpm, Node 22.18 or newer; nvm's Node is used when
+installed). `make docs-build` writes a static site to `docs-site/out`.
+
+</Step>
+</Steps>
+
+## Every make target
+
+| Target | What it does |
+|---|---|
+| `env` | Make `.env` from `.env.example` once (random dev passwords) |
+| `infra-up` | Start Postgres, Redis, Neo4j, MinIO and the local ingress in Docker Compose |
+| `infra-down` | Stop the infra containers; volumes are kept |
+| `infra-ps` | List the infra containers |
+| `setup` | Python 3.15.2 + `uv sync --all-packages` + `npm install` in `frontend/` |
+| `migrate` | work-svc `alembic upgrade head` |
+| `migrate-new m="..."` | New work-svc Alembic revision (autogenerate); the only way to change the schema |
+| `seed` | Dev users + demo workspace (idempotent) |
+| `work` / `context` / `oce` | Run one service on 8100 / 8101 / 8102 with reload |
+| `frontend` | Vite dev server on 5173 |
+| `openapi` | Refresh the OpenAPI copy from work-svc and regenerate the frontend client |
+| `oce-db` | Create oce-svc's Postgres role and schema `oce` (idempotent) |
+| `oce-migrate` | oce-svc `alembic upgrade head` (runs `oce-db` first) |
+| `oce-migrate-new m="..."` | New oce-svc Alembic revision |
+| `sandbox-image` | Build the `doublea-sandbox` image for Codex runs (Codex from npm `@openai/codex`) |
+| `ingress-up` | Start only the local ingress (R41) on `INGRESS_PORT` |
+| `agentic-on` / `agentic-off` | Set `NON_AGENTIC=FALSE` / `TRUE` in `.env` |
+| `fmt` / `lint` | Black + Ruff + Prettier: fix / check |
+| `lines` | File-length rule: Python up to 500 lines, frontend `.ts`/`.tsx` up to 200 |
+| `test` | Unit tests of work-svc, context-svc and oce-svc |
+| `test-graph` | context-svc against the local Neo4j and Redis |
+| `check` | `lint` + `lines` + `test` + frontend typecheck |
+| `docs` / `docs-build` / `docs-check` | Docs site: dev server / static build / drift and link checks |
+
+<Cards>
+  <Card title="Feature flags" href="/en/docs/config/flags" description="NON_AGENTIC: what it turns off and how to switch it." />
+  <Card title="Integrations" href="/en/docs/config/integrations" description="GitHub App, OpenAI, SECRETS_KEY, SERVICE_RPC_TOKEN." />
+  <Card title="Services" href="/en/docs/overview/services" description="Ports, stacks and stores of every service." />
+  <Card title="Deploy on AKS" href="/en/docs/config/aks" description="What is planned for Kubernetes and Azure." />
+</Cards>

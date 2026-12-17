@@ -1,0 +1,118 @@
+---
+title: BM25
+description: Lucene の背後にあるテキスト関連度の数式で、DoubleA の 4 つの Neo4j 全文インデックスの基盤でもあります。
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/app/graph/schema.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+</Sources>
+
+このページでは、全文インデックスがある文書を別の文書よりクエリに合っていると判断する仕組みを説明します。
+DoubleA の全文検索レッグは Neo4j の全文インデックス上で動作します。このインデックスは Apache Lucene 上に構築されており、
+Lucene のデフォルトのスコアリングモデルは BM25 です。DoubleA 自身はモデルを設定せず、順位の並びだけを使います。そのため
+このページで扱うのはライブラリの挙動であり、DoubleA の設定ではありません。
+
+## 考え方をひとことで
+
+文書のスコアが高くなるのは、次の場合です。
+
+1. クエリの語を含んでいること。**珍しい** 語はありふれた語よりはるかに大きく効きます。
+2. それらを **より多く** 含んでいること。ただし、繰り返しが 1 回増えるごとの効果は前回より小さくなります。
+3. 文書が **短い** こと。タイトル中の 1 回のマッチは、長い説明文中の 1 回のマッチより多くを語ります。
+
+## 数式
+
+$$
+\mathrm{BM25}(D,Q)=\sum_{q\in Q}\mathrm{IDF}(q)\cdot\frac{f(q,D)\,(k_1+1)}{f(q,D)+k_1\left(1-b+b\,\frac{|D|}{\mathrm{avgdl}}\right)}
+$$
+
+$$
+\mathrm{IDF}(q)=\ln\left(1+\frac{N-n(q)+0.5}{n(q)+0.5}\right)
+$$
+
+各記号の意味は次のとおりです。
+
+- $Q$ はクエリ、$q$ はその語の 1 つ、$D$ は 1 つの文書です。
+- $f(q,D)$ は $D$ に $q$ が出現する回数です（単語頻度）。
+- $|D|$ は語数で数えた $D$ の長さ、$\mathrm{avgdl}$ はインデックス全体の平均の長さです。
+- $N$ はインデックス内の文書数、$n(q)$ はそのうち $q$ を含む文書の数です。
+- $k_1$ は **飽和** を制御します。繰り返しの追加がどれだけ早く効かなくなるかを決めます。
+- $b$ は **長さの正規化** を制御します。0 なら長さを無視し、1 なら完全に正規化します。
+
+実装によっては定数係数 $(k_1+1)$ を省きます。これはすべてのスコアに同じ数を掛けるだけなので、
+順序は変わりません。
+
+## Lucene のデフォルト値
+
+引数なしの `BM25Similarity` は $k_1 = 1.2$、$b = 0.75$ を使い、IDF を上記のとおりに計算します
+（`log(1 + (docCount - docFreq + 0.5)/(docFreq + 0.5))`）。出典は
+[Lucene javadoc](https://lucene.apache.org/core/9_12_0/core/org/apache/lucene/search/similarities/BM25Similarity.html) です。
+BM25 は
+[LUCENE-6789](https://issues.apache.org/jira/browse/LUCENE-6789)（Lucene 6.0）で Lucene のデフォルトの類似度になりました。
+[Neo4j の全文インデックスのドキュメント](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/full-text-indexes/)
+は、インデックスが Lucene で動作し「Lucene relevance score」を返すと述べていますが、数式の名前は挙げていません。
+
+## 飽和と長さを数値で見る
+
+$k_1 = 1.2$、$b = 0.75$ のとき、数式の単語頻度の部分（IDF を除く）は次のように振る舞います。
+
+| ケース | $f(q,D)$ | $\lvert D \rvert / \mathrm{avgdl}$ | TF 部分 |
+|---|---|---|---|
+| 1 回マッチ、平均の長さ | 1 | 1 | 1.000 |
+| 2 回マッチ | 2 | 1 | 1.375 |
+| 5 回マッチ | 5 | 1 | 1.774 |
+| 10 回マッチ | 10 | 1 | 1.964 |
+| 上限 | ∞ | 1 | 2.200 |
+| 1 回マッチ、半分の長さ | 1 | 0.5 | 1.257 |
+| 1 回マッチ、2 倍の長さ | 1 | 2 | 0.710 |
+
+10 回の繰り返しの価値は 1 回の 2 倍にも届きません。また、スコアが IDF の $k_1 + 1 = 2.2$ 倍を超えることはありません。
+
+## 計算例
+
+$N = 1000$ 件の Issue を持つインデックスを考えます。クエリは `login token` です。50 件の Issue が「login」を、10 件が「token」を含みます。
+
+$$
+\mathrm{IDF}(\text{login}) = \ln\left(1+\tfrac{950.5}{50.5}\right) = 2.9868
+\qquad
+\mathrm{IDF}(\text{token}) = \ln\left(1+\tfrac{990.5}{10.5}\right) = 4.5574
+$$
+
+$\mathrm{avgdl} = 20$ のとき、3 件の Issue は次のようになります。
+
+| Issue | 長さ | login | token | login 部分 | token 部分 | BM25 |
+|---|---|---|---|---|---|---|
+| A | 10 | 1 | 1 | 3.755 | 5.729 | **9.484** |
+| C | 20 | 1 | 2 | 2.987 | 6.266 | 9.253 |
+| B | 40 | 3 | 0 | 3.865 | — | 3.865 |
+
+A の長さ係数は $1 - 0.75 + 0.75 \cdot \frac{10}{20} = 0.625$ なので、login 部分は
+$2.9868 \cdot \frac{1 \cdot 2.2}{1 + 1.2 \cdot 0.625} = 3.755$ です。C は「token」を 2 回含みますが、A のほうが短いため
+A が C に勝ちます。B は「login」を 3 回含みますが、珍しい語を含まないため最下位になります。
+
+## DoubleA での実装
+
+- <Status value="built" /> 4 つの全文インデックスがあり、`graph.apply` が `indexes.fulltext` から作成します。
+  `dx_ft_work_text`、`dx_ft_code_text`、`dx_ft_chunk_text`、`dx_ft_knowledge_text` です。アナライザー
+  （`standard-no-stop-words`）を指定しているのは work インデックスだけです。他のインデックスには Neo4j のデフォルトが適用され、
+  Neo4j のドキュメントによればそれも同じ `standard-no-stop-words` です。<Src path="services/context-svc/app/graph/schema.py" />
+- <Status value="built" /> クエリテキストは語ごとにエスケープされ、最後の語は前方一致でもマッチします。
+  `login bug` は `login (bug OR bug*)` になります。語はスペースで連結され、Lucene のクラシックなクエリ構文では
+  デフォルトの演算子が OR です
+  （[QueryParserBase](https://lucene.apache.org/core/9_12_0/queryparser/org/apache/lucene/queryparser/classic/QueryParserBase.html)）。
+  そのため文書はいずれか 1 つの語を含んでいれば十分です。<Src path="services/context-svc/app/features/search.py" />
+- <Status value="built" /> **使うのは順序だけです。** 各レッグは Lucene の `score` を返しますが、統合では
+  各行の位置だけを読みます。[Reciprocal Rank Fusion](/ja/docs/math/rrf) を参照してください。
+- <Status value="built" /> 各レッグは `3 × limit` 行を取得し、その後でワークスペースで絞り込みます
+  （`WHERE n.ws = $ws`）。1 つのインデックスがすべてのワークスペースを保持するため、$N$、$n(q)$、$\mathrm{avgdl}$ は
+  すべてのワークスペースを対象に数えられます。また、他のワークスペースのヒットが取得行の一部を消費することがあります。
+- $k_1$ や $b$ を変更する DoubleA の設定はなく、それを求める計画項目もありません。上記の値は Lucene のものです。
+
+<Cards>
+  <Card title="Reciprocal Rank Fusion" href="/ja/docs/math/rrf" description="ランク付きリストを統合する仕組みです。" />
+  <Card title="検索" href="/ja/docs/knowledge/search" description="全文検索レッグを全体の流れの中で解説します。" />
+  <Card title="コサイン類似度" href="/ja/docs/math/cosine" description="BM25 と並ぶ、意味ベースのレッグです。" />
+</Cards>

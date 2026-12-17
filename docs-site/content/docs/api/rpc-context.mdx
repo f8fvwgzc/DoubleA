@@ -1,0 +1,1498 @@
+---
+title: context-svc JSON-RPC
+description: "Every JSON-RPC method of context-svc (:8101): graph sync, ontology, search, embeddings, repositories, code and agent context packs."
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/rpc.py" />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="services/context-svc/app/features/repos.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/app/embed/worker.py" />
+  <Src path="services/context-svc/app/utils/work.py" />
+  <Src path="services/context-svc/app/main.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="specs/context-svc.md" />
+</Sources>
+
+This page lists every JSON-RPC method of context-svc: who calls it, what it checks, and what it returns.
+context-svc listens on port 8101 and answers JSON-RPC 2.0 on `POST /rpc`. It is internal: the ingress never routes it.
+It has <Fact k="rpc.context-svc" /> methods today.
+
+## Who calls it
+
+```mermaid
+flowchart LR
+  subgraph callers [Callers]
+    W["<b>work-svc</b><br/>FastAPI · :8100"]
+    O["<b>oce-svc</b><br/>agent runtime · :8102"]
+    A["Operator<br/>curl or scripts"]
+  end
+  C["<b>context-svc</b><br/>POST /rpc · :8101"]
+  N[("Neo4j<br/>graph + vectors")]
+  M[("MinIO<br/>file blobs")]
+  W -->|"graph.ingest after each commit"| C
+  W -->|"search.query, repo.overview, code.deps"| C
+  O -->|"context.issue with agent_id"| C
+  A -->|"graph.rebuild, graph.apply, embeddings.backfill"| C
+  C -->|"authz.check, sync.events, secrets.*"| W
+  C --> N
+  C --> M
+```
+
+1. **work-svc** pushes every committed change with `graph.ingest`, in batches of up to 200 events or 200 ms.
+   Its search route `GET /api/v1/workspaces/{ws}/search` calls `search.query` and drops each hit the user may not see (Cedar).
+   Its repository pages call `repo.overview` and `code.deps`.
+2. **oce-svc** fetches a context pack with `context.issue`: prompt layer 6 and the `context_issue` tool. It sends `agent_id`.
+3. **Operators** call the admin methods by hand: `graph.rebuild`, `graph.plan`, `graph.apply`, `embeddings.backfill`. No code calls them today.
+
+context-svc calls work-svc back: `sync.events`, `sync.head` and `sync.export` for catch-up and rebuild, `authz.check` for agents,
+`secrets.openai_key` and `secrets.github_token` for embeddings and GitHub, `repositories.status` for indexing progress.
+
+## Calling it
+
+- Send one JSON-RPC 2.0 object, or an array for a batch. `GET /rpc/methods` returns the sorted method names.
+- When `SERVICE_RPC_TOKEN` is set, send it in the `x-service-token` header. A missing or wrong token gets
+  `-32003 "service token required"` with `"id": null`, for the whole request.
+- `params` must be an object. Its keys become keyword arguments of the handler.
+  An unknown key gives `-32602 "Unknown params: [...]"`. A missing required key gives `-32603` with the Python error text.
+- Types are not checked by the RPC layer. Send the types shown in the param tables.
+- A call without `id` is a notification: it runs, and there is no reply.
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "graph.status", "params": {}}
+```
+
+In the examples below, `0193…` stands for a full UUID v7 from work-svc. File ids are `<repository id>:f:<path>`,
+and definition ids are `<file id>#<qualified name>`.
+
+## Agent calls and Cedar
+
+Methods that read work or code take an optional `agent_id`. The check runs before anything is read.
+
+<Steps>
+<Step>
+
+### Without an agent
+
+No `agent_id`: the call runs. work-svc already checked the person, so context-svc does not check again.
+
+</Step>
+<Step>
+
+### NON_AGENTIC is on
+
+With `agent_id` and `NON_AGENTIC=TRUE`: refused with `-32003 "agents are turned off (NON_AGENTIC)"`.
+
+</Step>
+<Step>
+
+### Cedar decides
+
+context-svc calls work-svc `authz.check` with `agent_id`, action `tool.context_read` (yaml `agents.cedar_action`),
+resource type `Workspace` and the workspace id. A deny gives `-32003 "Cedar denies tool.context_read on this workspace"`.
+The answer is cached for 30 s (`agents.decision_cache_s`). If work-svc does not answer, that counts as a deny.
+
+</Step>
+</Steps>
+
+The check applies to `context.issue`, `context.propose`, `context.search`, `context.neighbors`, `code.symbol`, `code.callers`, `code.callees`, `code.affected`,
+`code.file`, `code.deps` and `repo.overview`. The other methods have no agent check: only services call them.
+
+## Error codes
+
+| Code | Meaning | When |
+|---|---|---|
+| `-32700` | Parse error | The body is not JSON. |
+| `-32600` | Invalid Request | No `"jsonrpc": "2.0"` or no `method`. |
+| `-32601` | Method not found | Unknown method name. |
+| `-32602` | Invalid params | Unknown param, `repos.index` without its keys, `ontology.render` with an unknown type, `context.search` / `context.neighbors` with an unknown label. |
+| `-32603` | Internal error | Any other exception: Neo4j down, a missing required param, `graph.neighbors` with an unknown label. |
+| `-32003` | Forbidden | Service token, NON_AGENTIC, or Cedar deny for an agent. |
+| `-32004` | Not found | Issue, repository, project, file, node (`context.neighbors`) or stored query not found in the workspace. |
+
+## All methods
+
+<RpcTable service="context-svc" />
+
+## Graph
+
+<Status value="built" /> Keeps Neo4j in step with Postgres, and the graph schema in step with the ontology.
+
+### `graph.ingest`
+
+Applies a batch of work-svc change events to the graph.
+
+- **Caller:** work-svc (`app/utils/context_sync.py`), after each Postgres commit.
+- **Auth:** service token only.
+- Events apply once each, in `sync_id` order. An event with `sync_id` at or below the stored position (`DxSync`) is skipped.
+- If the batch starts after a gap, nothing is applied. The result is `{"events": 0, "deferred": n, "gap": [from, to]}`
+  and a catch-up pulls the missing events from work-svc `sync.events`, in order.
+- An event that does not fit the ontology is not an RPC error. It goes into `errors`, and the other events still apply.
+- `counters` holds the non-zero Neo4j write counters of the batch.
+
+<RpcParams service="context-svc" method="graph.ingest" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "graph.ingest",
+  "params": {
+    "events": [
+      {
+        "sync_id": 45,
+        "ws": "0193…e01",
+        "actor": "0193…f03",
+        "at": "2026-12-17T09:12:04.512000+00:00",
+        "entity": "issue",
+        "id": "0193…c42",
+        "action": "updated",
+        "changes": {"status": "InProgress"},
+        "data": {
+          "id": "0193…c42",
+          "team_id": "0193…d11",
+          "identifier": "ENG-5",
+          "number": 5,
+          "title": "SSE stream drops behind the Vite proxy",
+          "status": "InProgress",
+          "priority": 2
+        }
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "events": 1,
+    "skipped": 0,
+    "ops": 14,
+    "counters": {"nodes_created": 1, "relationships_created": 5, "properties_set": 31},
+    "errors": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j fails. Bad events are listed in `errors` as `{sync_id, entity, error}`.
+
+### `graph.rebuild`
+
+Rebuilds the work graph from Postgres, then catches up.
+
+- **Caller:** an operator. No code calls it.
+- **Auth:** service token only.
+- It asks work-svc `sync.head`, then pages `sync.export` for each kind in `sync.backfill_order`
+  (17 kinds, `workspace` first, `repository` last), applies the rows, sets the position to the head and runs a catch-up.
+- `wait: false` (default) starts it in the background and returns `{"started": true}`. It returns `false` when a rebuild is already running.
+- `wait: true` runs it in the request and returns the counts per kind. `workspace_id` limits the export to one workspace.
+
+<RpcParams service="context-svc" method="graph.rebuild" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "graph.rebuild",
+  "params": {"workspace_id": "0193…e01", "wait": true}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "exported": {"workspace": 1, "team": 3, "project": 3, "issue": 12, "task": 9, "comment": 5, "repository": 1},
+    "head": 44,
+    "caught_up": 0
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** with `wait: true`, `-32603` when work-svc or Neo4j fails. In the background, errors are only logged.
+
+### `graph.status`
+
+The sync position, the rebuild state and how many events were refused since start.
+
+- **Caller:** an operator.
+- `rebuild` is `running`, `done` or `never` (since this process started). `refused_events` counts events that went into `errors`.
+
+<RpcParams service="context-svc" method="graph.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 3, "method": "graph.status", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {"last_sync_id": 44, "rebuild": "never", "refused_events": 0}
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j is down.
+
+### `graph.plan`
+
+Compares the declared schema with Neo4j. Read only.
+
+- **Caller:** an operator, and `graph.apply`.
+- The declared schema comes from the ontology and `context-graph.yaml`: constraints and range, text, relationship,
+  full-text and vector indexes, all named `dx_*`.
+- `create`: missing items with their Cypher. `rebuild`: vector indexes whose settings drifted. `stale`: `dx_*` items no longer declared.
+
+<RpcParams service="context-svc" method="graph.plan" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 4, "method": "graph.plan", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "declared": 327,
+    "by_kind": {"constraint": 50, "range": 144, "text": 39, "rel_range": 86, "fulltext": 4, "vector": 4},
+    "create": [
+      {
+        "name": "dx_vec_task",
+        "kind": "vector",
+        "cypher": "CREATE VECTOR INDEX dx_vec_task IF NOT EXISTS FOR (n:Task) ON (n.embedding) WITH [n.ws] OPTIONS {indexConfig: {…}}"
+      }
+    ],
+    "rebuild": [],
+    "stale": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j is down.
+
+### `graph.apply`
+
+Brings Neo4j to the declared schema.
+
+- **Caller:** context-svc itself at startup (`prune: false`), and operators.
+- It drops and recreates drifted vector indexes (`rebuilt`), creates missing items with `IF NOT EXISTS`,
+  and drops stale `dx_*` items only when `prune` is `true`. Then it waits up to 300 s for the new indexes.
+
+<RpcParams service="context-svc" method="graph.apply" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 5, "method": "graph.apply", "params": {"prune": false}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": {
+    "declared": 327,
+    "created": 1,
+    "rebuilt": [],
+    "dropped": [],
+    "by_kind": {"constraint": 50, "range": 144, "text": 39, "rel_range": 86, "fulltext": 4, "vector": 4}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when a statement fails or Neo4j is down.
+
+### `graph.stats`
+
+Counts nodes per label and edges per type, for the whole graph or one workspace.
+
+- **Caller:** an operator.
+- With `workspace_id`, only nodes whose `ws` matches count, and edges whose start node matches.
+- `edge_types_used` is how many edge types exist in the data. `edge_types_declared` is how many the ontology declares.
+
+<RpcParams service="context-svc" method="graph.stats" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 6, "method": "graph.stats", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": {
+    "nodes": {"Activity": 44, "Chunk": 744, "File": 321, "Function": 1015, "Issue": 12, "Task": 9},
+    "edges": {"ASSIGNED_TO": 9, "CALLS": 5442, "CHUNK_OF_FILE": 744, "COMMENT_ON": 5},
+    "edge_types_used": 96,
+    "edge_types_declared": 225
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j is down.
+
+### `graph.neighbors`
+
+The nodes linked to one node, in both directions.
+
+- **Caller:** none in the code today.
+- `label` must be an ontology node type, so only known labels reach Cypher.
+- Neighbours in the same workspace and neighbours without `ws` are returned. `limit` is capped at 500.
+- `out` is `true` when the edge starts at the given node. `node` always has the same six keys; missing ones are `null`.
+
+<RpcParams service="context-svc" method="graph.neighbors" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "graph.neighbors",
+  "params": {"label": "Issue", "id": "0193…c42", "workspace_id": "0193…e01", "limit": 2}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": [
+    {
+      "rel": "ISSUE_OF",
+      "out": true,
+      "label": "Team",
+      "node": {"id": "0193…d11", "name": "Engineering", "title": null, "identifier": null, "path": null, "qualified_name": null}
+    },
+    {
+      "rel": "CHANGED_STATUS",
+      "out": false,
+      "label": "User",
+      "node": {"id": "0193…f03", "name": "Ada Admin", "title": null, "identifier": null, "path": null, "qualified_name": null}
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** an unknown label gives `-32603 "unknown node type 'X' [check: node_type]"`.
+
+### `graph.query`
+
+Runs a stored, read-only Cypher query from `graph/queries/<name>.cypher`, with `ws` always bound to `workspace_id`.
+
+<Status value="planned" /> The method exists, but `graph/queries/` holds no queries yet. So every call returns `-32004` today.
+
+- **Caller:** none.
+
+<RpcParams service="context-svc" method="graph.query" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "graph.query",
+  "params": {"name": "open_issues", "workspace_id": "0193…e01"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "error": {"code": -32004, "message": "no stored query 'open_issues'", "data": {"available": []}}
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32004` with `data.available` (the stored query names) when the name is unknown.
+
+## Ontology
+
+<Status value="built" /> The graph schema as data and as text. Read from the `.pg` files at startup; no Neo4j call.
+
+### `ontology.describe`
+
+Counts of node and edge types, per graph, and the full edge list.
+
+- **Caller:** none in the code today. Meant for agents and tools that need the schema.
+- `graphs` splits the types into `work`, `code` and `knowledge`. `edges_per_node` counts the edge types touching each node type.
+- `queries` lists the stored query names (empty today).
+
+<RpcParams service="context-svc" method="ontology.describe" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 9, "method": "ontology.describe", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "result": {
+    "node_types": 45,
+    "edge_types": 225,
+    "graphs": {
+      "work": {"nodes": 14, "edges": 100},
+      "code": {"nodes": 24, "edges": 81},
+      "knowledge": {"nodes": 7, "edges": 44}
+    },
+    "edges_per_node": {"Workspace": 18, "User": 62, "Team": 15},
+    "edges": [
+      {"name": "TeamOf", "rel": "TEAM_OF", "from": "Team", "to": "Workspace", "feed": "via", "graph": "work"},
+      {"name": "IssueOf", "rel": "ISSUE_OF", "from": "Issue", "to": "Team", "feed": "via", "graph": "work"}
+    ],
+    "queries": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+<Callout type="warn" title="Edge count: spec and code differ">
+`specs/context-svc.md` says 224 edge types. The ontology files declare 225 today (81 in the code graph).
+</Callout>
+
+### `ontology.render`
+
+The schema as compact text for a prompt: one `node` line per type, then one line per edge.
+
+- **Caller:** none in the code today. Meant for agents.
+- With `types`, only those node types and the edges that touch them.
+
+<RpcParams service="context-svc" method="ontology.render" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 10, "method": "ontology.render", "params": {"types": ["Team"]}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": {
+    "schema": "node Team {id: String, ws: String, key: String, name: String, description: String?, color: String?, estimate_type: String?}\n(Team)-[:TEAM_OF]->(Workspace)  feed=via\n(User)-[:MEMBER_OF_TEAM]->(Team)  feed=link\n(Issue)-[:ISSUE_OF]->(Team)  feed=via"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** an unknown type gives `-32602 "unknown node type 'X' [check: node_type]"`.
+
+## Search
+
+<Status value="built" /> The vector leg is in the code but has only run against a fake provider. How ranking works: [Search](/en/docs/knowledge/search).
+
+### `search.query`
+
+Hybrid search over one workspace: work items, code and knowledge.
+
+- **Caller:** work-svc `GET /api/v1/workspaces/{ws}/search`. work-svc checks `workspace.read`, asks for twice the page size (at most 50),
+  then keeps only hits the user may see. `context.propose` uses the same search inside context-svc.
+- **Auth:** service token only. There is no per-hit check here: the caller must filter.
+- Legs: full-text `work`, `code` and `knowledge`, file `chunk` hits, `vector` (only when the workspace has embeddings on) and `graph`
+  (items linked to several hits). They are fused with group-normalised RRF (k = 60), then the top 100 are reranked:
+  semantic similarity when a query vector exists, a penalty for Done and Canceled work, and same-file diversity (MMR).
+- `kinds` keeps only hits of those labels. `legs` in the result is the row count per leg. A blank `q` returns no items.
+
+<RpcParams service="context-svc" method="search.query" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "search.query",
+  "params": {"workspace_id": "0193…e01", "q": "sse stream proxy", "limit": 2}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "result": {
+    "q": "sse stream proxy",
+    "items": [
+      {
+        "kind": "Issue",
+        "id": "0193…c42",
+        "identifier": "ENG-5",
+        "title": "ENG-5 SSE stream drops behind the Vite proxy",
+        "status": "Done",
+        "score": 0.9,
+        "legs": ["work"]
+      },
+      {
+        "kind": "File",
+        "id": "0193…b07:f:specs/architecture.md",
+        "repo": "0193…b07",
+        "path": "specs/architecture.md",
+        "name": "architecture.md",
+        "title": "architecture.md",
+        "score": 0.52446,
+        "legs": ["chunk"],
+        "snippet": "# Architecture\n\nbrowser (frontend :5173, IndexedDB cache)\n   │  /api/*  (Vite proxy in dev; …)",
+        "line": 1
+      }
+    ],
+    "legs": {"work": 1, "code": 8, "knowledge": 0, "chunk": 12, "graph": 4}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j is down. A failing query embedding is not an error: the search runs without the vector leg.
+
+## Embeddings
+
+<Status value="in-progress" /> Built and tested with a fake provider. A real run needs a workspace OpenAI key and `NON_AGENTIC=FALSE`; it has not been done yet.
+
+Embeddings are off when `EMBEDDINGS_PROVIDER=none`, when NON_AGENTIC is on, or when the workspace has no OpenAI key.
+Targets: issues and tasks (title and description), comments (body), code chunks (path and text). More: [Vectors](/en/docs/knowledge/vectors).
+
+### `embeddings.status`
+
+Whether embeddings are on for a workspace, why, with which model, and how many nodes are done.
+
+- **Caller:** an operator.
+- `reason` is a short text: `on`, `NON_AGENTIC is on`, `embeddings.provider is none`, `no OpenAI key (Organization settings)`,
+  `not checked yet`, or a work-svc or key error.
+- `counts` has one entry per target label. `error` and `last_run` come from this process only.
+
+<RpcParams service="context-svc" method="embeddings.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 12, "method": "embeddings.status", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "result": {
+    "on": false,
+    "reason": "NON_AGENTIC is on",
+    "model": "text-embedding-3-small@1536",
+    "counts": {
+      "Issue": {"total": 12, "embedded": 0, "pending": 12},
+      "Task": {"total": 9, "embedded": 0, "pending": 9},
+      "Comment": {"total": 5, "embedded": 0, "pending": 5},
+      "Chunk": {"total": 744, "embedded": 0, "pending": 744}
+    },
+    "error": null,
+    "last_run": null
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j is down.
+
+### `embeddings.backfill`
+
+Embeds everything pending now, for one workspace or all of them.
+
+- **Caller:** an operator. The same run is available as `python -m app.embed backfill [--workspace ID] [--recheck]`.
+  The background embedder does the same work on its own after ingest, indexing, and every 120 s.
+- Text whose hash and model did not change costs no API call (`unchanged`). Text already in the Redis cache is `cached`.
+  `recheck: true` hashes every node again.
+- A workspace that is off returns `{"ws": …, "skipped": "<reason>"}`. A provider error stops that workspace and adds `error`.
+
+<RpcParams service="context-svc" method="embeddings.backfill" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 13, "method": "embeddings.backfill", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "result": {
+    "workspaces": [
+      {
+        "ws": "0193…e01",
+        "model": "text-embedding-3-small@1536",
+        "Issue": {"embedded": 12, "cached": 0, "unchanged": 0, "empty": 0},
+        "Task": {"embedded": 9, "cached": 0, "unchanged": 0, "empty": 0},
+        "Comment": {"embedded": 5, "cached": 0, "unchanged": 0, "empty": 0},
+        "Chunk": {"embedded": 741, "cached": 0, "unchanged": 0, "empty": 3}
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j is down. Provider errors are returned per workspace in `error`, not as RPC errors.
+
+## Repositories
+
+<Status value="built" /> Indexing jobs and repository-level views. A real GitHub App run is not verified yet.
+
+### `repos.index`
+
+Queues (or runs) indexing for one repository.
+
+- **Caller:** none directly today. work-svc starts the same job through `graph.ingest`: a `repository` event that is
+  `created`, or that has `changes.sync_requested`, queues it.
+- **Auth:** service token only.
+- `repository` is work-svc's repository row. It needs `id`, `workspace_id`, `provider` and `full_name`;
+  `default_branch` and `local_path` are optional.
+- One worker indexes one repository at a time. A repository already `queued` or `indexing` is not queued twice.
+- `wait: true` runs it in the request and returns the stats. Progress is also reported to work-svc `repositories.status`.
+
+<RpcParams service="context-svc" method="repos.index" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "method": "repos.index",
+  "params": {
+    "repository": {
+      "id": "0193…b07",
+      "workspace_id": "0193…e01",
+      "provider": "github",
+      "full_name": "acme/api",
+      "default_branch": "main"
+    }
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "result": {"status": "queued", "at": "2026-12-17T09:20:00.120000+00:00"}
+}
+```
+
+</Tab>
+</Tabs>
+
+With `wait: true` the result is `status: "ready"` with the index stats `files`, `changed`, `removed`, `binary`,
+`seconds`, `head_sha` and `analysis` (graph counts), or `{"status": "error", "detail": "…"}` when the snapshot or the index failed.
+
+**Errors:** `-32602 "repository needs ['full_name', 'id', 'provider', 'workspace_id']"` when a key is missing.
+
+### `repos.status`
+
+The last known job state of one repository.
+
+- **Caller:** an operator. work-svc keeps its own copy, reported by the job.
+- The state lives in memory. After a restart, or for an unknown id, it is `{"status": "unknown"}`.
+
+<RpcParams service="context-svc" method="repos.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 15, "method": "repos.status", "params": {"repository_id": "0193…b07"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "result": {
+    "status": "ready",
+    "at": "2026-12-17T09:20:09.004000+00:00",
+    "head_sha": "6bc1cef2cf9ccf87ae0b2474897a71ed02135ea1",
+    "default_branch": "main",
+    "status_detail": "321 files, 321 changed, 8.4s",
+    "indexed_at": "2026-12-17T09:20:09.003000+00:00",
+    "stats": {"files": 321, "changed": 321, "removed": 0, "binary": 0, "seconds": 8.4, "head_sha": "6bc1cef2cf9ccf87ae0b2474897a71ed02135ea1"}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+### `repos.remove`
+
+Deletes the code graph of one repository and its snapshot cache.
+
+- **Caller:** none directly today. A `repository` `deleted` event through `graph.ingest` does the same.
+
+<RpcParams service="context-svc" method="repos.remove" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "method": "repos.remove", "params": {"repository_id": "0193…b07"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "result": {"removed": "0193…b07"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when Neo4j is down.
+
+### `repo.overview`
+
+The graph report of one repository: languages, definition counts, communities and insights.
+
+- **Caller:** work-svc `GET /api/v1/repositories/{id}/overview` (Cedar `repository.read`; 503 when context-svc is down).
+- **Auth:** the agent check applies when `agent_id` is sent.
+- `communities` are the 15 largest, each with up to 3 dependencies. `insights` are grouped by kind:
+  `god_node`, `bridge`, `import_cycle`, `surprise`, `question` and others.
+
+<RpcParams service="context-svc" method="repo.overview" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "method": "repo.overview",
+  "params": {"workspace_id": "0193…e01", "repository_id": "0193…b07"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "result": {
+    "full_name": "local/DoubleA",
+    "status": "ready",
+    "head_sha": "6bc1cef2cf9ccf87ae0b2474897a71ed02135ea1",
+    "provider": "local",
+    "default_branch": null,
+    "indexed_at": "2026-12-16T14:19:18.33772Z",
+    "languages": [
+      {"language": "tsx", "files": 110, "lines": 9730},
+      {"language": "python", "files": 99, "lines": 11294}
+    ],
+    "definitions": {"Class": 154, "Interface": 3, "Function": 1015, "Method": 79, "Endpoint": 138},
+    "communities": [
+      {
+        "name": "src/pages · ok",
+        "size": 274,
+        "files": 89,
+        "cohesion": 0.0212,
+        "depends_on": [{"name": "affect/components · cn", "weight": 59}]
+      }
+    ],
+    "insights": {
+      "god_node": [{"title": "`cn (utils.ts)` is a core abstraction", "why": "89 connections; hub of `affect/components · cn`"}],
+      "import_cycle": [{"title": "Import cycle: FilterMenu.tsx → FilterMenuChips.tsx", "why": "2 files import each other in a loop"}]
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004 "repository not found in this workspace"`.
+
+### `code.deps`
+
+What a repository depends on and declares: packages, compose services, CI workflows, scripts, env var names and endpoints.
+
+- **Caller:** work-svc `GET /api/v1/repositories/{id}/dependencies` (Cedar `repository.read`).
+- **Auth:** the agent check applies when `agent_id` is sent.
+- `env` holds names only; `.env` files are never read. `endpoints` is capped at 300.
+
+<RpcParams service="context-svc" method="code.deps" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 18,
+  "method": "code.deps",
+  "params": {"workspace_id": "0193…e01", "repository_id": "0193…b07"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 18,
+  "result": {
+    "packages": [{"ecosystem": "docker", "name": "neo4j", "version": "2026-community", "scope": "runtime"}],
+    "services": [{"name": "redis", "image": "redis:8-alpine", "ports": ["127.0.0.1:${REDIS_PORT:-6389}:6379"], "depends_on": []}],
+    "workflows": [],
+    "scripts": [{"kind": "make", "name": "check", "command": "cd frontend && npm run typecheck"}],
+    "env": ["AUTH_PROVIDERS", "CONTEXT_SVC_URL"],
+    "endpoints": [{"kind": "http", "method": "GET", "path": "/agents"}]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004 "repository not found in this workspace"`.
+
+## Code
+
+<Status value="built" /> Reads over the code graph: file text, definitions, calls and blast radius.
+Without `repository_id`, the code methods search every repository of the workspace.
+How the graph is built: [Code indexing](/en/docs/knowledge/code).
+
+### `code.file`
+
+The text of one file, or a line range of it.
+
+- **Caller:** none in the code today. Meant for agents.
+- **Auth:** the agent check applies when `agent_id` is sent.
+- The text comes from MinIO (`blobs/<sha256>`). Without a blob store it is stitched back from the 60-line chunks.
+- `start` and `end` are 1-based and inclusive; they are clamped to the file.
+
+<RpcParams service="context-svc" method="code.file" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "method": "code.file",
+  "params": {
+    "workspace_id": "0193…e01",
+    "repository_id": "0193…b07",
+    "path": "libs/common/doublea_common/__init__.py",
+    "start": 13,
+    "end": 16
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "result": {
+    "path": "libs/common/doublea_common/__init__.py",
+    "language": "python",
+    "lines": 16,
+    "start": 13,
+    "end": 16,
+    "text": "def non_agentic() -> bool:\n    \"\"\"NON_AGENTIC=TRUE (from ConfigMap doublea-flags) turns every agentic flow off.\n    Default is TRUE so a missing flag is the safe, non-agentic mode.\"\"\"\n    return env_flag(\"NON_AGENTIC\", default=True)"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004 "repository not found in this workspace"` or `"file not found in this repository"`.
+
+### `code.symbol`
+
+Where a name is defined: classes, interfaces, functions and methods named `name`.
+
+- **Caller:** none in the code today. Meant for agents.
+- **Auth:** the agent check applies when `agent_id` is sent.
+- Up to 50 definitions. `def` carries the analysis fields: `degree`, `pagerank`, `community`, `god`, `bridge`.
+
+<RpcParams service="context-svc" method="code.symbol" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "method": "code.symbol",
+  "params": {"workspace_id": "0193…e01", "name": "service_guard"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "result": [
+    {
+      "kind": "Function",
+      "def": {
+        "id": "0193…b07:f:libs/common/doublea_common/jsonrpc.py#service_guard",
+        "name": "service_guard",
+        "qualified_name": "service_guard",
+        "signature": "async def service_guard(request: Request) -> None:",
+        "docstring": "Internal-only JSON-RPC: when SERVICE_RPC_TOKEN is set, callers must send it.",
+        "start_line": 149,
+        "end_line": 156,
+        "degree": 3,
+        "pagerank": 0.000337,
+        "community": 7,
+        "god": false,
+        "bridge": false,
+        "repo": "0193…b07"
+      },
+      "path": "libs/common/doublea_common/jsonrpc.py"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004` for an unknown `repository_id`.
+
+### `code.callers`
+
+Who calls a name. Only resolved calls count (`confidence` is set).
+
+- **Caller:** none in the code today. Meant for agents.
+- **Auth:** the agent check applies when `agent_id` is sent.
+- Up to 200 rows. Member calls on common names (`x.get()`) stay unresolved on purpose, so they are not listed.
+
+<RpcParams service="context-svc" method="code.callers" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "method": "code.callers",
+  "params": {"workspace_id": "0193…e01", "name": "non_agentic"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "result": [
+    {
+      "target": "non_agentic",
+      "id": "0193…b07:f:services/context-svc/app/features/agent.py#guard",
+      "name": "guard",
+      "qualified_name": "guard",
+      "kind": "Function",
+      "path": "services/context-svc/app/features/agent.py",
+      "file_id": "0193…b07:f:services/context-svc/app/features/agent.py",
+      "line": 29,
+      "confidence": "INFERRED"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004` for an unknown `repository_id`.
+
+### `code.callees`
+
+What a function or method calls, most frequent first.
+
+- **Caller:** none in the code today. Meant for agents.
+- **Auth:** the agent check applies when `agent_id` is sent.
+- Up to 200 rows. `kind` is `direct` or `member`. `defined_in` lists up to 3 files that define the called name;
+  `confidence` is `null` for calls that were not resolved.
+
+<RpcParams service="context-svc" method="code.callees" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 22,
+  "method": "code.callees",
+  "params": {"workspace_id": "0193…e01", "qualified_name": "guard"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 22,
+  "result": [
+    {"name": "RpcError", "count": 2, "confidence": "INFERRED", "kind": "direct", "defined_in": ["libs/common/doublea_common/jsonrpc.py"]},
+    {"name": "allowed", "count": 1, "confidence": "INFERRED", "kind": "member", "defined_in": ["services/context-svc/app/utils/work.py"]},
+    {"name": "get", "count": 1, "confidence": null, "kind": "member", "defined_in": ["services/context-svc/app/repos/blobs.py"]}
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004` for an unknown `repository_id`.
+
+### `code.affected`
+
+The blast radius of a file or a name: who calls, imports or inherits it, level by level.
+
+- **Caller:** none in the code today. Meant for agents (impact of a change).
+- **Auth:** the agent check applies when `agent_id` is sent.
+- `target` is a path (exact, or a path suffix) or a symbol name. For a path, the names it defines are the start.
+- `depth` is capped at 3. Each level has up to 300 callers plus subclasses and implementers.
+- `importers` lists files that import the target file. `files_affected` orders the hit files by hit count.
+
+<RpcParams service="context-svc" method="code.affected" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 23,
+  "method": "code.affected",
+  "params": {"workspace_id": "0193…e01", "target": "libs/common/doublea_common/jsonrpc.py", "depth": 1}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 23,
+  "result": {
+    "target": "libs/common/doublea_common/jsonrpc.py",
+    "files": ["libs/common/doublea_common/jsonrpc.py"],
+    "importers": [
+      {"path": "services/context-svc/app/features/rpc.py", "confidence": "INFERRED"},
+      {"path": "services/work-svc/app/utils/clients.py", "confidence": "INFERRED"}
+    ],
+    "levels": [
+      {
+        "depth": 1,
+        "hits": [
+          {
+            "target": "RpcError",
+            "id": "0193…b07:f:services/context-svc/app/features/repos.py#repos_index",
+            "name": "repos_index",
+            "qualified_name": "repos_index",
+            "kind": "Function",
+            "path": "services/context-svc/app/features/repos.py",
+            "file_id": "0193…b07:f:services/context-svc/app/features/repos.py",
+            "line": 14,
+            "confidence": "INFERRED"
+          }
+        ]
+      }
+    ],
+    "files_affected": ["services/context-svc/app/features/repos.py"]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004` for an unknown `repository_id`.
+
+## Agent context
+
+<Status value="built" /> Context packs for agents. oce-svc uses `context.issue`, `context.search` and `context.neighbors` (R90); `context.propose` has no caller yet.
+The agent check is per workspace, not per team: an agent of one team can read other teams' work in the same workspace.
+More: [Context packs](/en/docs/knowledge/context-packs).
+
+### `context.issue`
+
+Everything around one issue, in one call: the issue, its team, project, people, labels, comments, tasks, related issues,
+code it mentions, the project's repositories and recent activity.
+
+- **Caller:** oce-svc. It is prompt layer 6 of a run with an issue, and the `context_issue` tool. If context-svc is down, the run goes on without a pack.
+- **Auth:** oce-svc sends `agent_id`, so the agent check applies.
+- Limits: 30 comments (newest first), 50 code items, 20 activity rows (newest first).
+- `related` covers `BLOCKS`, `RELATES_TO`, `DUPLICATE_OF` and issue mentions, both directions (`outgoing`).
+- `code` holds files and symbols named in the issue or its comments. `repositories` are the repositories linked to the issue's project (R76).
+
+<RpcParams service="context-svc" method="context.issue" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 24,
+  "method": "context.issue",
+  "params": {"workspace_id": "0193…e01", "issue_id": "0193…c42", "agent_id": "0193…f09"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 24,
+  "result": {
+    "issue": {
+      "id": "0193…c42",
+      "ws": "0193…e01",
+      "identifier": "ENG-5",
+      "number": 5,
+      "title": "SSE stream drops behind the Vite proxy",
+      "status": "Done",
+      "priority": 2,
+      "estimate": 2.0,
+      "created_at": "2026-12-16T12:49:48.266562000+00:00"
+    },
+    "team": {"id": "0193…d11", "name": "Engineering", "key": "ENG"},
+    "project": {"id": "0193…d20", "name": "Web app", "status": "in_progress", "description": null},
+    "assignee": {"id": "0193…f04", "name": "Toma Owner", "kind": "human"},
+    "reporter": {"id": "0193…f04", "name": "Toma Owner"},
+    "labels": ["Bug"],
+    "comments": [{"id": "0193…a31", "body": "Seen again in app/stream.py", "at": "2026-12-16T13:02:10Z", "author": "Ada Admin"}],
+    "tasks": [{"task": {"id": "0193…a40", "title": "Disable proxy buffering", "status": "Done", "source": "human"}}],
+    "related": [
+      {"rel": "BLOCKS", "outgoing": true, "issue": {"id": "0193…c43", "identifier": "ENG-10", "title": "WebSocket transport option", "status": "Backlog", "priority": 3}}
+    ],
+    "code": [{"kind": "File", "id": "0193…b07:f:app/stream.py", "name": "app/stream.py"}],
+    "repositories": [],
+    "activity": [{"action": "updated", "changes": "{\"status\": \"Done\", \"priority\": 2}", "at": "2026-12-16T12:50:25.237665Z", "by": "Ada Admin"}]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (NON_AGENTIC or Cedar deny), `-32004 "issue not found in this workspace"`.
+
+### `context.propose`
+
+What an agent needs to propose an issue from a chat message: similar issues, files and symbols likely to change (with
+reasons), what they affect, areas, people who know the area, and priority and label hints.
+
+- **Caller:** none yet. Using it from oce-svc is an open item of the U4 plan (moved to U5).
+- **Auth:** the agent check applies when `agent_id` is sent.
+- It runs `search.query` twice (40 hits, then 6 issues). Files score by votes: a matching chunk (score × 40), a path named
+  in the text (3), a definition of a symbol named in the text (2.5), a file referenced by a similar issue (1.5), a file
+  defining a matching symbol (1). The top `limit` files are returned.
+- `project_id` (R76, added on 2026-12-17) narrows code to the project's repositories; `repository_id` narrows it to one.
+- `priority_hint` is the median priority of similar issues, or `null`. `people` scores: assignee 3, commenter 1, assignee of issues referencing the files 2.
+
+<RpcParams service="context-svc" method="context.propose" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 25,
+  "method": "context.propose",
+  "params": {
+    "workspace_id": "0193…e01",
+    "text": "Run events stream drops when the token expires",
+    "agent_id": "0193…f09",
+    "limit": 2
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 25,
+  "result": {
+    "similar_issues": [
+      {"kind": "Issue", "id": "0193…c42", "identifier": "ENG-5", "title": "ENG-5 SSE stream drops behind the Vite proxy", "status": "Done", "score": 0.9, "legs": ["work"]}
+    ],
+    "files": [
+      {"id": "0193…b07:f:services/work-svc/app/features/realtime.py", "path": "services/work-svc/app/features/realtime.py", "score": 27.862, "why": ["matches the text (line 101)"]},
+      {"id": "0193…b07:f:services/context-svc/app/graph/ingest.py", "path": "services/context-svc/app/graph/ingest.py", "score": 20.5, "why": ["matches the text (line 51)"]}
+    ],
+    "symbols": [{"name": "run", "file_id": "0193…b07:f:services/context-svc/app/graph/writer.py"}],
+    "impact": [{"symbol": "run", "callers": 3, "caller_files": ["services/context-svc/app/repos/jobs.py"]}],
+    "areas": [{"area": "app/features · check", "files": 1}],
+    "people": [{"id": "0193…f04", "name": "Toma Owner", "score": 6}, {"id": "0193…f03", "name": "Ada Admin", "score": 3}],
+    "priority_hint": 2,
+    "labels_hint": ["Bug"]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004 "repository not found in this workspace"` for an unknown `repository_id`.
+
+### `context.search`
+
+<Status value="built" /> RAG for agents (R90): the same search as `search.query` (full-text, chunks, vector, graph
+neighbours; fused, then reranked), behind the agent check.
+
+- **Caller:** oce-svc, the `knowledge_search` tool.
+- **Auth:** the agent check applies when `agent_id` is sent.
+- **Limits:** `limit` is 10 by default and at most 10 (a larger value is lowered, a smaller one raised to 1).
+  `q` is cut at 2,000 characters. oce-svc cuts the result at 12,000 characters.
+- **Workspace:** every hit is checked again in Neo4j (`ws` = the workspace) before it is returned.
+- `kinds` must be ontology labels (for example `Issue`, `Task`, `File`, `Document`).
+
+<RpcParams service="context-svc" method="context.search" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 26,
+  "method": "context.search",
+  "params": {"workspace_id": "0193…e01", "q": "SSE proxy buffering", "kinds": ["Issue", "File"], "agent_id": "0193…f09"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 26,
+  "result": {
+    "q": "SSE proxy buffering",
+    "items": [
+      {"kind": "Issue", "id": "0193…c42", "identifier": "ENG-5", "title": "ENG-5 SSE stream drops behind the Vite proxy", "score": 1.0, "legs": ["work", "vector"]},
+      {"kind": "File", "id": "0193…b07:f:app/stream.py", "path": "app/stream.py", "repo": "0193…b07", "title": "app/stream.py", "score": 0.82, "legs": ["chunk"], "snippet": "X-Accel-Buffering: no", "line": 41}
+    ],
+    "legs": {"work": 3, "code": 0, "knowledge": 0, "chunk": 2, "vector": 5, "graph": 4}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32602 "unknown label 'X'"` for a kind that is not an ontology label,
+`-32602 "limit must be a number"`.
+
+### `context.neighbors`
+
+<Status value="built" /> The knowledge graph around one node for agents (R90), shaped like `graph.neighbors`.
+
+- **Caller:** oce-svc, the `graph_neighbors` tool.
+- **Auth:** the agent check applies when `agent_id` is sent.
+- **Limits:** `limit` is 50 by default and at most 50. Structural edges come first, sorted by relationship,
+  label and id. Per-event edges (to or from `Activity`, and `@activity` edges such as `CHANGED_STATUS`) fill the
+  rest: they grow with every event, so they are read only up to the limit and are not sorted.
+- **Workspace:** the start node must belong to the workspace, and so must every neighbour. Users carry no `ws`
+  (one person can be in several workspaces): a user as the start node must be a member of the workspace, and a
+  user as a neighbour shows only next to a node of the workspace, so `User → User` edges (which carry no
+  workspace) never show. Nodes without `ws` that are not users (stubs not synced yet) are left out.
+
+<RpcParams service="context-svc" method="context.neighbors" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 27,
+  "method": "context.neighbors",
+  "params": {"workspace_id": "0193…e01", "label": "Issue", "id": "0193…c42", "limit": 20, "agent_id": "0193…f09"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 27,
+  "result": [
+    {"rel": "ASSIGNED_TO", "out": true, "label": "User", "node": {"id": "0193…f04", "name": "Toma Owner"}},
+    {"rel": "BLOCKS", "out": true, "label": "Issue", "node": {"id": "0193…c43", "title": "WebSocket transport option", "identifier": "ENG-10"}},
+    {"rel": "ISSUE_REFERENCES_FILE", "out": true, "label": "File", "node": {"id": "0193…b07:f:app/stream.py", "path": "app/stream.py"}}
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32003` (agent check), `-32004 "Issue not found in this workspace"` (also for a node of another
+workspace), `-32602 "unknown label 'X'"`.
+
+## Planned methods
+
+<Status value="planned" /> These are named in the ontology or the plans, but no handler exists yet:
+
+- `graph.write`: agents write decisions, problems, solutions and learnings into the knowledge graph (`graph/ontology/knowledge.pg`). The node types and the full-text index exist; nothing writes them.
+- `context.similar`, `impact.get`, `impact.history`, `memory.render`: plan U6 (similar work, impact engine, agent memory).
+
+<Cards>
+  <Card title="oce-svc JSON-RPC" href="/en/docs/api/rpc-oce" description="The agent runtime that calls context.issue." />
+  <Card title="Search" href="/en/docs/knowledge/search" description="Legs, RRF, rerank and Cedar filtering." />
+  <Card title="Context packs" href="/en/docs/knowledge/context-packs" description="What an agent gets before it starts." />
+  <Card title="Sync from work-svc" href="/en/docs/knowledge/sync" description="Events, catch-up and rebuild behind graph.ingest." />
+</Cards>

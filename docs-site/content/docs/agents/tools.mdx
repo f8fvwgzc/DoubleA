@@ -1,0 +1,204 @@
+---
+title: Tools and the /mcp bridge
+description: How an agent reaches DoubleA data. One tool list served over /mcp, a first filter in oce-svc and the real Cedar decision in work-svc on every call.
+status: built
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/features/tools.py" />
+  <Src path="services/oce-svc/app/features/context_tools.py" />
+  <Src path="services/oce-svc/app/features/mcp.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/runners/codex.py" />
+  <Src path="services/oce-svc/app/runners/repo.py" />
+  <Src path="services/oce-svc/app/utils/clients.py" />
+  <Src path="services/work-svc/app/features/agent_rpc.py" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/utils/github.py" />
+  <Src path="services/work-svc/policies/agent.cedar" />
+  <Src path="services/context-svc/app/features/agent.py" />
+</Sources>
+
+An agent never touches a database. It can only call **tools**, and every tool goes through the oce-svc tool bridge
+to work-svc or context-svc (R33). oce-svc decides which tools a run **sees**. Cedar in work-svc decides, on every
+call, whether the agent **may** do it. Unit tests cover the filter and `/mcp`; no call has run against a live
+model yet.
+
+## One list, one transport today
+
+The list lives in `features/tools.py`. How it reaches the model depends on the runner.
+
+| Runner | How the tools arrive | Who runs a call |
+|---|---|---|
+| `codex` | the MCP server `doublea` at oce-svc `POST /mcp` | oce-svc: Codex calls `/mcp` from inside the sandbox |
+| `oce` | client function tools in each OCC chat request (`ToolSpec.chat()`, R88); `web_search` goes out as `doublea_web_search` | oce-svc: on `finish_reason: tool_calls` it runs each call, then sends the results in the next request |
+
+`runners/oce.py` runs each call with `run_tool`: one tool call through the approval gate and the tool bridge, with
+its `tool.call` and `tool.result` events. OpenClaw's own tools are off in every OCE Agent, so only DoubleA tools run.
+
+For Codex, oce-svc writes a `config.toml` into the run's own `CODEX_HOME`:
+
+```toml
+[mcp_servers.doublea]
+url = "http://host.docker.internal:8102/mcp"
+bearer_token_env_var = "DOUBLEA_MCP_KEY"
+```
+
+`DOUBLEA_MCP_KEY` is a random per-run **bridge key**. Redis maps `oce:mcp:<key>` to the run id for the harness
+`timeout_s` + 3600 s + 600 s (the hour is the longest wait for a person), renewed at each status change, and the key
+is deleted when the run ends. The work-svc run token stays in oce-svc: it never
+enters the sandbox, a prompt or an event.
+
+## The tools
+
+| Tool | Params (`*` = required) | First filter | Calls | Cedar on each call |
+|---|---|---|---|---|
+| `issues_get` | `issue_id*` | `context_read` in `tools_allow` | work-svc `issues.get` | `issue.read` on the issue |
+| `issues_list` | `query`, `project_id`, `status`, `limit` | `context_read` | work-svc `issues.list` (at most 50 rows) | `issue.read`, one batched check |
+| `context_issue` | `issue_id*` | `context_read` | context-svc `context.issue` with the agent's id | context-svc asks work-svc for `tool.context_read` on the workspace |
+| `knowledge_search` (R90) | `query*`, `kinds`, `limit` (1 to 10) | `context_read` | context-svc `context.search`: RAG over the workspace's knowledge | the same: `tool.context_read` on the workspace |
+| `graph_neighbors` (R90) | `label*`, `id*`, `limit` (1 to 50) | `context_read` | context-svc `context.neighbors`: what is linked to one node of the graph | the same |
+| `issues_comment` | `issue_id*`, `body*` | action `comment.create` | work-svc `issues.add_agent_comment` | `comment.create` |
+| `artifacts_save` | `issue_id*`, `title*`, `body*`, `kind` | action `artifact.create` | work-svc `artifacts.create` | `artifact.create` |
+| `tasks_propose` | `tasks*` (title, description, estimate) | action `task.write` | none: up to 12 tasks go into the run's result | none: a person accepts later with `task.write` |
+| `agents_propose` | `key*`, `name*`, `role*`, description, goals, do, dont, output_format, skills, harness, team_ids | the agent has "May design new agents" (`can_propose_agents`, set by a workspace admin) and `context_read` | oce-svc `oce.agent_proposals` | none: a person accepts in work-svc |
+
+`artifacts_save` takes a `kind` of report, patch, code, log or file. work-svc stores the body in MinIO with team
+visibility and cuts it at 2 MiB.
+
+A model writes an agent proposal, so `agents_propose` trusts nothing in it. It keeps only the profile fields, each
+in its own shape (`role` and `output_format` as text; `goals`, `do` and `dont` as lists of texts; `examples` as a
+list of objects), up to 10 skills, and a harness from `chat-safe`, `plan-safe` and `code-sandboxed` (anything else
+becomes `chat-safe`). A skill that does not exist is refused with the list of the ones that do, for example
+`unknown skill 'x': use only these: code-review, research`, so the model can send the call again. Anything else
+the model sends (`can_propose_agents`, `model`, `effort`) is dropped. Nothing is saved when a check fails. The same
+checks run again every time a proposal is read, so an old or odd row can still be listed, rejected and accepted.
+
+### Knowledge tools
+
+OpenClaw Enterprise has no knowledge service of its own, and its pods cannot reach DoubleA's services. So the graph
+and RAG stay in context-svc, and an agent reaches them with `knowledge_search` and `graph_neighbors` (R90). The
+workspace and the agent id come from the run, never from the model. The query is cut at 1,000 characters. A result
+is cut at 12,000 characters and says so (`cut`); a single field longer than 2,000 characters ends with "… (cut)".
+When context-svc does not answer, the tool returns an error text that tells the model to go on without it.
+
+Cedar checks the workspace, not each team: an agent on one team can find text of another team in the same
+workspace. This is a known limit, the same as for `context_issue`.
+
+### The tool limit
+
+Every tool call counts against the harness `max_tool_calls`, also a call to an unknown tool and, on an `oce` run,
+a call the person declined ("Ask before actions"). A call over the limit gets
+`tool call limit reached (N): answer now with what you have, do not call more tools`. On an `oce` run the model
+then gets one more answer; if it calls a tool again, the run fails with `tool call limit reached (N)`. So a run
+never fails on the limit before the model was told about it. Once the limit is used up, nobody is asked to approve
+a call any more: the call will not run.
+
+## The first filter: what a run sees
+
+work-svc sends `rules` with every run: `tools_allow`, `tools_deny` and `actions`. Tool names have no `tool.`
+prefix: `fs_read`, `web_search`, `web_fetch`, `context_read`, `fs_write`, `fs_move`, `fs_delete`, `apply_patch`,
+`exec`, `shell`, `spawn`. `available()` keeps a tool only when its gate is in those rules. The result is the
+`tools/list` answer and the "Tools you have" line of prompt layer 5.
+
+A call never raises. An unknown or filtered tool, a call over the harness `max_tool_calls`, bad JSON, a missing
+argument or a work-svc error all come back to the model as an `error` result.
+
+## The real decision: Cedar on every call
+
+Each agent method in work-svc takes the `run_token`, not a bare agent id, so oce-svc cannot act as another agent.
+
+<Steps>
+<Step>
+### Verify the token
+
+A valid, unexpired JWT with `typ = agent_run`, else `-32003` "invalid or expired run token". With
+`NON_AGENTIC=TRUE` it is always `-32003`.
+</Step>
+<Step>
+### Check the agent and the scope
+
+The agent must still be an active member of the token's workspace (`-32003` otherwise). The issue must be in
+that workspace (`-32004` otherwise).
+</Step>
+<Step>
+### Ask Cedar
+
+Cedar checks the action on the resource with **the agent as principal**. A denial is `-32003` "Cedar denied
+'issue.read'" (or the action asked). The base prompt tells the model not to retry a denied call.
+</Step>
+</Steps>
+
+## One tool call
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant M as Codex in the sandbox
+  participant O as oce-svc /mcp
+  participant R as Redis
+  participant W as work-svc /rpc
+  participant C as Cedar
+  M->>O: tools/call issues_get with the bridge key
+  O->>R: look up the bridge key, get the run id
+  O->>O: run context, first filter, call count
+  O->>W: issues.get with run_token and issue_id
+  W->>W: verify token, active member, same workspace
+  W->>C: may this agent issue.read this issue
+  C-->>W: allow
+  W-->>O: issue fields
+  O-->>M: text content with JSON, isError false
+```
+
+The Codex runner emits `tool.call` and `tool.result` events for each call.
+
+## The `/mcp` endpoint
+
+- `POST /mcp` speaks MCP streamable HTTP with JSON answers. It refuses with 403 when `NON_AGENTIC=TRUE` and with
+  401 "unknown or expired run key" without a valid bridge key. Bad JSON is 400 (`-32700`). Batches work.
+  Notifications get 202.
+- Methods: `initialize` (echoes the client's `protocolVersion`, default `2025-06-18`), `ping`, `tools/list`,
+  `tools/call`. Anything else is `-32601`.
+- `tools/call` answers `content` with one text item (the JSON result) and `isError`.
+- If another oce-svc instance runs the run, `/mcp` rebuilds the context from Postgres and the Redis token, and counts
+  calls in `oce:run:<id>:mcp_calls`. When the run is no longer `running` or `waiting`, it answers `-32003`
+  "this run is no longer active".
+- `GET /mcp` is 405 (no server stream). `DELETE /mcp` is 204.
+
+## Shell, exec and spawn
+
+No bridge tool runs commands. Commands exist only in a Codex code run, inside its own container.
+
+- **Cedar:** `tool.exec`, `tool.shell` and `tool.spawn` form the group `tools.run`. `agent.cedar` permits it, and
+  the `tools.write` group, only on projects the agent is a member of. Read tools (`tools.read`) work anywhere in
+  the workspace.
+- **work-svc:** a code run needs `exec` and `fs_write` in `tools_allow`, else 403 before the run starts.
+- **Codex:** the turn's sandbox policy is `workspaceWrite` with the writable root `/work/repo` (or `readOnly`).
+  The harness approval `every-write` maps to Codex's approval policy `untrusted`. Codex's approval requests for
+  commands and file changes wait for a person ([Live control](/en/docs/agents/live-control#approvals)). Any other
+  server request from Codex is answered with `-32601`.
+
+<Callout type="warn" title="network: off is not a network cut">
+The harness `network` field only sets Codex's `sandboxPolicy.networkAccess`. The container starts with normal
+Docker networking (no `--network` flag), which it needs to reach `/mcp` and OpenAI.
+</Callout>
+
+## GitHub writes
+
+A code run on a repository asks work-svc `secrets.run_credentials(run_token, repository_id)`. work-svc checks the
+token, that the repository is in the workspace, that the run has a project and the repository is not tied to
+another team, and Cedar `tool.fs_write` on that project. It then mints a GitHub App installation token for that one repository: `contents: write`,
+`pull_requests: write`, `metadata: read`.
+
+oce-svc uses the token only on the host. It clones with `--depth 50`, commits, pushes `agent/<key>/<issue>` and
+opens the pull request. git gets the token through `GIT_CONFIG_*` environment variables, never in argv or on disk,
+and redaction masks it everywhere. A push is refused unless the branch starts with `agent/` and is not the default
+branch, `main` or `master`. Without a repository the run keeps an empty local repo and delivers a patch.
+This path has never run against a real GitHub App.
+
+<Cards>
+  <Card title="Runs" href="/en/docs/agents/runs" description="Where the rules and the run token come from." />
+  <Card title="Prompts and models" href="/en/docs/agents/prompts" description="Layer 5 tells the model which tools it has." />
+  <Card title="Cedar for agents" href="/en/docs/auth/agents" description="Agent policies and the tools.* groups." />
+  <Card title="work-svc JSON-RPC" href="/en/docs/api/rpc-work" description="issues.get, artifacts.create, secrets.run_credentials." />
+</Cards>

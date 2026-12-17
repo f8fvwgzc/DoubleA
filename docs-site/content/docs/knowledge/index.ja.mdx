@@ -1,0 +1,190 @@
+---
+title: ナレッジグラフ（context-svc）
+description: context-svc が Neo4j に何を保持するか、なぜ Postgres が正のデータソースであり続けるか、オントロジーをコードとしてどう宣言するかを説明します。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/graph/ontology/" />
+  <Src path="services/context-svc/app/ontology/parser.py" />
+  <Src path="services/context-svc/app/ontology/model.py" />
+  <Src path="services/context-svc/app/graph/schema.py" />
+  <Src path="specs/context-svc.md" />
+</Sources>
+
+このページが答える問いは 1 つです。context-svc は何を知っていて、その知識はどこから来るのか。
+context-svc はポート 8101 で動く内部サービスです。作業アイテムとソースコードを Neo4j 上のグラフに変換します。
+検索、「関連アイテム」、エージェントのコンテキストパックはこのグラフから読み出されます。
+
+## 全体図
+
+```mermaid
+flowchart LR
+  subgraph canon["Source of truth"]
+    PG[("<b>Postgres</b><br/>work-svc")]
+  end
+  subgraph ctx["context-svc · :8101"]
+    ING["graph.ingest<br/>mapping + refs"]
+    IDX["repository indexer<br/>tree-sitter + NetworkX"]
+    EMB["embedder"]
+  end
+  subgraph neo["Neo4j"]
+    WG["work graph"]
+    CG["code graph"]
+    KG["knowledge graph"]
+  end
+  GH["GitHub tarball<br/>or local folder"]
+  S3[("MinIO<br/>file blobs")]
+  AI["OpenAI-compatible<br/>embeddings API"]
+  PG -- "events after commit" --> ING --> WG
+  GH --> IDX --> CG
+  IDX --> S3
+  EMB --> AI
+  EMB --> WG
+  EMB --> CG
+```
+
+<Steps>
+<Step>
+### Postgres が正のデータ
+
+すべての書き込みは、まず work-svc を通じて Postgres に入ります。グラフは捨てても構わないコピーです。
+`graph.rebuild` が work-svc からグラフを再構築します（[同期](/ja/docs/knowledge/sync)を参照）。
+</Step>
+<Step>
+### Neo4j は 3 つのグラフを持つ
+
+ワークグラフは、ワークスペース、チーム、Issue、タスク、コメントとそのアクティビティを写したものです。
+コードグラフはインデックス済みのリポジトリを保持します。ナレッジグラフは宣言済みですが、現時点では空です。
+</Step>
+<Step>
+### 読み手は書き込まない
+
+検索、エージェント、UI は読み取りだけを行います。ユーザーは work-svc 経由でグラフにアクセスし、work-svc がすべてのヒットを Cedar でフィルタします。
+エージェントも Cedar でチェックされます（[コンテキストパック](/ja/docs/knowledge/context-packs)を参照）。
+</Step>
+</Steps>
+
+## 3 つのグラフ
+
+2026-12-17 時点の `.pg` ファイルから数えた値です。最新の数値は `GET /healthz` と `ontology.describe` RPC が返します。
+
+| グラフ | ファイル | ノード型 | エッジ型 | 入力元 | ステータス |
+|---|---|---|---|---|---|
+| work | `graph/ontology/work.pg` | 15 | 102 | work-svc のイベント（＋ドキュメントワーカー） | <Status value="built" /> |
+| code | `graph/ontology/code.pg` | 24 | 82 | リポジトリインデクサー＋解析 | <Status value="built" /> |
+| knowledge | `graph/ontology/knowledge.pg` | 7 | 44 | まだなし | <Status value="planned" /> |
+| **合計** | | **46** | **228** | | |
+
+ナレッジグラフ（Concept、Decision、Problem、Solution、Learning、AgentRun、ToolCall）にはスキーマと全文インデックスがあります。
+しかし、これらのノードを書き込むコードはありません。ヘッダーに書かれている `graph.write` メソッドもまだ存在しません。
+
+```mermaid
+flowchart LR
+  subgraph W["work graph (populated)"]
+    U[User] --- I[Issue]
+    I --- T[Task]
+    I --- C[Comment]
+    A[Activity] --- I
+  end
+  subgraph K["code graph (populated)"]
+    R[Repository] --- F[File]
+    F --- FN[Function]
+    F --- CH[Chunk]
+    FN -- "Calls" --> S[Symbol]
+  end
+  subgraph N["knowledge graph (schema only)"]
+    D[Decision]
+    P[Problem]
+  end
+  I -- "IssueReferencesFile" --> F
+  C -- "CommentReferencesSymbol" --> S
+  D -. "DecisionForIssue" .-> I
+```
+
+この数は `specs/context-svc.md` と一致します。テスト（`tests/test_ontology.py`）が、エッジ型が 150 以上、コア型ごとに 15 以上あることを保証しています。
+
+ワークグラフは現在拡張中です。アップロードされたファイルは、独自のチャンクを持つ `Document` ノードになります（R77、R78） <Status value="in-progress" />。
+
+## オントロジーはコード
+
+各 `.pg` ファイルは、omnigraph の構文に DoubleA のマッピング注釈を加えたものです。
+ノードは型付きプロパティを宣言します。エッジは両端の型と、データの出どころを宣言します。
+次の抜粋は実際のコードです。
+
+```pg title="services/context-svc/graph/ontology/work.pg"
+edge IssueOf: Issue -> Team @via(team_id) @card(1..1)
+edge IssueInProject: Issue -> Project @via(project_id) @card(0..1)
+edge AssignedTo: Issue -> User @via(assignee_id) @card(0..1)
+edge HasLabel: Issue -> Label @via(labels[].id)
+edge Blocks: Issue -> Issue @link(relation, issue_id, related_issue_id, type=blocks)
+```
+
+1 行目は次のように読みます。`issue` イベントは `team_id` を持つので、ライターはその Issue からそのチームへ `ISSUE_OF` を引きます。
+エッジ型はそれぞれ独立した Neo4j のリレーションシップ型になります（`IssueOf` → `ISSUE_OF`）。
+
+| 注釈 | 意味 |
+|---|---|
+| ノードの `@source(entity)` | このエンティティのイベントが `data` にノードを持つ |
+| `@via(path)` | From ノードのイベントが To の id を持つ。この型の古いエッジは置き換えられる |
+| `@via_dst(path)` | To ノードのイベントが From の id を持つ |
+| `@link(entity, src, dst, k=v)` | リンクイベント（チームメンバー、Issue 間のリレーション）。`k=v` が一致しなければリンクを解除する |
+| `@activity(action or field)` | アクター → エンティティ。イベントごとに追記専用のエッジを 1 本 |
+| `@activity_target` | Activity ノード → イベントのエンティティ |
+| `@derived(kind)` | context-svc が計算する：`refs`、`timeline`、`code`、`knowledge` |
+
+パーサー（`app/ontology/parser.py`）は、不正なスキーマを起動時に拒否します。対象は、未知の端点型、`id: String @key` の欠落、
+数値以外への `@range`、不正な `@check` 正規表現、リレーションシップ型の重複です。
+書き込み時には `coerce_node` が、型、enum、整数の範囲、ベクトル長、`@range`、`@check` をチェックします。
+
+<Callout type="warn" title="@card はスキーマ読み込み時にチェックされ、データ書き込み時にはチェックされない">
+仕様には「`@card(..1)` edges replaced」とあります。コードでは、置き換えは `@via` によって行われます。`Via` オペレーションが、ソースの同じ型の古いエッジを削除します。
+`@card` 自体はパースされて `lo ≤ hi` がチェックされるだけで、ほかに読むコードはありません。
+</Callout>
+
+## context-graph.yaml
+
+1 つのファイルでグラフ全体を宣言します。`${NAME:-default}` の値は環境変数から取られます。
+
+| セクション | 設定内容 | コードが読むか |
+|---|---|---|
+| `graphs` | 3 つの `.pg` ファイル | はい |
+| `neo4j` | URI、ユーザー、データベース、`prune: false` | はい |
+| `indexes` | テキストプロパティ、全文インデックス 4 個、HNSW 設定、ベクトルインデックス 4 個、追加のリレーションシップインデックス | はい |
+| `sync` | 30 秒ごとのキャッチアップ、ページサイズ 500、バックフィル順序 | はい |
+| `sources`、`code` | GitHub API、ローカルルート、スナップショットキャッシュ、除外リスト、チャンクサイズ | はい（`code.languages` を除く） |
+| `search`、`cache`、`embeddings` | レッグ、RRF の k、リランク、Redis、埋め込みモデル | はい |
+| `agents` | Cedar アクション、判定キャッシュ | はい（`context_pack` を除く） |
+| `queries` | 保存済み Cypher クエリのフォルダ | はい。ただしフォルダは空 |
+
+`graph/queries/` が空なので、`graph.query` は常に「保存済みクエリなし」と返します。保存済みクエリは <Status value="planned" /> です。
+
+## スキーマの plan と apply
+
+`graph.plan` は Neo4j にまだ足りないものを列挙します。`graph.apply` はそれを `IF NOT EXISTS` で作成します。apply は起動時にも実行されます（prune はしません）。
+DoubleA が所有するものはすべて `dx_*` という名前です。2026-12-17 時点のファイルから数えると、スキーマは 336 項目です（最新の数は `graph.plan` が返します）。
+
+| 種類 | 数 | 例 |
+|---|---|---|
+| 一意性制約 | 51 | `dx_issue_ws_identifier_unique` |
+| レンジインデックス | 150 | `dx_issue_status` |
+| テキストインデックス | 41 | `dx_file_path_text` |
+| リレーションシップのレンジインデックス | 86 | `dx_r_changed_status_at` |
+| 全文インデックス | 4 | `dx_ft_work_text` |
+| ベクトルインデックス | 4 | `dx_vec_issue` |
+
+ベクトルインデックスや全文インデックスの設定（ラベル、プロパティ、アナライザー、ベクトルオプション）が yaml とずれている場合は、削除して作り直します。[ベクトル](/ja/docs/knowledge/vectors)を参照してください。
+
+<Callout title="Issue キーはワークスペースごとに一意">
+`dx_issue_ws_identifier_unique` は `(ws, identifier)` を対象にするので、2 つのワークスペースがどちらも `ENG-1` を持てます。以前のグローバルな
+`dx_issue_identifier_unique` は `context-graph.yaml` の `neo4j.retired` に載っており、正しい書き込みを拒否してしまうため、prune なしでも起動時の apply で削除されます。
+</Callout>
+
+<Cards>
+  <Card title="work-svc からの同期" href="/ja/docs/knowledge/sync" description="イベント、バッチ処理、キャッチアップ、リビルド。" />
+  <Card title="コードのインデックス" href="/ja/docs/knowledge/code" description="スナップショット、tree-sitter、チャンク、解析。" />
+  <Card title="検索" href="/ja/docs/knowledge/search" description="ハイブリッドレッグ、RRF、Cedar によるフィルタ。" />
+  <Card title="context-svc RPC" href="/ja/docs/api/rpc-context" description="context-svc の全 JSON-RPC メソッド。" />
+</Cards>

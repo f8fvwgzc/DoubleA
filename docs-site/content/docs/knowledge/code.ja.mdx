@@ -1,0 +1,153 @@
+---
+title: コードのインデックス
+description: context-svc がリポジトリのスナップショットを取り、tree-sitter でパースし、チャンクと blob を保存し、コードグラフを解析する流れを説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/repos/" />
+  <Src path="services/context-svc/app/code/indexer.py" />
+  <Src path="services/context-svc/app/code/languages.py" />
+  <Src path="services/context-svc/app/code/extract.py" />
+  <Src path="services/context-svc/app/code/configs.py" />
+  <Src path="services/context-svc/app/code/build.py" />
+  <Src path="services/context-svc/app/code/analysis.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+</Sources>
+
+このページが答える問いは、「リポジトリを接続する」から「エージェントが『この関数を誰が呼んでいるか』を聞ける」までの間に何が起きるか、です。
+インデクサーはコードのスナップショットを 1 つ読み、Neo4j にコードグラフを書き込み、ファイルの内容を MinIO に保存し、
+その上でグラフ解析を実行します。
+
+<Callout type="info" title="ステータス">
+インデクサー、解析、ローカルフォルダのソースは現在動作しており、テスト済みです。
+GitHub App のソースは <Status value="in-progress" /> です。ユニットテストはありますが、実際の App インストールに対するランは U4 プランでまだ未完了です。
+</Callout>
+
+## パイプライン
+
+```mermaid
+flowchart TD
+  T["trigger<br/>repos.index, repository event, restart"] --> Q["job queue<br/>one repository at a time"]
+  Q --> P{"provider"}
+  P -- github --> G["read token from work-svc<br/>head commit, tarball, safe extract"]
+  P -- local --> L["folder under REPO_LOCAL_ROOTS"]
+  G --> W["walk and skip rules"]
+  L --> W
+  W --> H["sha256 per file<br/>unchanged: skip"]
+  H --> X["tree-sitter and config parsers"]
+  X --> B[("MinIO<br/>blobs/sha256")]
+  X --> N["Neo4j: File, definitions, Chunks<br/>40 files per write"]
+  N --> R["repo-wide links<br/>imports, DependsOn, orphans"]
+  R --> A["NetworkX analysis"]
+  A --> E["status to work-svc<br/>wake the embedder"]
+```
+
+## 1. ジョブを開始するもの
+
+- work-svc からの `repos.index` RPC
+- `created` の `repository` イベント、または `changes.sync_requested` を持つ `updated` イベント
+- 再起動。キューはメモリ上にあるので、context-svc は起動時に、まだ `pending` または `indexing` のリポジトリを work-svc に問い合わせ、再びキューに入れます。
+
+`deleted` のリポジトリイベントは、そのコードグラフとスナップショットキャッシュを削除します。
+1 つのワーカーが一度に 1 つのリポジトリをインデックスします。すでにキューにある、またはインデックス中のリポジトリが二重にキューに入ることはありません。
+進捗は `repositories.status` を通じて work-svc に返されます。`indexing` のあと、`ready`（たとえば「212 files, 212 changed, 8.4s」）か `error` になります。
+
+## 2. ソースとスナップショット
+
+| ソース | スナップショットの作り方 |
+|---|---|
+| GitHub | work-svc がこのリポジトリ専用の読み取りトークンを発行します（`secrets.github_token`）。context-svc が App キーを持つことはありません。head コミットを読み、`/repos/{full}/tarball/{sha}` を 1 MiB 単位でストリーミングします。 |
+| ローカルフォルダ（開発用） | パスは `REPO_LOCAL_ROOTS` の配下に解決される必要があります。sha は `git rev-parse HEAD`（タイムアウト 10 秒）で、git がなければ `worktree-<UTC time>` です。 |
+
+GitHub のスナップショットは `<cache_dir>/<repo_id>/<sha>/` に `.complete` マーカー付きでキャッシュされます。新しいものから 2 つが保持されます。
+
+**スナップショットの安全性**（`safe_extract`）：
+- ダウンロードは 1.5 GB を超えると停止し、展開はアーカイブのメンバーが 200,000 を超えるとエラーで停止します。
+- 書き込むのは通常のファイルとフォルダだけです。シンボリックリンク、ハードリンク、デバイスはスキップします。
+- 絶対パス、`..` を含むパス、展開先フォルダの外に解決されるものはスキップします。
+- その後のウォークでも、シンボリックリンクを再度スキップします。
+
+<Callout type="warn" title="仕様では拒否、コードではスキップ">
+`specs/context-svc.md`：「tar extraction refuses links and escaping paths」。コードはそのようなメンバーを黙ってスキップし、残りの展開を続けます。
+</Callout>
+
+## 3. ウォーク：どのファイルを読むか
+
+- `code.ignore_dirs` にあるフォルダ（`.git`、`node_modules`、`.venv`、`dist`、`build`、`target`、…）と、`.github` 以外のドットフォルダはすべてスキップします。
+- `code.ignore_files` に一致するファイルはスキップします。対象はロックファイル、minify された JS、画像、フォント、アーカイブ、**`.env` と `.env.*`** です。
+  ただし `.env.example` は例外として読みます。本物の `.env` が読まれることはありません。
+- 空のファイルと 1,000,000 バイトを超えるファイルはスキップします。
+- 先頭 8192 バイトに NUL バイトを含むファイルはバイナリとみなしてスキップします。
+
+## 4. 言語と抽出内容
+
+| 拡張子 | tree-sitter 文法 |
+|---|---|
+| `.py` `.pyi` | Python |
+| `.js` `.mjs` `.cjs` `.jsx` | JavaScript |
+| `.ts` `.mts` `.cts` / `.tsx` | TypeScript / TSX |
+| `.go` / `.rs` / `.java` | Go / Rust / Java |
+
+yaml にも `code.languages` がありますが、どのコードも読みません。上の拡張子マップで決まります。
+
+パースした各ファイルから、インデクサーは次の情報を保持します。
+- **定義**：クラス、インターフェース、関数、メソッド、変数。修飾名、行、シグネチャ（最大 240 文字）、docstring（最大 400 文字）、async とテストのフラグ、基底クラス、デコレーターを含みます。
+- **呼び出し**：回数と種類（`direct`、`self`、`member`）付き。
+- **インポート**：ファイルに解決し、確度を付けます。`EXTRACTED`（相対パスが完全一致）、`INFERRED`（一致するファイルが 1 つ）、`AMBIGUOUS`（複数）、または外部の Module です。
+- **エンドポイント**：Python のルートデコレーター（`.get`、`.post`、… `.api_route`）は HTTP、`.websocket`、`.method("x")` は JSON-RPC として扱います。Java は `@GetMapping` とその仲間です。
+
+**設定ファイル**はコードではなく事実を得るためにパースします。対象は `pyproject.toml`、`requirements*.txt`、`package.json`、`Cargo.toml`、`go.mod`、Dockerfile、
+compose ファイル、`.github/workflows/*.yml`、Makefile、`*.env.example` です。ここから、パッケージ（スコープ付き）、サービス、ワークフローとジョブ、スクリプト、
+そして環境変数の**名前だけ**を取り出します。
+
+## 5. チャンク、blob、差分更新
+
+**チャンク。** すべてのテキストファイルは、検索用に行単位のウィンドウに分割されます。`chunk_lines: 60`、`chunk_overlap: 10` なので、50 行ごとに新しいウィンドウが始まります。
+各チャンクは `start_line`、`end_line`、`path` と、最大 8000 文字のテキストを持ちます。120 行のファイルは 3 チャンクになります：1–60 行、51–110 行、101–120 行。
+種類は `code`、`config`、`doc`、`text` のいずれかです。
+
+**blob。** ファイル全体は MinIO の `blobs/<sha256>` に保存されます（デフォルトのバケットは `doublea-code`）。キーは内容のハッシュなので、
+同じ内容は一度しか保存されません。MinIO が停止していてもインデックスは続行し、`code.file` がチャンクからテキストを組み立て直します。
+
+**差分更新。** 各ファイルの sha256 を Neo4j の `File.sha256` と比較します。変更のないファイルはスキップします。
+変更されたファイルは 40 件ずつ書き込みます。古いチャンクのベクトルを退避し、そのファイルが持っていたものを削除し、新しいノードを書き込みます。
+テキストが同じチャンクには古いベクトルを戻します（新たな埋め込み呼び出しは発生しません）。なくなったファイルは削除します。
+
+<Callout type="warn" title="仕様では 60 行チャンク">
+`specs/context-svc.md` には「60-line chunks」とあります。設定では 10 行のオーバーラップが加わります（`graph/context-graph.yaml`）。`specs/rag-and-impact.md` にはこれが明記されています。
+</Callout>
+
+## 6. 解析
+
+ファイルが変更または削除されたランのあと、`analysis.py` はリポジトリを NetworkX の `DiGraph` に読み込みます。
+ノードは File、Class、Interface、Function、Method、エッジは `contains`、`imports`、`inherits`、`calls` です。
+呼び出しエッジの重みは `count / number of resolved targets` です。
+
+呼び出しは、同じ言語ファミリーの中で名前によって解決します。よくある 80 以上の名前（`get`、`append`、`then`、`log`、…）に対するメンバー呼び出しは、意図的に解決しません。
+候補が 1 つなら `INFERRED`、2〜3 個なら `AMBIGUOUS`（すべて保持）、3 個を超えると未解決のままです。
+
+| 結果 | コード上の正確な手法 |
+|---|---|
+| コミュニティ | 無向グラフに対する `nx.community.louvain_communities(U, weight="weight", resolution=1.0, seed=42)`。メンバーが 3 未満のコミュニティは捨てる |
+| PageRank | `nx.pagerank` ではなく手書きのべき乗法。減衰率 0.85、40 回反復、重み付き、シンクの質量は均等に配分 |
+| ブリッジ | `nx.betweenness_centrality(U, k, seed=42)` の上位 10。N が 2000 を超える場合だけ `k = min(256, N)` 個をサンプリング |
+| コア抽象（「god node」） | 次数の上位 10。ファイル、テスト、よくある名前は除外 |
+| インポートの循環 | ファイルのインポートグラフに対する `nx.simple_cycles(F, length_bound=5)`。200 個で打ち切り、短い 20 個を保持 |
+| 意外なつながり | ファイルをまたぐリンクを、確度、トップレベルフォルダをまたぐか、コミュニティをまたぐか、周辺からハブへのつながりかでスコア付け。スコア 4 以上の上位 10 |
+| 問い | 「なぜ X は N 個の領域をつなぐのか？」「X はテストでカバーされているか？」「どの X を指しているのか？」「X はまだ使われているか？」 |
+
+結果はグラフに書き戻されます。各ノードに `degree`、`pagerank`、`betweenness`、`community`、`god`、`bridge` を設定します。
+さらに `CommunityDependsOn` エッジを持つ `Community` ノード（名前、サイズ、ファイル、凝集度、ハブ）、`ImportCycle` ノード、
+そして種類が `god_node`、`bridge`、`import_cycle`、`surprise`、`question`、`isolated` のいずれかである `Insight` ノード（それぞれタイトルと「理由」付き）を作ります。
+
+<Callout type="warn" title="PageRank は NetworkX ではない">
+仕様では PageRank が「Analysis (NetworkX)」の下に載っています。Louvain、媒介中心性、循環は NetworkX を使いますが、PageRank は `_pagerank` の小さなループです。
+</Callout>
+
+<Cards>
+  <Card title="PageRank" href="/ja/docs/math/pagerank" description="べき乗法を順を追って解説。" />
+  <Card title="Louvain" href="/ja/docs/math/louvain" description="コミュニティの見つけ方。" />
+  <Card title="検索" href="/ja/docs/knowledge/search" description="チャンクとコードノードの見つけ方。" />
+  <Card title="コンテキストパック" href="/ja/docs/knowledge/context-packs" description="code.callers、code.affected など。" />
+</Cards>

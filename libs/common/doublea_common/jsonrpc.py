@@ -4,6 +4,7 @@ Server: register handlers with `rpc.method("name")`, mount `rpc.router` on FastA
 Client: `await JsonRpcClient(url).call("name", {...})`.
 Every service exposes both REST (OpenAPI) and JSON-RPC at POST /rpc.
 """
+
 from __future__ import annotations
 
 import inspect
@@ -52,12 +53,15 @@ class JsonRpcServer:
         self.guard = guard
         self.router = APIRouter(tags=["json-rpc"])
         self.router.add_api_route(path, self._endpoint, methods=["POST"], summary="JSON-RPC 2.0 endpoint")
-        self.router.add_api_route(path + "/methods", self._list, methods=["GET"], summary="List JSON-RPC methods")
+        self.router.add_api_route(
+            path + "/methods", self._list, methods=["GET"], summary="List JSON-RPC methods"
+        )
 
     def method(self, name: str):
         def deco(fn: Handler) -> Handler:
             self.methods[name] = fn
             return fn
+
         return deco
 
     async def _list(self) -> dict:
@@ -109,7 +113,11 @@ async def _invoke(fn: Handler, params: dict, request: Request) -> Any:
     plist = [p for p in sig.parameters.values() if p.name != "request"]
     if "request" in sig.parameters:
         kwargs["request"] = request
-    if len(plist) == 1 and isinstance(plist[0].annotation, type) and issubclass(plist[0].annotation, BaseModel):
+    if (
+        len(plist) == 1
+        and isinstance(plist[0].annotation, type)
+        and issubclass(plist[0].annotation, BaseModel)
+    ):
         kwargs[plist[0].name] = plist[0].annotation.model_validate(params)
     else:
         allowed = {p.name for p in plist}
@@ -129,14 +137,36 @@ def _err(mid: Any, e: RpcError) -> dict:
     return {"jsonrpc": "2.0", "id": mid, "error": e.to_dict()}
 
 
+SERVICE_HEADER = "x-service-token"
+
+
+def _service_token() -> str:
+    import os
+
+    return os.environ.get("SERVICE_RPC_TOKEN", "")
+
+
+async def service_guard(request: Request) -> None:
+    """Internal-only JSON-RPC: when SERVICE_RPC_TOKEN is set, callers must send it.
+    Unset (local dev) keeps the old behaviour: the ingress never routes /rpc."""
+    import hmac
+
+    want = _service_token()
+    if want and not hmac.compare_digest(request.headers.get(SERVICE_HEADER, ""), want):
+        raise RpcError(FORBIDDEN, "service token required")
+
+
 class JsonRpcClient:
     def __init__(self, url: str, headers: dict[str, str] | None = None, timeout: float = 30.0):
         self.url = url.rstrip("/") + "/rpc"
-        self.headers = headers or {}
+        token = _service_token()
+        self.headers = {**({SERVICE_HEADER: token} if token else {}), **(headers or {})}
         self.timeout = timeout
         self._ids = itertools.count(1)
 
-    async def call(self, method: str, params: dict | None = None, headers: dict[str, str] | None = None) -> Any:
+    async def call(
+        self, method: str, params: dict | None = None, headers: dict[str, str] | None = None
+    ) -> Any:
         payload = {"jsonrpc": "2.0", "id": next(self._ids), "method": method, "params": params or {}}
         async with httpx.AsyncClient(timeout=self.timeout) as c:
             r = await c.post(self.url, json=payload, headers={**self.headers, **(headers or {})})

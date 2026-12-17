@@ -7,5 +7,5 @@ read -r -s -p "OpenAI API key: " KEY; echo
 [ -n "$KEY" ] || { echo "empty key"; exit 1; }
 k create secret generic doublea-openai --from-literal=api_key="$KEY" --dry-run=client -o yaml | k apply -f - >/dev/null
 unset KEY
-k rollout restart deploy/openclaw deploy/oce-svc >/dev/null 2>&1 || true
-echo "saved secret/doublea-openai and restarted openclaw + oce-svc"
+k rollout restart deploy/oce-svc >/dev/null 2>&1 || true
+echo "saved secret/doublea-openai and restarted oce-svc"

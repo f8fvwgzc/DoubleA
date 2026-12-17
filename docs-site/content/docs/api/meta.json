@@ -1,0 +1,12 @@
+{
+  "title": "API",
+  "icon": "Braces",
+  "pages": [
+    "index",
+    "rest",
+    "rpc-work",
+    "rpc-context",
+    "rpc-oce",
+    "realtime"
+  ]
+}

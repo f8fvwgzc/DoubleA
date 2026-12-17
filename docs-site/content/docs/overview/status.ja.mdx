@@ -1,0 +1,126 @@
+---
+title: 実装状況
+description: DoubleA 全体で何が実装済み・実装中・計画中かを、ユニット別・要件別に正直にまとめた地図。
+status: mixed
+---
+
+<Sources>
+  <Src path="aidlc-docs/aidlc-state.md" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+  <Src path="aidlc-docs/construction/plans/" />
+  <Src path="Makefile" />
+  <Src path="services/work-svc/tests/" />
+  <Src path="services/context-svc/tests/" />
+  <Src path="services/oce-svc/tests/" />
+</Sources>
+
+このページは「DoubleA はどこまでできているのか」に答えます。すべての作業ユニット（U1〜U6 とデプロイ）、番号順の要件、
+まだ誰もエンドツーエンドで動かしていない部分を順に挙げます。ラベルは 1 つのルールに従います。**実装済み** はコードが存在し
+接続済みであること、**実装中** はその一部がコードにあること、**計画中** は仕様、要件、計画にしか存在しないことを意味します。
+
+<StatusLegend />
+
+<Callout type="warn" title="spec.md は古い">
+`spec.md` の「Phases」リストでは、今も frontend が実装中、context-svc と oce-svc が将来のフェーズとして示されています。
+最新の情報源は `aidlc-docs/aidlc-state.md` です。U1〜U5 は実装済みで、U6 は着手済みです。
+</Callout>
+
+## 作業ユニット
+
+| ユニット | 内容 | ステータス | 未解決の点 |
+|---|---|---|---|
+| U1 | Docker Compose のインフラ | <Status value="built" /> | k8s は保留中 |
+| U2 | work-svc + 認証: トークンミドルウェア、Cedar PARC、ユーザーとしてのエージェント | <Status value="built" /> | リフレッシュトークン（R64）は未実装 |
+| U3 | フロントエンド + テーブル: 全ページ、ロールピッカー、コンソール、楽観的更新 + リアルタイム | <Status value="built" /> | ラン UI（ライブビュー、操作、承認、提案）は実装済み。実際のランを開いた状態での、サインイン後のクリックスルーが残っている |
+| U4 | context-svc: オントロジー、同期、コードグラフ + 解析、検索、エージェントコンテキスト、「Organization」設定 | <Status value="built" /> | 実際の GitHub App でのランも、実際の埋め込みでのランも未実施 |
+| U4 追加 | プロジェクトごとの GitHub リポジトリ（R76） | <Status value="in-progress" /> | context-svc 側は実装済み。work-svc とフロントエンドは未着手 |
+| U5 | oce-svc: Codex サンドボックス、スケジューラー、ランストリーム、ツールブリッジ、モデルルーター | <Status value="built" /> | エンドツーエンドは未実施。OpenClaw Enterprise 上のチャットとプランのランは実環境では未実施（R88、R90）。work-svc のランのルートには、oce-svc を偽物に置き換えたユニットテストがある |
+| U6 | RAG、類似作業、コンテキスト影響、プランレビュー（R68〜R75） | <Status value="in-progress" /> | ステップ 1（RAG）は完了、ステップ 2〜6 は未着手 |
+| Ops | デプロイ: k8s マニフェスト、F5 イングレス、Azure 上の Terraform | <Status value="planned" /> | 保留中 |
+
+```mermaid
+flowchart LR
+  U1["U1 インフラ<br/>実装済み"] --> U2["U2 work-svc + 認証<br/>実装済み"]
+  U2 --> U3["U3 frontend<br/>実装済み"]
+  U2 --> U4["U4 context-svc<br/>実装済み"]
+  U2 --> U5["U5 oce-svc<br/>実装済み, E2E 未実施"]
+  U4 --> U6["U6 RAG + impact<br/>実装中"]
+  U5 --> U6
+  U3 --> OPS["デプロイ<br/>計画中"]
+  U6 --> OPS
+```
+
+## 要件
+
+番号は <Src path="aidlc-docs/inception/requirements.md" /> のものです。
+
+| 要件 | トピック | ステータス | 根拠またはギャップ |
+|---|---|---|---|
+| R1–R6 | コードのルール: ファイルサイズ、遅延 import、Black/Ruff、Prettier/oxlint | <Status value="built" /> | `make lint`、`make lines` |
+| R7–R8 | ローカル開発、`frontend/` フォルダ | <Status value="built" /> | Docker Compose のインフラ、サービスはホスト上 |
+| R9–R12 | トークンミドルウェア、Cedar、ロール、ロールピッカー | <Status value="built" /> | `app/middleware/`、`policies/` |
+| R13 | アーティファクトは決して公開しない | <Status value="built" /> | 可視性に基づく Cedar `artifact.read` |
+| R14 | Linear 風のテーブル | <Status value="built" /> | スキーマ `work` に 24 テーブル |
+| R15–R18 | shadcn レイヤー、TanStack + IndexedDB、タブタイトル、SSE/WS | <Status value="built" /> | U3 |
+| R19–R21 | サービスごとのマニフェスト、k8s local/azure、Terraform | <Status value="planned" /> | [AKS](/ja/docs/config/aks) |
+| R22–R24 | Cedar が判定する、エージェントはユーザー、エージェントのルールは Cedar から | <Status value="built" /> | `authz.rules`、ラントークン |
+| R25–R30 | 型付きオントロジー、Neo4j インデックス、非同期同期、リポジトリのナレッジ、エージェントコンテキスト、検索 | <Status value="built" /> | 保存済みクエリと `graph.write` は計画中 |
+| R31–R39 | エージェントランタイム、オーケストレーター、ツールブリッジ、GitHub App、ラン、プロンプト、oce データ、`NON_AGENTIC` | <Status value="built" /> | エンドツーエンドのランは未実施。チャットのランタイムは今は R88。R32 に組み込みのオーケストレーターはない（R89）。管理者が任意のエージェントに「May design new agents」の印を付ける（R90） |
+| R40 | OpenClaw を安定版タグに固定 | R88 で置き換え | R88 のステップ 1 で OpenClaw を削除 |
+| R41 | 1 つのポートでのローカルイングレス、クラウドと同じホスト名 | <Status value="in-progress" /> | ローカルイングレスは実装済み（`infra/local/ingress/`、`make ingress-up`）。R88 以降コンソール用のホストはない。F5 は計画中 |
+| R42 | ワークスペース管理者向けの OpenClaw コンソールログイン | R88 で置き換え | R88 のステップ 1 でコンソールゲートを削除 |
+| R43–R46 | 設定からのキー、UI からの GitHub App、チャット、チームオーナーによるエージェント作成 | <Status value="built" /> | `components/custom/agents/` にエージェントの設定：質問ボックス（任意のエージェント）、エージェント一覧、提案一覧（R32。「May design new agents」の印が付いたエージェントが提案すると埋まる、R90）。実際のランはまだない |
+| R47 | Linear レベルの API | <Status value="built" /> | `app/features/` に 100 を超える HTTP ルート |
+| R48 | N+1 なし、DataLoader、Redis キャッシュ | <Status value="planned" /> | work-svc では Redis はトークン id と pub/sub のみを保持（context-svc は埋め込みを Redis にキャッシュ、R69） |
+| R49 | AKS 規模のインデックス、キーセットページネーション | <Status value="planned" /> | キーセットは `sync.export` のみ。部分、カバリング、BRIN インデックスはない |
+| R50 | トランザクショナルアウトボックス | <Status value="planned" /> | 現在は `activity_log` + ベストエフォートの publish |
+| R51 | 通知、オブザーバーパターン | <Status value="in-progress" /> | Issue の購読者には通知される。オブザーバーのレジストリは見当たらない |
+| R52 | ボードとリストを 1 回の高速な初回リクエストで | <Status value="planned" /> | work-svc にボード用エンドポイントがない |
+| R53–R55 | エージェントランタイム（今は R88）、コードサンドボックス、ランのライブ操作 | <Status value="built" /> | 再開可能な SSE、stop/pause/resume/message/approve。`components/custom/runs/` にランドロワー |
+| R56 | Graphify 風のコード解析 | <Status value="built" /> | Louvain、PageRank、循環、ブリッジ |
+| R57 | エージェントがコードのナレッジから Issue を提案 | <Status value="in-progress" /> | `context.propose` はある。エージェントのツールとしては未接続 |
+| R58–R59 | 「Organization」設定、OpenAI モデル + モデルルーター | <Status value="built" /> | ルーターは偽のキーでのみテスト済み |
+| R60 | サインイン / サインアップ画面、Entra ID | <Status value="in-progress" /> | Entra のサインインのコード + テスト。メールのみのサインアップルートはない |
+| R61–R63 | ログイン画面のクローム、EN + JA の UI、zustand + zod | <Status value="in-progress" /> | ここではルートごとの確認はしていない |
+| R64 | HttpOnly Cookie のリフレッシュトークン | <Status value="planned" /> | `TokenOut` にリフレッシュトークンがない |
+| R65 | WebSocket 優先、SSE フォールバック | <Status value="in-progress" /> | クライアントのトランスポートはある。本番用 nginx は未実装 |
+| R66 | 本番用フロントエンドビルド + nginx | <Status value="in-progress" /> | `frontend/Dockerfile` + 最小限の `nginx.conf`（圧縮もセキュリティヘッダーもなし） |
+| R67 | このドキュメントサイト | <Status value="in-progress" /> | ページを執筆中 |
+| R68–R69 | 1536 次元の埋め込みでの RAG、Redis の埋め込みキャッシュ | <Status value="in-progress" /> | ステップ 1 は完了（タスクのベクトル、HNSW、Redis の埋め込み + クエリキャッシュ、リランク）。偽のプロバイダーでテスト済み |
+| R70 | 類似 Issue と類似タスク | <Status value="planned" /> | U6 ステップ 2 |
+| R71–R75 | 影響エンジン、Review plan、Extended Plan、エージェントのメモリ | <Status value="planned" /> | U6 ステップ 3〜6 |
+| R76 | プロジェクトごとの GitHub リポジトリ | <Status value="in-progress" /> | context-svc: `project_ids` からの `RepositoryOfProject` エッジ。work-svc（`repository.connect`、`project_repositories`）とプロジェクト設定ダイアログはまだコードにない |
+| R88 | OpenClaw Enterprise が OpenClaw を置き換える | <Status value="in-progress" /> | ステップ 1：OpenClaw を削除。ステップ 2：OCE を k3d でローカルに動かす。ステップ 3：oce-svc がワークスペースを OCE に同期し、チャットとプランをそこで動かす（ユニットテスト済み。実環境のデプロイは OCE のモデル確認で停止：OpenAI のクレジットがない） |
+| R89 | 組み込みエージェントなし | <Status value="in-progress" /> | oce-svc も work-svc もエージェントをシードしない。`agent_key` のないルートは、条件に合う最初のエージェントを選ぶか 409 を返す（ユニットテスト済み）。UI のピッカーは `GET /agents` を読み、エージェントがなければ「エージェントはまだありません」を表示する（`components/custom/agents/NoAgents.tsx`）。ここではブラウザでは未確認 |
+| R90 | DoubleA のエージェントはそれぞれ OpenClaw Enterprise の Agent を持つ | <Status value="in-progress" /> | エージェントごとに OCE の Agent 1 つ。名前はエージェントのキーで、モデルとエフォートも自分のもの。保存時に作り、最初のランでデプロイし、同時に動くのは最大 `OCE_MAX_RUNNING_AGENTS`。「May design new agents」、ナレッジツール、ステータスページの OCE セクション。偽の OCC に対するユニットテスト済み。未完了：マイグレーション `a90c1e5d7b24` の適用、OCE Console での確認、実際のチャット（OpenAI のクレジットがない） |
+
+## エンドツーエンドで未テストのもの
+
+これらの部分にはコードと単体テストがありますが、実際の外部システムに対して動かした人はまだいません。
+
+1. **エージェントの一連のフロー。** 人がエージェントを作成 → エージェントがタスクを提案 → code エージェントがテスト用リポジトリで
+   プルリクエストを作成。`NON_AGENTIC=FALSE`、クレジットのある OpenAI キー、GitHub App、動いている OpenClaw Enterprise（`make oce-up`、R88）が必要です。
+2. **実際の GitHub App。** トークンの発行、context-svc のスナップショット、push + プルリクエストの経路は、フェイクでしか
+   テストされていません。
+3. **実際の埋め込み。** ベクトル検索の部分と埋め込み処理は、テストでは偽のプロバイダーに対して動かしました。
+4. **Codex サンドボックス** を実際のモデルで動かすこと。app-server クライアントは偽の app-server（`tests/fake_appserver.py`）で
+   テストされています。OpenClaw Enterprise 上のチャットとプランのランは、偽の OCC に対してだけテストされています（R88）。
+5. **work-svc のエージェントランのルート**（`/api/v1/agentic/runs…`、`agent_runs.py`）: マウントはされていますが、`services/work-svc/tests/` にテストがありません。
+6. **ラン UI** を実際のランに対して動かすこと: ドロワーはスクリプト化したストリームで確認しただけで、実際のエージェントでは確認していません。
+
+## テストの場所
+
+| サービス | テスト | 対象範囲 |
+|---|---|---|
+| work-svc | <Src path="services/work-svc/tests/" /> | Cedar ポリシー、ラントークン、GitHub トークン、OpenAI モデル、Entra、アップロード |
+| context-svc | <Src path="services/context-svc/tests/" /> | オントロジー、マッピング、取り込み、コード、リポジトリ、埋め込み、RAG。Neo4j のシナリオは `make test-graph` で |
+| oce-svc | <Src path="services/oce-svc/tests/" /> | `NON_AGENTIC`、ツール、MCP、プロンプト、モデルルーター、秘匿化、app-server クライアント |
+
+`make test` は 3 つすべての単体テストを実行します。`make test-graph` は先に `make infra-up` が必要です。
+
+<Cards>
+  <Card title="システムマップ" href="/ja/docs/overview" description="構成要素とそのつながり。" />
+  <Card title="機能フラグ" href="/ja/docs/config/flags" description="NON_AGENTIC と、それがオフにするもの。" />
+  <Card title="AKS へのデプロイ" href="/ja/docs/config/aks" description="k8s/ に何があり、何が計画中か。" />
+  <Card title="信頼性" href="/ja/docs/reliability" description="目標、ボトルネック、その計測方法。" />
+</Cards>

@@ -1,0 +1,12 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "import", "jsx-a11y"],
+  "categories": { "correctness": "error", "suspicious": "warn" },
+  "rules": {
+    "max-lines": ["error", { "max": 200, "skipBlankLines": false, "skipComments": false }],
+    "no-unused-vars": "error",
+    "typescript/no-explicit-any": "warn",
+    "react/react-in-jsx-scope": "off"
+  },
+  "ignorePatterns": ["dist", "node_modules", "src/api/gen/**", "src/components/ui/**"]
+}

@@ -1,0 +1,945 @@
+---
+title: work-svc JSON-RPC
+description: work-svc のすべての JSON-RPC メソッド。呼び出し元、Cedar での確認方法、パラメーター、例、エラー。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/rpc.py" />
+  <Src path="services/work-svc/app/features/agent_rpc.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/policies/" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="specs/api.md" />
+</Sources>
+
+work-svc は `POST /rpc` で JSON-RPC 2.0 に応答します。ほかのサービスはこれを使って、作業データを読み、Cedar に問い合わせ、
+エージェントの代わりに操作します。このページでは、現在コードにあるすべてのメソッドを、実際のリクエストとレスポンスの例と一緒に載せます。
+トランスポート、エンベロープ、エラーコードについては [三つの入口](/ja/docs/api) を参照してください。
+
+## 呼び出し元
+
+呼ぶのはサービスだけです。ブラウザが `/rpc` に届くことはありません。
+
+| 呼び出し元 | 呼び出すメソッド | 場所 |
+|---|---|---|
+| context-svc | `sync.head`、`sync.events`、`sync.export` (グラフの再構築とキャッチアップ)、`repositories.status`、`secrets.github_token` (インデックス作成)、`secrets.openai_key` (埋め込み)、`files.url` (添付ファイルのテキスト)、`authz.check` (エージェントのコンテキスト読み取り) | <Src path="services/context-svc/app/graph/ingest.py" /> <Src path="services/context-svc/app/repos/jobs.py" /> <Src path="services/context-svc/app/embed/provider.py" /> <Src path="services/context-svc/app/docs/worker.py" /> <Src path="services/context-svc/app/utils/work.py" /> |
+| oce-svc | `issues.get`、`issues.list`、`issues.add_agent_comment`、`artifacts.create` (エージェントのツール)、`secrets.run_credentials` (コードのラン)、`secrets.openai_key` (モデルルーター)、`agents.home` (リコンサイル、R90) | <Src path="services/oce-svc/app/features/tools.py" /> <Src path="services/oce-svc/app/features/execute.py" /> <Src path="services/oce-svc/app/utils/models.py" /> <Src path="services/oce-svc/app/utils/occ_sync.py" /> |
+| エージェント | 直接は呼びません。エージェントは oce-svc のツールを呼び、oce-svc がランのトークンで work-svc を呼びます。 | <Src path="services/oce-svc/app/utils/clients.py" /> |
+| まだ誰も呼ばない | `system.config`、`authz.policies`、`authz.rules`。work-svc はエージェントのルールをプロセス内で計算し、`runs.start` と一緒に送ります。 | <Src path="services/work-svc/app/features/agent_runs.py" /> |
+
+どの呼び出しも、まずサービスガードを通ります。`SERVICE_RPC_TOKEN` が設定されているとき、`x-service-token` がないか間違っていると、
+以下のすべてのメソッドで `-32003 "service token required"` になります。
+
+## エージェントを principal とする Cedar
+
+エージェントの代わりに動くメソッドは、呼び出したサービスではなく **エージェント** を principal として Cedar に問い合わせます。
+
+1. work-svc はエージェントのユーザーを読み込みます。そのユーザーは `kind = agent` で、アクティブで、ワークスペースのメンバーである必要があります。
+2. principal `User::"<agent id>"` を組み立てます。親は `Role::"agent"`、ワークスペースでのロール、ワークスペース、
+   所属するチーム、所属するプロジェクトです。
+3. コンテキスト: `agentic` (`NON_AGENTIC=TRUE` のときは false) とワークスペース。
+4. Cedar が判定します。`agent.cedar` はすべての管理作業 (`platform`、`manage`、`create`) を禁止し、読み取りツールはワークスペース全体で
+   許可し、書き込みツールと実行ツールはエージェントがメンバーであるプロジェクトでだけ許可します。
+   `guards.cedar` は、`NON_AGENTIC=TRUE` のときエージェントにすべてを拒否します。
+
+詳細: [Cedar におけるエージェント](/ja/docs/auth/agents)。
+
+## エージェントの指定方法は二つ
+
+| | `agent_id` | `run_token` |
+|---|---|---|
+| メソッド | `authz.rules`、`authz.check` | `issues.get`、`issues.list`、`issues.add_agent_comment`、`artifacts.create`、`secrets.run_credentials` |
+| エージェントを選ぶ側 | 呼び出し元のサービス | ランを開始するときの work-svc |
+| 中身 | ユーザー id | JWT: `typ = agent_run`、`sub` (エージェント)、`ws`、`run`、`project?`、`issue?` |
+| 有効期間 | なし | 30 分。`code` ランは 60 分 |
+| `NON_AGENTIC=TRUE` | 応答はするが、Cedar がすべてを拒否する | ほかの何よりも先に `-32003` |
+
+ラントークンが証明するのは、エージェントが **誰か** です。**何をしてよいか** は証明しません。それは毎回の呼び出しで Cedar が判定します。
+ラントークン方式のメソッドに古い `agent_id` パラメーターを送ると、`-32602 "Unknown params: ['agent_id']"` になります。
+
+```mermaid
+sequenceDiagram
+  participant B as ブラウザ
+  participant W as work-svc
+  participant O as oce-svc
+  participant A as エージェントランナー
+  B->>W: POST /api/v1/agentic/runs
+  W->>W: Cedar チェック、ルール、ラントークンの発行
+  W->>O: runs.start (rules, run_token)
+  O->>A: ツール付きでランを開始
+  A->>O: ツール呼び出し issues.get
+  O->>W: issues.get (run_token, issue_id)
+  W->>W: トークン検証、エージェントがまだメンバーか、Cedar issue.read
+  W-->>O: Issue
+  O-->>A: ツールの結果
+```
+
+## すべてのメソッド
+
+<RpcTable service="work-svc" />
+
+## システム
+
+### `system.config`
+
+エージェント機能がオフかどうかをサービスに伝えます。
+
+- **呼び出し元:** 現在はどのサービスも呼びません。oce-svc と context-svc は、自分の環境変数から `NON_AGENTIC` を読みます。
+- **認証:** サービスガードのみ。
+
+<RpcParams service="work-svc" method="system.config" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "system.config", "params": {}}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{"jsonrpc": "2.0", "id": 1, "result": {"non_agentic": false}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+## 認可
+
+### `authz.policies`
+
+Cedar のスキーマとすべてのポリシーファイルをテキストで返します。すべてのエージェントが従うルールです。
+
+- **呼び出し元:** 現在はどのサービスも呼びません。同じファイルは、`GET /api/v1/agentic/policies` で人にも表示されます。
+- **認証:** サービスガードのみ。
+
+<RpcParams service="work-svc" method="authz.policies" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{"jsonrpc": "2.0", "id": 2, "method": "authz.policies", "params": {}}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "schema.cedarschema": "// DoubleA authorization model. Cedar, PARC style (specs/auth.md, R22).\n…",
+    "agent.cedar": "// AI agents are users (users.kind = agent) in Role::\"agent\" (R23). …",
+    "artifact.cedar": "// Artifacts (agent run outputs on issues and tasks) are never public (R13): …",
+    "guards.cedar": "// Guards: forbids win over every permit in every other file.\n…",
+    "guest.cedar": "// guest: read and comment only …",
+    "member.cedar": "// Members: people and agents invited into the workspace. …",
+    "platform_admin.cedar": "// platform_admin: the platform console only …",
+    "project_lead.cedar": "// project_lead: set by the team owner. …",
+    "team_owner.cedar": "// team_owner: the member who created the team. …",
+    "workspace_admin.cedar": "// workspace_admin: everything inside the active workspace …"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+ここでは値を省略しています。実際のレスポンスには、各ファイルの全文が入ります。**エラー:** 固有のエラーはありません。
+
+### `authz.rules`
+
+ワークスペース内、または一つのプロジェクト内で、Cedar が一つのエージェントに何を許可するかを返します。許可されたツール、拒否されたツール、許可されたアクションです。
+
+- **呼び出し元:** 現在、RPC で呼ぶサービスはありません。work-svc は同じ関数をプロセス内で実行し (`agents.rules_for`)、
+  その結果を oce-svc の `runs.start` に `rules` として送ります。人は `GET /api/v1/agentic/agents/{key}/rules` で確認できます。
+- **認証:** サービスガード。エージェント (`agent_id`) は、`workspace_id` のアクティブなメンバーである必要があります。
+- **Cedar:** バッチ呼び出しを一回行います。リソースは、`project_id` が指定されて見つかればそのプロジェクト、そうでなければワークスペースです。
+  問い合わせるアクションは、11 個の `tool.*` アクションに、プロジェクトのアクション (`project.read`、`project.update`、
+  `milestone.write`、`issue.create`) またはワークスペースのアクションを加えたものです。
+
+<RpcParams service="work-svc" method="authz.rules" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "authz.rules",
+  "params": {"agent_id": "0193a1…", "workspace_id": "0193b2…", "project_id": "0193c3…"}
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "principal": "0193a1…",
+    "scope": {"type": "DoubleA::Project", "id": "0193c3…"},
+    "tools_allow": ["fs_read", "web_search", "web_fetch", "context_read", "fs_write", "fs_move",
+                    "fs_delete", "apply_patch", "exec", "shell", "spawn"],
+    "tools_deny": [],
+    "actions": ["project.read", "issue.create"]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+このレスポンスは、プロジェクトとそのチームのメンバーであるエージェントで、`NON_AGENTIC=FALSE` の場合のものです。
+`project.update` と `milestone.write` は `manage` アクションなので、`agent-no-admin` が禁止します。
+`NON_AGENTIC=TRUE` では、11 個のツールすべてが `tools_deny` に入り、`actions` は空になります。
+
+**エラー:**
+- `-32004 "agent not found in this workspace"`: そのユーザーがいない、エージェントではない、アクティブでない、またはメンバーではない。
+- `-32603`: パラメーターが UUID ではない。
+- 未知の `project_id` はエラーになりません。レスポンスはワークスペースのスコープにフォールバックします。
+
+### `authz.check`
+
+エージェント、アクション、一つのリソースに対して、Cedar の yes/no の判定を一回行います。
+
+- **呼び出し元:** context-svc。エージェントのコンテキスト要求に答える前に呼びます。`Workspace` に対して `tool.context_read` を
+  問い合わせ (設定で変更できます)、結果を 30 s キャッシュし、エラーはすべて拒否として扱います。
+- **認証:** サービスガード。エージェントは、リソースのワークスペースのアクティブなメンバーである必要があります。
+- **Cedar:** `resource_type` は `Issue`、`Project`、`Workspace` のいずれかです。work-svc は、親のチーム、プロジェクト、
+  ワークスペースを付けてリソースのエンティティを組み立て、Cedar に問い合わせます。
+
+<RpcParams service="work-svc" method="authz.check" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "authz.check",
+  "params": {
+    "agent_id": "0193a1…",
+    "action": "tool.context_read",
+    "resource_type": "Workspace",
+    "resource_id": "0193b2…"
+  }
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{"jsonrpc": "2.0", "id": 4, "result": {"allowed": true}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:**
+- `-32004 "<type> <id> not found"`: 未知の `resource_type`、またはその id の Issue / プロジェクトがない。
+  `Workspace` の id は検索しません。
+- `-32004 "agent not found in this workspace"`: エージェントが、リソースのワークスペースのアクティブなメンバーではない。
+- `-32603`: id が UUID ではない。
+
+## エージェントのツール [#agent-tools]
+
+これらのメソッドは、ランの間 **エージェントとして** 動きます。エージェントがツールを使うと、oce-svc がこれらを呼びます。どのメソッドも
+ラントークンを受け取り、最初に同じチェックを行います。
+
+1. **トークン。** `NON_AGENTIC=TRUE` → `-32003 "agentic features are disabled (NON_AGENTIC=TRUE)"`。
+   不正、期限切れ、または種類の違うトークン → `-32003 "invalid or expired run token"`。
+2. **メンバー。** エージェントは、トークンのワークスペースのアクティブなメンバーのままである必要があります。そうでなければ
+   `-32003 "the agent is not an active member of this workspace"`。
+3. **Issue** (Issue 系のメソッド)。Issue はトークンのワークスペースにある必要があります。そうでなければ
+   `-32004 "issue not found in this workspace"`。
+4. **Cedar。** エージェントを principal として、Issue に対するアクションを確認します。拒否されると `-32003 "Cedar denied '<action>'"`。
+
+<Callout type="info" title="トークンの issue は対象の Issue を制限しません">
+チェックに使うのはトークンのワークスペースで、`issue` や `project` クレームではありません。エージェントは、Cedar が許可する限り、
+ワークスペースのどの Issue でも読んだりコメントしたりできます。`project` クレームを使うのは `secrets.run_credentials` だけです。
+</Callout>
+
+### `issues.get`
+
+Issue を一つ、エージェント向けの小さな形で返します。
+
+- **呼び出し元:** oce-svc のエージェントツール (`features/tools.py`)。
+- **Cedar:** Issue に対する `issue.read`。
+
+<RpcParams service="work-svc" method="issues.get" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "method": "issues.get",
+  "params": {"run_token": "eyJhbGciOiJIUzI1NiIs…", "issue_id": "0193d4…"}
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": {
+    "id": "0193d4…",
+    "identifier": "ENG-12",
+    "title": "Fix login redirect",
+    "description": "After sign-in the app loses the next= param.",
+    "status": "InProgress",
+    "priority": 2,
+    "estimate": 3,
+    "project_id": "0193c3…",
+    "team_id": "0193e5…"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 共通のチェック (`-32003`、`-32004`)。`issue_id` が UUID でないときは `-32603`。
+
+### `issues.list`
+
+エージェントが読める Issue を、新しい順に返します。フィルターは任意です。
+
+- **呼び出し元:** oce-svc のエージェントツール (`features/tools.py`)。
+- **Cedar:** `issue.read`。全行に対してバッチ呼び出しを一回行います (`authz.keep`)。
+- **仕組み:** `query` はタイトルまたは識別子にマッチします (`ILIKE`)。`status` は、`InProgress` のような生のステータス値です。
+  `limit` は 1–50 の範囲に収められます。work-svc は `limit × 3` 行を読み、許可された行を残して、最大 `limit` 件を返します。
+  そのため、読める Issue がほかにあっても、ページが `limit` より短くなることがあります。
+
+<RpcParams service="work-svc" method="issues.list" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "method": "issues.list",
+  "params": {"run_token": "eyJhbGciOiJIUzI1NiIs…", "query": "login", "status": "InProgress", "limit": 5}
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": [
+    {
+      "id": "0193d4…",
+      "identifier": "ENG-12",
+      "title": "Fix login redirect",
+      "description": "After sign-in the app loses the next= param.",
+      "status": "InProgress",
+      "priority": 2,
+      "estimate": 3,
+      "project_id": "0193c3…",
+      "team_id": "0193e5…"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** トークンとメンバーのチェック (`-32003`)。`project_id` が不正な UUID のとき、または `status` がステータス値でないときは
+`-32603`。
+
+### `issues.add_agent_comment`
+
+エージェントが書いたコメントを Issue に追加します。
+
+- **呼び出し元:** oce-svc のエージェントツール (`features/tools.py`)。
+- **Cedar:** Issue に対する `comment.create`。
+- **効果:** `body` は 20 000 文字で切り詰めます。コメント行の作成者はエージェントです。`events.commit()` が `activity_log` 行
+  (`entity: "comment"`、`action: "created"`) を書くので、ブラウザはリアルタイムのフレームを、context-svc はイベントを受け取ります。
+
+<RpcParams service="work-svc" method="issues.add_agent_comment" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "issues.add_agent_comment",
+  "params": {
+    "run_token": "eyJhbGciOiJIUzI1NiIs…",
+    "issue_id": "0193d4…",
+    "body": "Root cause: the callback URL drops the next= param."
+  }
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{"jsonrpc": "2.0", "id": 7, "result": {"id": "0193f6…"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 共通のチェック (`-32003`、`-32004`)。
+
+### `artifacts.create`
+
+エージェントの出力 (レポート、パッチ、プルリクエストなど) を Issue に保存します。本文は MinIO に置かれます。
+
+- **呼び出し元:** oce-svc のエージェントツール (`features/tools.py`) と Codex ランナー (コードのランの最後に作るプルリクエストか
+  パッチ)。
+- **Cedar:** Issue に対する `artifact.create`。`agent.cedar` は、エージェントがメンバーであるチームの Issue でだけこれを許可します。
+- **効果:** `title` は 300 文字、`body` は 2 MiB (UTF-8 のバイト数) で切り詰めます。公開範囲は常に `team` です。
+  オブジェクトキーは `artifacts/<workspace_id>/<artifact_id>` です。`events.commit()` は `entity: "artifact"`、
+  `action: "created"`、`changes: {"run_id": …}` (パラメーターの値、またはトークンのラン id) を書きます。
+
+<RpcParams service="work-svc" method="artifacts.create" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "artifacts.create",
+  "params": {
+    "run_token": "eyJhbGciOiJIUzI1NiIs…",
+    "issue_id": "0193d4…",
+    "title": "Investigation report",
+    "body": "# Findings\n\nThe callback drops next=.",
+    "kind": "report",
+    "run_id": "0193aa…"
+  }
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{"jsonrpc": "2.0", "id": 8, "result": {"id": "0193a7…"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:**
+- `-32602 "kind must be one of ['code', 'file', 'log', 'patch', 'pull_request', 'report']"`。これはトークンより先に
+  チェックされます。
+- 共通のチェック (`-32003`、`-32004`)。
+- MinIO が失敗したときは `-32603`。
+
+## 同期
+
+context-svc は、この三つのメソッドでグラフを最新の状態に保ちます。`sync_id` は `activity_log` の id です。
+
+### `sync.head`
+
+最新の `sync_id` を返します。context-svc は再構築の前にこれを読み、そこからキャッチアップします。
+
+- **呼び出し元:** context-svc の `rebuild` (`graph/ingest.py`)。
+- **認証:** サービスガードのみ。値はグローバルで、すべてのワークスペースをまたぎます。
+
+<RpcParams service="work-svc" method="sync.head" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{"jsonrpc": "2.0", "id": 9, "method": "sync.head", "params": {}}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{"jsonrpc": "2.0", "id": 9, "result": {"sync_id": 4211}}
+```
+
+</Tab>
+</Tabs>
+
+`activity_log` が空のときは `0` です。**エラー:** 固有のエラーはありません。
+
+### `sync.events`
+
+`since` より後のすべての `activity_log` 行を、各エンティティの **現在の** 状態と一緒に順番に返します。
+
+- **呼び出し元:** context-svc の `catch_up` (`graph/ingest.py`)。欠番を見つけたときや再構築の後に、ページごとに呼びます。
+- **認証:** サービスガードのみ。ワークスペースによるフィルターはなく、すべてのワークスペースの行が返ります。
+- **形:** 各イベントはエンベロープ `{sync_id, ws, actor, at, entity, id, action, changes, data}` です。
+  `at` は行の `created_at` です。`data` は **現時点の** エンティティ (ライブイベントと同じ形) で、`deleted` では
+  `null` です。`limit` の上限は 1000 です。
+- **追加の行:** `issue` の行に `changes.tasks_added` があるときは、その Issue のすべてのタスクが
+  `{sync_id: 0, entity: "task", action: "upsert"}` として続きます。
+
+<RpcParams service="work-svc" method="sync.events" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{"jsonrpc": "2.0", "id": 10, "method": "sync.events", "params": {"since": 4200, "limit": 2}}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": {
+    "events": [
+      {
+        "sync_id": 4201,
+        "ws": "0193b2…",
+        "actor": "0193a1…",
+        "at": "2026-12-16T14:30:02.511000+00:00",
+        "entity": "comment",
+        "id": "0193f6…",
+        "action": "created",
+        "changes": {},
+        "data": {
+          "id": "0193f6…",
+          "issue_id": "0193d4…",
+          "parent_id": null,
+          "author_id": "0193a1…",
+          "body": "Root cause: the callback URL drops the next= param.",
+          "created_at": "2026-12-16T14:30:02.498000Z"
+        }
+      },
+      {
+        "sync_id": 4202,
+        "ws": "0193b2…",
+        "actor": "0193a9…",
+        "at": "2026-12-16T14:30:09.004000+00:00",
+        "entity": "relation",
+        "id": "0193c1…",
+        "action": "deleted",
+        "changes": {},
+        "data": null
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** パラメーターの値が不正なときは `-32603`。
+
+### `sync.export`
+
+完全なバックフィルです。一度に一つの kind を、id でページングして返します。context-svc は `graph.rebuild` でこれを使います。
+
+- **呼び出し元:** context-svc の `rebuild` (`graph/ingest.py`)。設定された `backfill_order` の順に呼びます。
+- **認証:** サービスガードのみ。`workspace_id` は任意で、省くとすべてのワークスペースが対象です。
+- **kind (17 種):** `workspace`、`member`、`team`、`team_member`、`project`、`project_member`、`milestone`、
+  `cycle`、`label`、`issue`、`relation`、`task`、`comment`、`view`、`attachment`、`artifact`、`repository`。
+- **ページング:** 行の id によるキーセット (`id > after`) で、id 順、`limit` の上限は 1000 です。ページが満杯なら `next` は最後の id、
+  そうでなければ `null` です。
+- **形:** `sync.events` と同じエンベロープで、`sync_id: 0` と `action: "upsert"` が入ります。特別なケースが二つあります。
+  `member` と `team_member` は `changes: {member, role}` を持ちます。`project_member` は `entity: "project"` として出力され、
+  `changes: {member, role}` と `data: null` を持ちます。
+
+<RpcParams service="work-svc" method="sync.export" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "sync.export",
+  "params": {"kind": "team", "workspace_id": "0193b2…", "limit": 500}
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "result": {
+    "events": [
+      {
+        "sync_id": 0,
+        "ws": "0193b2…",
+        "actor": null,
+        "at": "2026-12-16T14:31:00.120000+00:00",
+        "entity": "team",
+        "id": "0193e5…",
+        "action": "upsert",
+        "changes": {},
+        "data": {
+          "id": "0193e5…",
+          "workspace_id": "0193b2…",
+          "name": "Engineering",
+          "key": "ENG",
+          "description": null,
+          "color": "#6366f1",
+          "estimate_type": "fibonacci",
+          "estimate_allow_zero": false,
+          "estimate_extended": false,
+          "estimate_options": [1, 2, 3, 5, 8],
+          "my_role": null
+        }
+      }
+    ],
+    "next": null
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:**
+- `-32602 "unknown kind 'x'"` と `data: {"kinds": [...]}` (17 種の kind)。
+- `after` または `workspace_id` が UUID でないときは `-32603`。
+
+## ファイル
+
+### `files.url`
+
+添付ファイルのバイト列を指す短期間の署名付き MinIO URL と、照合に使う値を返します (R77)。context-svc はこれでファイルを
+ダウンロードし、テキストを抽出し、チャンクに分けて埋め込みます。
+
+- **呼び出し元:** context-svc の添付ファイルワーカー (`docs/worker.py`)。`attachment created` イベントの後に呼びます。
+- **認証:** サービスガードのみ。Cedar はありません。添付ファイルは、`workspace_id` 内のチームの Issue に属している必要があります。
+- **効果:** なし。URL は 300 s (`URL_SECONDS`) 有効で、`expires_in` がそれを示します。新しいアップロードは、内容ごとに一度だけ
+  `<workspace_id>/blobs/<sha256>` に保存されます。
+
+<RpcParams service="work-svc" method="files.url" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "method": "files.url",
+  "params": {"workspace_id": "0193b2…", "attachment_id": "0193ab…"}
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "result": {
+    "url": "http://127.0.0.1:9100/doublea-attachments/0193b2…/blobs/5f2c…?X-Amz-Algorithm=AWS4-HMAC-SHA256&…",
+    "sha256": "5f2c…",
+    "size": 48213,
+    "content_type": "text/markdown",
+    "filename": "design.md",
+    "path": "docs/design.md",
+    "expires_in": 300
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+`path` はフォルダーのアップロードのときだけ設定されます (それ以外は `null`)。R78 より前のアップロードでは、`sha256` は `null` です。
+
+**エラー:**
+- `-32004 "attachment not found"`: その添付ファイルがない、または別のワークスペースにある。
+- `attachment_id` が UUID でないとき、または MinIO が URL に署名できないときは `-32603`。
+
+## リポジトリとシークレット
+
+### `repositories.status`
+
+context-svc が、接続されたリポジトリのインデックス作成の進捗を報告します。
+
+- **呼び出し元:** context-svc のインデックス作成ジョブ (`repos/jobs.py`)。
+- **認証:** サービスガードのみ。
+- **効果:** `status` と `status_detail` を設定します (省略するとクリアされます)。`head_sha` は指定されたときに設定し、
+  `default_branch` は行に値がないときだけ設定し、`indexed_at` は ISO 8601 から設定します。その後、actor なしで `events.commit()` を実行します:
+  `entity: "repository"`、`action: "updated"`、`changes: {status, head_sha?}`。ブラウザはリアルタイムのフレームを受け取ります。
+
+<RpcParams service="work-svc" method="repositories.status" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "method": "repositories.status",
+  "params": {
+    "repository_id": "0193b8…",
+    "status": "ready",
+    "head_sha": "9f1c2ab…",
+    "indexed_at": "2026-12-16T14:40:00+00:00"
+  }
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{"jsonrpc": "2.0", "id": 12, "result": {"ok": true}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:**
+- `-32004 "repository not found"`。
+- `status` が `pending`、`indexing`、`ready`、`error` のいずれでもないとき、または日付や UUID が不正なときは `-32603`。
+
+### `secrets.github_token`
+
+**一つの** リポジトリ用の、短命な GitHub App インストールトークンを返します。App の秘密鍵が work-svc の外に出ることはありません。
+
+- **呼び出し元:** context-svc のインデックス作成ジョブ (`repos/jobs.py`)。クローンのために、デフォルトの `access: "read"` で呼びます。
+- **認証:** サービスガードのみ。Cedar のチェックも `NON_AGENTIC` のチェックもありません。
+- **認証情報:** ワークスペースのシークレット `github_app` (「Organization settings」)。なければ環境変数のフォールバック
+  `GITHUB_APP_ID`、`GITHUB_APP_PRIVATE_KEY_PATH`、`GITHUB_APP_INSTALLATION_ID`。
+- **インストール id:** リポジトリ行の `installation_id` (このワークスペースでリポジトリが接続されている場合)。なければ
+  保存済みまたは環境変数の id。それもなければ GitHub の `GET /repos/{full_name}/installation`。
+- **スコープ:** `read` = contents の読み取り + metadata の読み取り。`write` = contents の書き込み + pull requests の書き込み + metadata の
+  読み取り。トークンは、期限切れの 5 分前までプロセス内でキャッシュされます。
+
+<RpcParams service="work-svc" method="secrets.github_token" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "method": "secrets.github_token",
+  "params": {"workspace_id": "0193b2…", "full_name": "acme/web", "access": "read"}
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{"jsonrpc": "2.0", "id": 13, "result": {"token": "ghs_…", "expires_at": "2026-12-16T15:40:00Z"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:**
+- `-32010 "GitHub App is not configured (Organization settings → GitHub App)"`。
+- `-32011`: GitHub が拒否した、または `access` が `read` / `write` ではない (`unknown access 'x'`)。
+- `-32603`: 保存済みのシークレットを復号できない (`SECRETS_KEY` がない、または変わった)。
+
+### `secrets.openai_key`
+
+ワークスペースの OpenAI 接続と、エージェントが使ってよいモデルを返します。エージェントはこれ以外のモデルを使えません (R59)。
+
+- **呼び出し元:** oce-svc のモデルルーター (`utils/models.py`) と context-svc の埋め込み (`embed/provider.py`)。
+- **認証:** サービスガードのみ。ここでは `NON_AGENTIC` をチェックしません。呼び出し元の両方が自分でチェックします。
+- **未設定のとき:** `api_key: null`、`base_url: "https://api.openai.com/v1"`、`models: []`、
+  `default_model: null`、`updated_at: null`。その場合、開発環境では oce-svc が自分の環境変数にフォールバックします。
+- effort は `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` から選びます。
+
+<RpcParams service="work-svc" method="secrets.openai_key" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{"jsonrpc": "2.0", "id": 14, "method": "secrets.openai_key", "params": {"workspace_id": "0193b2…"}}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "result": {
+    "api_key": "sk-…",
+    "base_url": "https://api.openai.com/v1",
+    "models": [{"id": "gpt-5.2", "efforts": ["low", "medium", "high"], "default_effort": "medium"}],
+    "default_model": "gpt-5.2",
+    "updated_at": "2026-12-16T13:02:11.000000+00:00"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** シークレットを復号できないとき、または `workspace_id` が UUID でないときは `-32603`。
+
+<Callout type="warn" title="シークレットは平文の JSON で送られます">
+`secrets.github_token` と `secrets.openai_key` は、有効な認証情報を返します。これを守っているのは、`SERVICE_RPC_TOKEN` と、
+`/rpc` が外部からルーティングされないことだけです。ローカル開発以外では `SERVICE_RPC_TOKEN` を設定してください。
+</Callout>
+
+### `secrets.run_credentials`
+
+コードのランの GitHub アクセス、つまりランが作業する一つのリポジトリへの書き込みトークンを返します (R34)。oce-svc はこれをホスト上で
+使い、クローン、プッシュ、プルリクエストの作成を行います。このトークンがサンドボックスに入ることはありません。
+
+- **呼び出し元:** oce-svc の `features/execute.py`。`repository_id` を持つ Codex ランで呼びます。
+- **認証:** ラントークン方式のメソッドです。最初に [エージェントのツール](#agent-tools) のトークンとメンバーのチェックが適用されます。
+- **チェック (この順番):**
+  1. リポジトリがトークンのワークスペースにある。
+  2. ランにプロジェクトがあり、リポジトリにチームがないか、そのチームがプロジェクトのチームである。
+  3. エージェントを principal として、プロジェクトに対する Cedar `tool.fs_write`。
+- その後、`access: "write"` で `secrets.github_token` を再利用します。
+
+<RpcParams service="work-svc" method="secrets.run_credentials" />
+
+<Tabs items={['リクエスト', 'レスポンス']}>
+<Tab value="リクエスト">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "method": "secrets.run_credentials",
+  "params": {"run_token": "eyJhbGciOiJIUzI1NiIs…", "repository_id": "0193b8…"}
+}
+```
+
+</Tab>
+<Tab value="レスポンス">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "result": {
+    "github": {
+      "token": "ghs_…",
+      "expires_at": "2026-12-16T15:51:00Z",
+      "repo": "acme/web",
+      "default_branch": "main",
+      "host": "github.com",
+      "api": "https://api.github.com"
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+`default_branch` は `main` にフォールバックします。`api` は `GITHUB_API_URL` か `https://api.github.com` です。
+
+**エラー:**
+- トークンとメンバーのチェック (`-32003`)。
+- `-32004 "repository not found in this workspace"`。
+- `-32003 "the run's project does not own this repository"`。
+- `-32003 "Cedar denied 'tool.fs_write' on the project"`。
+- GitHub トークンの経路から来る `-32010`、`-32011`。
+
+## エージェント [#agents]
+
+### `agents.home`
+
+すべてのエージェントユーザーを、ホームのワークスペースと、有効かどうかと一緒に返します (R90)。oce-svc はこれを使って、自分のレジストリと
+OpenClaw Enterprise を work-svc に合わせます。エージェントが存在するかどうかを決めるのは work-svc だけです。
+
+- **呼び出し元:** oce-svc の reconcile ループ (`utils/occ_sync.py`)。起動の 5 秒後に呼び、そのあとは `OCE_RECONCILE_S` (600 秒) ごとに
+  呼びます。`workspace_id` は送りません。
+- **認証:** サービスガードのみ。ラントークンは使いません。エージェントのツールではないからです。
+- **ホーム**は、エージェントの最初のワークスペースメンバーシップです。あとから別のワークスペースに入っても、そこはホームではありません。
+- **コミット済みの行だけ。** 新しいセッションで読むので、保存がまだ終わっていないエージェントは含まれません。
+- 予約済みのキー `orchestrator` は決して含まれません (R89)。そのため、oce-svc は以前から残っているレジストリの行を無効にします。
+- `workspace_id` を渡すと、そこをホームとするエージェントだけを返します。
+
+oce-svc は、作成から 120 秒を過ぎたレジストリの行について、応答を次のように使います。ここにない、または有効でないエージェントは、
+向こうで `disabled` になります (その Agent は OpenClaw Enterprise から削除されます)。ここで有効なのに向こうで `disabled` のエージェントは、
+`active` に戻ります。ワークスペースのないレジストリの行には、ここのワークスペースが入ります。
+
+<RpcParams service="work-svc" method="agents.home" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "method": "agents.home", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "result": [
+    {"key": "coder", "workspace_id": "0193b8…", "user_id": "0193c1…", "is_active": true},
+    {"key": "qa-bot", "workspace_id": "0193b8…", "user_id": "0193c4…", "is_active": false}
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:**
+- `-32003 "agentic features are disabled (NON_AGENTIC=TRUE)"`。
+- `-32602 "workspace_id must be a uuid"`。
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/api.md` には `system.config` も `files.url` も載っておらず、エラーコードとしては `-32003` と `-32004` しか挙げていません。
+コードには両方のメソッドがあり、`-32602`、`-32603`、`-32010`、`-32011` も返します (上の各メソッドを参照してください)。
+`specs/rag-and-impact.md` は `files.url(attachment_id)` と書いていますが、コードでは `workspace_id` も必須です。
+</Callout>
+
+<Cards>
+  <Card title="三つの入口" href="/ja/docs/api" description="REST、JSON-RPC、リアルタイム: エンベロープとエラーコード。" />
+  <Card title="context-svc JSON-RPC" href="/ja/docs/api/rpc-context" description="sync 系のメソッドを呼ぶサービス。" />
+  <Card title="oce-svc JSON-RPC" href="/ja/docs/api/rpc-oce" description="ランと、work-svc を呼ぶエージェントのツール。" />
+  <Card title="Cedar におけるエージェント" href="/ja/docs/auth/agents" description="ラントークン、ルール、エージェントのポリシー。" />
+  <Card title="リアルタイム" href="/ja/docs/api/realtime" description="これらの書き込みの後にブラウザが見るもの。" />
+</Cards>

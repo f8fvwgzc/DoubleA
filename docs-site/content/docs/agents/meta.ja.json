@@ -1,0 +1,11 @@
+{
+  "title": "エージェント",
+  "icon": "Bot",
+  "pages": [
+    "index",
+    "runs",
+    "tools",
+    "prompts",
+    "live-control"
+  ]
+}

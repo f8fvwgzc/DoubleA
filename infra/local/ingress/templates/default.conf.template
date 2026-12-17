@@ -1,0 +1,64 @@
+# DoubleA local ingress (R41): one port, the same host names as in the cloud (F5 there). specs/local-dev.md.
+#   doublea.localhost:8080          app: Vite (host :5173) + /api -> work-svc (host :8100). /rpc is never routed.
+#   localhost:8080                  Microsoft Entra ID callbacks only (Entra takes plain http only on localhost)
+# The official image renders this template with envsubst: only INGRESS_WORK_PORT, INGRESS_VITE_PORT.
+
+upstream doublea_work { server host.docker.internal:${INGRESS_WORK_PORT}; }  # work-svc (default 8100)
+upstream doublea_vite { server host.docker.internal:${INGRESS_VITE_PORT}; }  # Vite (default 5173)
+
+map $http_upgrade $connection_upgrade { default upgrade; "" close; }
+
+log_format doublea '$remote_addr "$host" "$request_method $uri" $status $body_bytes_sent $request_time';
+
+# Unknown Host (DNS rebinding, typos): drop.
+server {
+  listen 8080 default_server;
+  access_log off;
+  return 444;
+}
+
+# ---------- the app ----------
+server {
+  listen 8080;
+  access_log /var/log/nginx/access.log doublea;
+  server_name doublea.localhost;
+  client_max_body_size 50m;
+
+  location /rpc { return 404; }  # service-to-service JSON-RPC: never public (also not under /api)
+  location /api/v1/rpc { return 404; }
+
+  location /api/ {
+    proxy_pass http://doublea_work;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;  # /api/v1/ws
+    proxy_set_header Connection $connection_upgrade;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;  # SSE: /api/v1/stream, run streams
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+  }
+
+  location / {  # Vite dev server, incl. its HMR WebSocket
+    proxy_pass http://doublea_vite;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_read_timeout 3600s;
+  }
+}
+
+# ---------- Microsoft Entra ID redirect host ----------
+server {
+  listen 8080;
+  access_log /var/log/nginx/access.log doublea;
+  server_name localhost;
+
+  location /api/v1/auth/entra/ {
+    proxy_pass http://doublea_work;
+    proxy_set_header Host $http_host;
+  }
+  location / { return 302 http://doublea.localhost:8080$request_uri; }
+}

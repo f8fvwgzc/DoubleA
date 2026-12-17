@@ -1,0 +1,182 @@
+---
+title: 信頼性の目標（SLO）
+description: 99.9 % の可用性目標、DoubleA が計測する SLI、エラーバジェット、そして今それを計測するために何があるか。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/context-svc/app/main.py" />
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/work-svc/app/models/platform.py" />
+  <Src path="services/oce-svc/app/models/runs.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="k8s/apps/services.yaml" />
+  <Src path="specs/deploy.md" />
+</Sources>
+
+このページが答える問いは 1 つです。「DoubleA は 99.9 % の時間利用できる」とは何を意味し、それをどう確かめるのか。
+用語（SLI、SLO、エラーバジェット）を定義し、DoubleA が計測するものを挙げ、バジェットを分単位で示し、
+現在のコードに何があるかを率直に述べます。
+
+<Callout type="warn" title="結果ではなく目標">
+99.9 % は**設計上の目標**です。DoubleA にはまだ本番デプロイも、負荷テストも、メトリクスのパイプラインもありません。
+このページは目標が達成されているとは一切述べていません。どう達成し、どう計測するかを述べています。
+</Callout>
+
+## 3 つの用語
+
+<Steps>
+<Step>
+### SLI: 何を計測するか
+
+**サービスレベル指標**（SLI）は、有効なイベントに対する良いイベントの比率です。たとえば「失敗しなかった API リクエストの割合」です。
+
+$$
+\text{SLI} = \frac{N_\text{good}}{N_\text{valid}}
+$$
+
+ここで:
+- $N_\text{good}$ はうまくいったイベントの数です（サーバーエラーなしで応答したリクエスト、時間内に届いたフレーム）。
+- $N_\text{valid}$ は数に入るイベントの数です（サービスに届き、クライアント側の誤りではなかったリクエスト）。
+</Step>
+<Step>
+### SLO: SLI の目標
+
+**サービスレベル目標**（SLO）は、ある期間における SLI の目標値です。DoubleA の目標は、下記の REST 可用性 SLI について
+**直近 30 日間で 99.9 %** です。
+</Step>
+<Step>
+### エラーバジェット: 失敗してよい量
+
+**エラーバジェット**は、SLO を破らずに失敗してよい部分です。
+
+$$
+B = (1 - \text{SLO}) \cdot T
+$$
+
+ここで:
+- $B$ はバジェットで、単位は $T$ と同じです（分、またはリクエスト数）。
+- $\text{SLO}$ は目標を小数で表したものです（99.9 % = 0.999）。
+- $T$ は期間（30 日 = 43 200 分）、またはその期間の有効なリクエスト数です。
+
+バジェットが残っている間、チームはリリースを続けます。使い切ったら、信頼性の作業を優先します。
+詳しい数式（バーンレート、アラート、直列と並列の構成）は [SLO の数学](/ja/docs/math/slo) にあります。
+</Step>
+</Steps>
+
+## バジェットを数字で見る
+
+期間 30 日 = 43 200 分。1 年 = 365 日 = 525 600 分。
+
+| SLO | 30 日あたりのバジェット | 1 年あたりのバジェット |
+|---|---|---|
+| 99 % | 432 分（7.2 時間） | 5 256 分（87.6 時間） |
+| **99.9 %** | **43.2 分** | **525.6 分（8.76 時間）** |
+| 99.95 % | 21.6 分 | 262.8 分（4.38 時間） |
+| 99.99 % | 4.32 分 | 52.6 分 |
+
+同じバジェットをリクエスト数で数えます。平均 50 リクエスト/秒と**仮定**します（計測値ではなく仮定です）。
+
+$$
+N = 50 \cdot 86\,400 \cdot 30 = 129\,600\,000
+\qquad
+B_\text{req} = (1 - 0.999) \cdot N = 129\,600
+$$
+
+ここで:
+- $N$ は 30 日間の有効なリクエスト数です（毎秒 50 × 1 日 86 400 秒 × 30 日）。
+- $B_\text{req}$ は、SLO 99.9 % のとき、その 30 日間で失敗してよいリクエスト数です。
+
+## DoubleA が計測する SLI <Status value="planned" />
+
+ブラウザは work-svc とだけ通信するので、主な SLI は ingress か work-svc に置きます。99.9 % の目標を持つ SLI は 1 つだけで、
+残りはそれぞれもっと緩い目標を持ちます。以下の目標値はすべて**提案**です。
+
+| SLI | 良いイベント | 有効なイベント | 提案する目標 | 計測する場所 |
+|---|---|---|---|---|
+| REST 可用性 | レスポンスのステータスが 500 未満 | すべての `/api/v1/*` リクエスト。ただし 4xx の応答と長時間のストリーム（`/stream`、`/ws`、`/agentic/runs/{id}/stream`、`/agentic/chat`）を除く | **99.9 % / 30 日** | ingress のアクセスログ、または work-svc の計時ミドルウェア |
+| REST レイテンシ | 300 ms 以内に応答 | 同じ集合から、ランを待つエージェント系ルート（`propose-tasks`）を除いたもの | リクエストの 95 %（p95 ≤ 300 ms）、99 % が ≤ 1 s | 同じ場所で、所要時間のヒストグラムとして |
+| リアルタイム配信の遅延 | 書き込みのコミットから 2 秒以内に `sync` フレームがブラウザに届く | すべてのライブ `sync` フレーム | 99 % | ブラウザ（フレームがコミット時刻を持つようになってから） |
+| ラン開始のレイテンシ | ランが 30 秒（チャット）または 5 分（コード）以内に `queued` を抜ける | 開始したすべてのラン | 95 % | `oce.runs`: `started_at - created_at` |
+| グラフの鮮度 | context-svc の遅れが work-svc に対して 60 秒以内 | 1 分ごとのサンプル | 99 % | `sync.head`（work-svc）から `last_sync_id`（context-svc の `/healthz`）を引いた値 |
+
+4xx の応答を除く理由: 401、403、404、409、422 は、サービスは正しく動き、リクエストが誤っていたか許可されていなかったことを意味します。
+これを数に入れると、バグのあるクライアントがバジェットを消費できてしまいます。5xx（500、502、503）はサービス側の責任なので、悪いイベントとして数えます。
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>フレーム受信時刻"] --> I["<b>Ingress</b><br/>リクエストごとのステータス + 所要時間"]
+  I --> W["<b>work-svc</b><br/>REST · SSE · WS"]
+  W --> PG[("Postgres<br/>activity_log.created_at")]
+  W --> R[("Redis<br/>pub/sub")]
+  W -. async .-> C["<b>context-svc</b><br/>/healthz last_sync_id"]
+  W --> O["<b>oce-svc</b><br/>runs.created_at / started_at"]
+  I --> S1["SLI: REST 可用性"]
+  I --> S2["SLI: REST レイテンシ"]
+  B --> S3["SLI: リアルタイムの遅延"]
+  O --> S4["SLI: ラン開始のレイテンシ"]
+  C --> S5["SLI: グラフの鮮度"]
+```
+
+## 計測のために今あるもの
+
+ギャップは正直に書きます。コードにはヘルスエンドポイントと生のタイムスタンプはありますが、メトリクス、トレース、ダッシュボード、アラートはありません。
+
+| もの | 状態 | 得られるもの |
+|---|---|---|
+| work-svc `GET /healthz` → `{"ok": true}` | <Status value="built" /> | 「プロセスが応答する」こと。Postgres や Redis は確認**しません**。 |
+| context-svc `GET /healthz` | <Status value="built" /> | `status`、`neo4j`（`RETURN 1` を実行）、`node_types`、`edge_types`、`last_sync_id`、`index_queue` |
+| oce-svc `GET /healthz` → `{"ok": true, "non_agentic": …}` | <Status value="built" /> | 「プロセスが応答する」こと。Postgres や Redis の確認はありません。 |
+| ログ | <Status value="built" /> | INFO レベルの Python `logging`、uvicorn のアクセスログ（メソッド、パス、ステータス）。リクエストの所要時間はありません。 |
+| データ内のタイムスタンプ | <Status value="built" /> | `activity_log.created_at`、`oce.runs.created_at` / `started_at` / `finished_at`。ラン開始のレイテンシを SQL でオフライン計算するには十分です |
+| グラフ遅延の入力 | <Status value="built" /> | work-svc の RPC `sync.head` と context-svc の `last_sync_id` |
+| Readiness プローブ | 保留 | `k8s/apps/` にあるフェーズ 1 の古いマニフェストは `replicas: 1` で `/healthz` を使います。Kubernetes は保留中で、開発はローカルで動かします |
+| リクエストのメトリクス（ルートとステータス別の件数、所要時間のヒストグラム） | <Status value="planned" /> | コードには何もありません。Prometheus も OpenTelemetry もありません |
+| work-svc → context-svc / oce-svc をまたぐトレース | <Status value="planned" /> | コードには何もありません |
+| リアルタイムフレームのコミット時刻 | <Status value="planned" /> | `sync` フレームが持つのは時刻ではなく `sync_id` なので、ブラウザではまだ遅延を計測できません |
+| ダッシュボード、バーンレートアラート、負荷テスト | <Status value="planned" /> | ありません |
+
+## 目標をどう達成するか <Status value="planned" />
+
+<Steps>
+<Step>
+### まず計測する
+
+work-svc に計時ミドルウェアを 1 つ追加し、ルートとステータス別にリクエストを数え、所要時間を記録します。
+それをエクスポートします（Prometheus または OpenTelemetry）。これがなければ、SLO について何も言えません。
+</Step>
+<Step>
+### 単一障害点をなくす
+
+現在はどの部品も 1 つずつしか動いていません。計画は、ingress の背後に work-svc のレプリカを少なくとも 2 つ置き、Redis にレプリカと
+フェイルオーバーを用意し、Postgres に高可用性のスタンバイを置くことです（デプロイの仕様では Azure Postgres Flexible Server を指定しています）。
+各部品が 1 つずつでは 99.9 % に届かない理由は [SLO の数学](/ja/docs/math/slo) に、
+負荷に対して必要なコピー数は [キャパシティ](/ja/docs/reliability/capacity) にあります。
+</Step>
+<Step>
+### 任意の処理をリクエスト経路から外す
+
+これはすでに設計に入っています。context-svc へのグラフ同期は投げっぱなし（fire and forget）で、検索やリポジトリ概要は、
+context-svc が落ちているとき全体を失敗させず `503` を返します。[レジリエンス](/ja/docs/reliability/resilience) を参照してください。
+</Step>
+<Step>
+### ログインにとって Redis が何を意味するか決める
+
+現在、Redis は認証済みの**すべての**リクエストの経路上にあります。トークンミドルウェアが Redis で `revoked:<jti>` を確認するからです。
+Redis が落ちていると、その呼び出しが例外を投げ、リクエストは 500 で失敗します。99.9 % を現実的にするには、高可用な Redis か、
+明確な fail-open / fail-closed のルールが必要です。
+</Step>
+<Step>
+### 単発のエラーではなくバーンレートでアラートする
+
+長い期間と短い期間の両方でバジェットが速く消費されたら、担当者を呼び出します。しきい値は [SLO の数学](/ja/docs/math/slo) にあります。
+</Step>
+</Steps>
+
+<Cards>
+  <Card title="ボトルネックを避ける" href="/ja/docs/reliability/bottlenecks" description="負荷を分散させる設計上の選択と、負荷が最初に集中する場所。" />
+  <Card title="レジリエンス" href="/ja/docs/reliability/resilience" description="コードから見るリトライ、タイムアウト、冪等性、バックプレッシャー、縮退運転。" />
+  <Card title="キャパシティの計算" href="/ja/docs/reliability/capacity" description="前提を明示したワーカー、プール、ファンアウトの見積もり。" />
+  <Card title="SLO の数学" href="/ja/docs/math/slo" description="エラーバジェット、バーンレート、直列と並列の可用性。" />
+</Cards>

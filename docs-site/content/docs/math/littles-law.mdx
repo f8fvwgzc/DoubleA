@@ -1,0 +1,161 @@
+---
+title: Little's law
+description: L = λW, utilisation and the M/M/1 queue, worked on work-svc requests, realtime streams, the oce-svc run queue and the context-svc index worker.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/config.py" />
+  <Src path="services/oce-svc/app/seeds.py" />
+  <Src path="services/context-svc/app/repos/jobs.py" />
+</Sources>
+
+One small law sizes almost everything in a service: workers, connection pools, open streams, queues. This page states
+it, shows why it holds, applies it to four places in DoubleA, and explains why a queue that is 95 % busy is far worse
+than one that is 80 % busy. The limits quoted (pool sizes, workers, slots) are <Status value="built" />; every rate and
+duration in the examples is an **assumption**, labelled as such.
+
+## The law
+
+$$
+L = \lambda \cdot W
+$$
+
+where:
+- $L$ is the average number of items inside the system (requests in flight, runs in progress, open connections);
+- $\lambda$ is the average rate at which items arrive (per second);
+- $W$ is the average time one item spends inside (seconds).
+
+It holds for long-run averages of any stable system (items leave as fast as they arrive), whatever the distribution of
+arrivals or durations, and whatever happens inside.
+
+**Intuition.** A café serves 30 customers an hour and each stays 20 minutes ($1/3$ h). On average
+$30 \cdot 1/3 = 10$ people are inside. If you know two of the three numbers, you know the third. That is the whole trick:
+rates and times are easy to log, "how many at once" is what you must provision.
+
+## Worked examples in DoubleA
+
+<Steps>
+<Step>
+### Requests in flight in work-svc
+
+Assume 200 requests per second at peak and 40 ms average time in work-svc.
+
+$$
+L = 200 \cdot 0.040 = 8
+$$
+
+Eight requests are inside work-svc at any moment, on average. Each holds a Postgres connection for part of its time.
+Assume 20 ms of holding: $L_\text{db} = 200 \cdot 0.020 = 4$ busy connections, against a pool of 5 (+10 overflow) per
+process. Fine. But one route that holds a connection for 120 s at one call per 20 s adds $0.05 \cdot 120 = 6$:
+long waits, not traffic, fill pools.
+</Step>
+<Step>
+### Open realtime streams
+
+A stream is "an item in the system" too. Assume 1 200 tabs opened per hour, each open for 2 hours.
+
+$$
+L = \frac{1\,200}{3\,600}\ \text{s}^{-1} \cdot 7\,200\ \text{s} = 2\,400\ \text{streams}
+$$
+
+Each stream holds one Redis subscription connection and one asyncio task in work-svc, so that is also about 2 400
+Redis connections.
+</Step>
+<Step>
+### The oce-svc run queue
+
+Runs wait in `oce:queue`, then run while holding a slot. Split the time: $W = W_q + W_s$ (waiting + running).
+Little's law holds for each part on its own.
+
+Assume code runs arrive 6 per hour ($\lambda = 1/600$ per second) and run 15 minutes ($W_s = 900$ s):
+
+$$
+L_s = \lambda \cdot W_s = \frac{900}{600} = 1.5
+$$
+
+On average 1.5 code runs need a slot. The seeded `code-sandboxed` harness allows **one** run per agent per workspace.
+So the slots can never keep up (next section): the queue grows and $W_q$ grows with it. Little's law still reads the
+queue: by the time runs wait $W_q = 1\,800$ s, about $L_q = \lambda \cdot W_q = 1\,800 / 600 = 3$ runs are waiting. 1 800 s is also the point where a
+waiting run fails, because its run token is kept only that long in Redis.
+</Step>
+</Steps>
+
+## Utilisation
+
+With $c$ servers (workers, slots, processes) each able to finish $\mu$ items per second:
+
+$$
+\rho = \frac{\lambda}{c \cdot \mu}
+$$
+
+where:
+- $\rho$ is the utilisation: the share of time the servers are busy;
+- $c$ is the number of servers;
+- $\mu = 1 / W_s$ is the service rate of one server.
+
+If $\rho \ge 1$ the queue grows without limit: no tuning helps, only more servers or less work. For the code runs
+above: $\rho = (1/600) / (1 \cdot 1/900) = 1.5$. With $c = 3$ slots: $\rho = 0.5$.
+
+Equivalently $\rho = L_s / c$: runs in progress divided by slots. That is the quick check for every limit in oce-svc:
+the workers (5 per instance: `OCE_WORKERS` = 4, but at least `MAX_RUNS_PER_WORKSPACE` + 1), `MAX_RUNS_PER_WORKSPACE` (4)
+and the harness `max_concurrent`.
+
+## Why queues explode near 100 %
+
+The simplest queue model, **M/M/1**, has one server, random (Poisson) arrivals and random (exponential) service times.
+For it:
+
+$$
+W = \frac{1}{\mu - \lambda}
+\qquad
+W_q = \frac{\rho}{\mu - \lambda}
+\qquad
+L = \frac{\rho}{1 - \rho}
+$$
+
+where:
+- $W$ is the mean time in the system (waiting + service);
+- $W_q$ is the mean time waiting in the queue;
+- $L$ is the mean number in the system (check: $L = \lambda W$);
+- $\lambda \lt \mu$ is required, otherwise there is no steady state.
+
+Worked numbers with $\mu = 20$ per second (50 ms of work each):
+
+| $\lambda$ (per s) | $\rho$ | $W = 1/(\mu - \lambda)$ | Compared to empty (50 ms) |
+|---|---|---|---|
+| 10 | 0.50 | 100 ms | 2× |
+| 15 | 0.75 | 200 ms | 4× |
+| 18 | 0.90 | 500 ms | 10× |
+| 19 | 0.95 | 1 s | 20× |
+| 19.8 | 0.99 | 5 s | 100× |
+
+The factor is $1 / (1 - \rho)$. Going from 90 % to 99 % busy adds 10 % more load and multiplies the wait by 10. Real
+systems are not exactly M/M/1, but the shape is the same: keep peak utilisation around 0.6 to 0.7.
+
+### A single server in DoubleA
+
+context-svc indexes repositories with **one** worker, one repository at a time: a real single-server queue.
+Assume indexing takes 2 minutes on average ($\mu = 0.5$ per minute) and repositories ask to be indexed 0.4 times per
+minute ($\lambda = 0.4$):
+
+$$
+\rho = \frac{0.4}{0.5} = 0.8
+\qquad
+W = \frac{1}{0.5 - 0.4} = 10\ \text{min}
+\qquad
+W_q = \frac{0.8}{0.1} = 8\ \text{min}
+$$
+
+A sync request waits 8 minutes before its 2 minutes of work. At $\lambda = 0.45$ the total becomes 20 minutes. The
+queue de-duplicates a repository that is already queued or indexing, which lowers $\lambda$ a little, but the shape holds.
+
+<Cards>
+  <Card title="Capacity math" href="/en/docs/reliability/capacity" description="These formulas applied to all of DoubleA, with assumptions A1–A14." />
+  <Card title="Avoiding bottlenecks" href="/en/docs/reliability/bottlenecks" description="The queues and pools where this matters first." />
+  <Card title="SLO math" href="/en/docs/math/slo" description="Error budgets and serial vs parallel availability." />
+  <Card title="Fractional indexing" href="/en/docs/math/fractional-indexing" description="Ordering lists without renumbering." />
+</Cards>

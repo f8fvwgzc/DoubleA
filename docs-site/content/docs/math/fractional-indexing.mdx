@@ -1,0 +1,174 @@
+---
+title: Fractional indexing
+description: Ordering kanban columns and lists without renumbering. DoubleA's float sort_order today, midpoint insertion and its precision limit, base-62 string keys as the R52 option, and rebalancing.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/models/work.py" />
+  <Src path="services/work-svc/app/models/planning.py" />
+  <Src path="services/work-svc/app/models/people.py" />
+  <Src path="services/work-svc/app/schemas/work.py" />
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/features/tasks.py" />
+  <Src path="frontend/src/components/custom/board/columns.ts" />
+  <Src path="frontend/src/components/custom/board/place.ts" />
+  <Src path="frontend/src/components/custom/issue/IssueList.tsx" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+</Sources>
+
+When a user drags a card between two others, the app must store the new order. This page answers: how do you do
+that with **one** row write, instead of renumbering the whole list? It shows what DoubleA stores today, the midpoint
+trick, the point where floats run out of room, and the string-key alternative.
+
+## The problem
+
+Store positions as integers 1, 2, 3, … and moving the last card to the top means rewriting every row:
+$n$ writes for one drag, $n$ realtime events, and $n$ rows that two users can fight over. We want one write per move.
+
+## What DoubleA stores today
+
+| Fact | Status |
+|---|---|
+| `sort_order` is a `Float` column, default 0, on `issues`, `tasks`, `projects`, `milestones` and `favorites`. In Postgres that is `double precision` (IEEE 754, 64 bits). | <Status value="built" /> |
+| Issues: create does not take `sort_order` (it stays 0); `PATCH` accepts a `float`. Server order: priority (0 = none goes last), then `sort_order`, then `updated_at` newest first. | <Status value="built" /> |
+| Board columns and the status lists of team and project pages sort by `sort_order`, then `created_at` newest first (new issues all start at 0). The My issues page (`IssueList`) sorts by priority, then `updated_at`. | <Status value="built" /> |
+| Board and status list: dragging a card to a place in any column sets its status and its `sort_order`, the midpoint of its new neighbours (`between()` in `board/columns.ts`). When the neighbours tie (both 0), the smaller side of the tie gets spread orders too, one `PATCH` each (`board/place.ts`). | <Status value="built" /> |
+| Tasks: a task added in the UI gets `sort_order` = current number of tasks (append); accepted agent proposals get 0, 1, 2 …; lists order by `sort_order`, then `created_at`. | <Status value="built" /> |
+| Precision checks, rebalancing, string keys | <Status value="planned" /> (R52) |
+
+## Midpoint insertion
+
+To put an item between neighbours with keys $a$ and $b$ ($a \lt b$), give it the key halfway between:
+
+$$
+k = \frac{a + b}{2}
+$$
+
+where:
+- $k$ is the new item's key;
+- $a$ is the key of the item above;
+- $b$ is the key of the item below.
+
+At the ends there is only one neighbour: use $k = b - 1$ at the top and $k = a + 1$ at the bottom. An empty list starts at 0.
+
+**Worked example.** Cards A, B, C have keys 1, 2, 3.
+
+<Steps>
+<Step>
+### Move C between A and B
+
+$k = (1 + 2) / 2 = 1.5$. Order: A (1), C (1.5), B (2). One row written.
+</Step>
+<Step>
+### Insert D between A and C
+
+$k = (1 + 1.5) / 2 = 1.25$. Order: A (1), D (1.25), C (1.5), B (2). Again one row.
+</Step>
+<Step>
+### Keep inserting right below A
+
+1.125, 1.0625, … Each insert halves the gap. Eventually the gap is too small for a double to hold a value in between.
+</Step>
+</Steps>
+
+## How many halvings fit in a double
+
+A double stores 52 bits after the leading 1 of its mantissa. Between $2^{e}$ and $2^{e+1}$ the distance between two
+neighbouring doubles (one "ulp") is:
+
+$$
+\text{ulp}(x) = 2^{e - 52} \quad \text{for } 2^{e} \le x \lt 2^{e+1}
+$$
+
+Starting from a gap $g$, after $k$ inserts into the same spot the gap is $g / 2^{k}$. The midpoint stops being a new
+number when the gap reaches one ulp:
+
+$$
+k_\text{max} = \log_2 \frac{g}{\text{ulp}} = \log_2 g + 52 - e
+$$
+
+where:
+- $k_\text{max}$ is how many inserts in a row fit into the same gap;
+- $g$ is the starting gap between the two neighbours;
+- $e$ is the binary exponent of the keys ($e = 0$ for keys in $[1, 2)$, $e = 9$ for keys near 1 000);
+- $52$ is the number of stored mantissa bits.
+
+Worked numbers (checked by running the halving loop):
+
+| Neighbours | $e$ | Inserts before the midpoint equals a neighbour |
+|---|---|---|
+| 1 and 2 | 0 | **52** |
+| 1 000 and 1 001 | 9 | **43** |
+| 0 and 1 (keys shrink toward 0) | – | 1 074 (subnormal numbers give extra room) |
+
+So "about 52 halvings" is the practical budget for a hot spot such as "always drop at the top of In Progress".
+Detecting the end is easy: after computing $k$, check whether $k = a$ or $k = b$. If so, rebalance.
+
+## Rebalancing
+
+Rebalancing rewrites the keys of one list (one column, one issue's tasks) to evenly spaced values, for example
+1, 2, 3, …, in a single transaction. It costs $n$ writes, but it is rare: at least about 52 inserts at the same spot
+have to happen first. Two things to plan for:
+
+- **Realtime cost.** $n$ rows changed means $n$ `sync` events, each fanned out to every open stream. One "list
+  reordered" event is cheaper.
+- **Concurrency.** Two users rebalancing or inserting at the same time can collide. Lock the list's parent row
+  (`SELECT … FOR UPDATE` on the team or issue), the same way issue numbers are assigned today.
+
+## String keys: the R52 option <Status value="planned" />
+
+Floats have a fixed number of bits. Strings do not. A **fractional string key** is a number written in base 62 after an
+implied "0.", compared character by character. The digits, in ASCII order:
+
+```text
+0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz
+ 0 .. 9     10 ............. 35         36 ............. 61
+```
+
+Because ASCII order matches digit order, plain string comparison sorts the keys correctly. This is the style used by
+Figma's multiplayer editor and by the open-source `fractional-indexing` library.
+
+**Midpoint of two keys**, digit by digit:
+
+1. Copy the common prefix.
+2. At the first differing position, if the two digits differ by more than 1, take their middle digit. Done.
+3. If they are neighbours (for example `a` and `b`), keep the lower digit and take the midpoint of the rest of the
+   lower key against "the end" (digit 62).
+
+**Worked example.** Cards A, B, C have keys `a`, `b`, `c`.
+
+| Action | Midpoint | New key | Order |
+|---|---|---|---|
+| Move C between `a` and `b` | `a` and `b` are neighbours → keep `a`, then middle of 0 and 62 = 31 = `V` | `aV` | `a` · `aV` · `b` |
+| Insert D between `a` and `aV` | prefix `a`, then middle of 0 and 31 = 15 = `F` | `aF` | `a` · `aF` · `aV` · `b` |
+| Insert E between `a` and `aF` | prefix `a`, then middle of 0 and 15 = 7 | `a7` | `a` · `a7` · `aF` · `aV` · `b` |
+
+Keys grow instead of running out. One base-62 character holds $\log_2 62 \approx 5.95$ bits, so the 52 inserts that
+exhaust a double cost only about $52 / 5.95 \approx 9$ extra characters. Rebalancing becomes optional housekeeping
+(to keep keys short), not a correctness need.
+
+Rules that keep it correct:
+- **Never end a key with `0`.** `a0` means the same number as `a` but sorts after it, leaving no room between them.
+- **Byte order in Postgres.** Compare with `COLLATE "C"`. Byte order puts `aZ` before `aa` (`Z` is 35, `a` is 36); a
+  locale collation such as `en_US` puts `aa` first and breaks the order.
+- **Ties.** Two users who insert into the same gap at the same moment compute the same key. Order by `(sort_key, id)`
+  so the result is stable, or add a short random suffix.
+
+## Float or string?
+
+| | Float `sort_order` (today) | String key (R52 option) |
+|---|---|---|
+| Writes per move | 1 | 1 |
+| Inserts into one gap before trouble | about 52 (fewer for large keys) | unlimited; key grows about 1 character per 6 inserts |
+| Rebalancing | needed when the midpoint equals a neighbour | optional, to shorten keys |
+| Index and compare | native number | text with `COLLATE "C"` |
+| JSON and JavaScript | exact (both are IEEE doubles) | exact (strings) |
+| Schema change | none | new column + Alembic migration |
+
+<Cards>
+  <Card title="Estimates" href="/en/docs/math/estimates" description="The estimate scales and what their numbers mean." />
+  <Card title="Avoiding bottlenecks" href="/en/docs/reliability/bottlenecks" description="Why one write and one event per move matters for fan-out." />
+  <Card title="Little's law" href="/en/docs/math/littles-law" description="Sizing queues and workers." />
+  <Card title="SLO math" href="/en/docs/math/slo" description="Error budgets and availability." />
+</Cards>

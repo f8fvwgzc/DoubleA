@@ -95,9 +95,7 @@ spec:
             - { name: DB_USER, valueFrom: { secretKeyRef: { name: doublea-db, key: username } } }
             - { name: DB_PASS, valueFrom: { secretKeyRef: { name: doublea-db, key: password } } }
             - { name: DATABASE_URL, value: "postgresql+asyncpg://$(DB_USER):$(DB_PASS)@postgres:5432/doublea" }
-            - { name: OPENCLAW_URL, value: "http://openclaw:18789" }
-            - { name: OPENCLAW_GATEWAY_TOKEN, valueFrom: { secretKeyRef: { name: doublea-openclaw, key: gateway_token } } }
-            # Only used to tell whether a key is set; the key itself is used by OpenClaw.
+            # Dev fallback key (R58/R59); chat runs go to OpenClaw Enterprise (R88, not on k8s yet).
             - { name: OPENAI_API_KEY, valueFrom: { secretKeyRef: { name: doublea-openai, key: api_key, optional: true } } }
           readinessProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 5 }
           resources:

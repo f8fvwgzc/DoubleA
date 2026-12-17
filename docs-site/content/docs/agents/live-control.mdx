@@ -1,0 +1,198 @@
+---
+title: Live control
+description: Watch a run as it happens, resume after a dropped connection, and stop, pause, resume, message or approve it while it runs (R55).
+status: mixed
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/features/stream.py" />
+  <Src path="services/oce-svc/app/utils/events.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/runners/base.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/runners/codex.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="frontend/src/lib/runs/" />
+  <Src path="frontend/src/components/custom/runs/" />
+</Sources>
+
+R55 asks for two things. People watch a run live (every message, command and file change), and they can stop,
+pause, resume or send a message into the running thread. The transport must survive a dropped connection. The
+oce-svc side is built <Status value="built" />. The work-svc routes <Status value="in-progress" /> and the
+frontend run drawer <Status value="in-progress" /> are being built now. None of it has run against a live model.
+
+## Watching a run
+
+A run's events travel three hops: browser → work-svc → oce-svc. Each hop is Server-Sent Events.
+
+<Steps>
+<Step>
+### oce-svc streams the run
+
+`GET /v1/runs/{run_id}/events` starts with `retry: 2000`. Every event is one frame: `id:` is the run's `seq`,
+`event:` is the type and `data:` is the JSON payload. When nothing happens for 15 s (Redis `XREAD BLOCK 15000`), it
+sends a `: ping` comment. The stream ends after `run.finished`. It answers 403 when agentic features are off or the
+service token is wrong, and 404 for an unknown run.
+</Step>
+<Step>
+### It starts after the last event you saw
+
+The start point is the `Last-Event-ID` header when it is all digits, else `?since=`, else 0. If the Redis stream
+still holds the next `seq`, the catch-up comes from Redis and is complete. If Redis was trimmed or expired, it comes
+from `oce.run_events` (without the live-only `delta`, `command.output`, `diff` and `usage`), then from the Redis
+tail. Then it follows live and skips any `seq` it already sent.
+</Step>
+<Step>
+### work-svc relays it
+
+`GET /api/v1/agentic/runs/{id}/stream` first checks Cedar: `agent.use` on the workspace, the run must be in that
+workspace (404 otherwise), and `issue.read` on the run's issue. It forwards `Last-Event-ID` (or `?since=`) with the
+service token and passes the bytes through. If oce-svc fails, the relay sends its own `event: error` frame without
+an `id`, for example "oce-svc unreachable; reconnect to resume".
+</Step>
+<Step>
+### The browser reconnects
+
+The frontend follows the stream with `fetch`, because `EventSource` cannot send a Bearer header. Each reconnect
+sends `Last-Event-ID` = the last `seq` it applied. It stops on `run.finished` or a 4xx answer. Otherwise it retries
+after 1 s, doubling up to 15 s. This code is new and still changing.
+</Step>
+</Steps>
+
+The chat sidebar uses `POST /api/v1/agentic/chat` instead. It turns the same relay into simple events: `started`,
+`delta`, `approval`, `done` (agent and run id) and `error`. It has no resume; the full stream is the route above.
+A chat run runs on OpenClaw Enterprise (R88); when it fails (for example no OpenAI credits), the sidebar gets `error` with the reason.
+
+## Disconnect and resume
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant W as work-svc
+  participant O as oce-svc SSE
+  participant R as Redis stream
+  B->>W: GET stream, Last-Event-ID 0
+  W->>W: Cedar agent.use and issue.read
+  W->>O: GET events, Last-Event-ID 0
+  O->>R: catch up, then XREAD BLOCK 15 s
+  O-->>B: frames id 1 to 41 through the relay
+  Note over B,W: the connection drops after id 41
+  B->>B: wait 1 s, backoff up to 15 s
+  B->>W: GET stream, Last-Event-ID 41
+  W->>W: Cedar checks again
+  W->>O: GET events, Last-Event-ID 41
+  O->>R: does the stream still hold seq 42
+  alt Redis still has it
+    R-->>O: seq 42 onwards, deltas included
+  else trimmed or expired
+    O->>O: run_events after 41 from Postgres, then the Redis tail
+  end
+  O-->>B: id 42 onwards, no duplicates
+  O-->>B: run.finished, the stream ends
+```
+
+The `seq` is the only cursor. Nothing is sent twice. The one gap is the Postgres path: live-only events of that
+window (text deltas, command output, diffs, usage) are not replayed. The final text is still in `run.finished`.
+
+## Stop, pause, resume
+
+```mermaid
+flowchart LR
+  B["Browser"] -- "POST /runs/id/control" --> W["work-svc<br/>starter or agent.manage"]
+  W -- "runs.control" --> O["any oce-svc instance"]
+  O -- "PUBLISH oce:run:id:control" --> P[("Redis pub/sub")]
+  P --> I["instance that runs it"]
+  I --> X["Codex runner"]
+```
+
+Only the person who started the run, or someone with `agent.manage` on the workspace, may control it.
+`runs.control` takes `stop`, `pause` or `resume` (`runs.cancel` is `stop`) and answers `sent`.
+
+- A finished run gives `-32009` "run is …".
+- A queued run can only be stopped. It ends `canceled` ("canceled before start") with no instance involved. The
+  stop and the worker's start are both conditional writes, so a run stopped in the queue never starts. Pause or
+  resume give `-32009` "run has not started yet".
+- An `oce` run that waits for its Agent to deploy, or for a free agent slot, can be stopped too: the wait is
+  canceled and the run ends `canceled`.
+- If no instance listens on the channel, the answer is `-32010` "no oce-svc instance is running this run (lost lease)".
+
+Live control applies to Codex runs and to `oce` runs on OpenClaw Enterprise (R88).
+
+| Action | Codex run | `oce` run |
+|---|---|---|
+| stop | `turn/interrupt` (waits up to 15 s), the run ends `canceled`, the container is removed, no commit or PR | cancels the open OCC request, the run ends `canceled`; the native turn may finish in OCE, but no tool runs |
+| pause | `turn/interrupt`, keeps the thread, status `paused`, emits `run.paused` | cancels the open request, status `paused`, emits `run.paused`. In a tool round, the calls that have not started wait too; the call that is running finishes |
+| resume | status `running`, emits `run.resumed`, starts a new turn with the queued messages or "Continue where you stopped." | the same, after a pending tool round |
+
+### Waiting does not use up the run's time
+
+The harness `timeout_s` counts only while the run is `running`. While it is `paused`, or `waiting` for an approval,
+the clock is held, and `running` gives the rest of the time back. So a person's thinking time is not the agent's.
+A hold lasts 1 hour at most (`HOLD_MAX_S`): a run that waits longer fails with "timed out", so a forgotten pause does
+not keep its agent busy for good.
+
+<Callout type="warn" title="Known limit: the run token is shorter">
+work-svc run tokens live 30 minutes (60 for code runs). After a longer wait, work-svc refuses the run's tool calls
+as "invalid or expired run token", though the run itself may go on.
+</Callout>
+
+## Sending a message
+
+`POST /api/v1/agentic/runs/{id}/messages` with `text` (1 to 20000 chars) calls `runs.message`. The run must be
+`running`, `waiting` or `paused` (`-32009` otherwise). Empty text is `-32602`. Each message is shown as a
+`user.message` event.
+
+While a Codex turn runs, the text goes in with `turn/steer`. When paused, or when no turn runs, it waits for the
+next turn. An `oce` run cannot steer over HTTP: the message waits until the current answer ends (`queued: true`).
+
+## Approvals
+
+Codex runs ask for approval as the harness `approval` (`every-write` by default) says. A chat run on `oce` asks
+before a tool that changes shared work (a comment, a saved output, a new or changed issue, task, project or team)
+when the chat is set to "Ask before actions" (`input.approval: "ask"`, kind `tool`). The steps are the same.
+
+<Steps>
+<Step>
+### Codex asks
+
+`item/commandExecution/requestApproval` becomes kind `command`; `item/fileChange/requestApproval` becomes
+`file_change`. oce-svc stores an `oce.approvals` row (request redacted), sets the run `waiting` and emits
+`approval.needed` with `approval_id`, `kind`, `itemId`, `turnId`, `reason`, `command`, `cwd` and `grantRoot`.
+`runs.get` also lists pending approvals, so a page that reconnects can show them.
+</Step>
+<Step>
+### A person decides
+
+`POST /api/v1/agentic/runs/{id}/approvals/{approval_id}` with `decision`: `accept`, `acceptForSession`, `decline`
+or `cancel`. work-svc requires the starter or `agent.manage`, plus `issue.update` on the run's issue. oce-svc
+`runs.approve` checks that the approval belongs to the run (`-32004`) and is still `pending` (`-32009`).
+</Step>
+<Step>
+### The run goes on
+
+The runner marks the row `decided`, emits `approval.resolved` with the decision, sets the run back to `running`
+(or `paused`) and sends the decision to Codex, or runs or refuses the `oce` tool call. No answer within 900 s means
+`decline`, and the model is told so. An unknown value also becomes `decline`. A declined `oce` tool call counts
+against the run's tool limit like any other call ([Tools](/en/docs/agents/tools#the-tool-limit)). When an `oce` run ends while an
+approval is open (stopped, failed, timed out), the approval is closed as `cancel` with `approval.resolved`, so no
+card stays open on a finished run. Codex's own approvals do not do this yet.
+</Step>
+</Steps>
+
+<Callout type="warn" title="Code and docs disagree in small ways">
+`services/oce-svc/docs/runs.md` nests the request under `request` in `approval.needed`; the code puts the fields at
+the top level, and `approval.resolved` has no `by`. It mentions a `steered` flag on `user.message`; the code sets no
+flag. The approval status `expired` is declared but never set: a timeout is stored as `decided` with `decline`. oce-svc does
+not enforce the allowed `action` and `decision` values at the RPC layer; work-svc validates them first.
+</Callout>
+
+Through work-svc, `-32009` arrives as HTTP 409 and `-32010` (no instance holds the run) as 502.
+
+<Cards>
+  <Card title="Runs" href="/en/docs/agents/runs" description="Run states and the full event list." />
+  <Card title="Tools" href="/en/docs/agents/tools" description="What a run does between events." />
+  <Card title="Realtime" href="/en/docs/api/realtime" description="The other live channel: workspace events." />
+  <Card title="oce-svc JSON-RPC" href="/en/docs/api/rpc-oce" description="runs.control, runs.message, runs.approve." />
+</Cards>

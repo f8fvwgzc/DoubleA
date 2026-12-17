@@ -1,0 +1,136 @@
+---
+title: Cosine similarity
+description: Dot product, length and angle; why unit-length embeddings make cosine a dot product; where DoubleA's vector indexes and rerank use it.
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/app/graph/schema.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/app/embed/" />
+</Sources>
+
+This page explains how DoubleA measures that two texts "mean the same thing". Each text becomes an
+embedding, a list of 1536 numbers. Two embeddings are compared by the angle between them: the smaller
+the angle, the closer the meaning. That measure is cosine similarity.
+
+## The idea in plain words
+
+Think of each embedding as an arrow from the origin. Texts about the same topic point in roughly the same
+direction. How long the arrow is says little about meaning, so we compare only the direction. Arrows that
+point the same way score 1, arrows at a right angle score 0, opposite arrows score −1.
+
+## The formulas
+
+$$
+\mathbf{a}\cdot\mathbf{b}=\sum_{i=1}^{n} a_i b_i
+\qquad
+\lVert\mathbf{a}\rVert=\sqrt{\mathbf{a}\cdot\mathbf{a}}
+$$
+
+$$
+\cos(\mathbf{a},\mathbf{b})=\frac{\mathbf{a}\cdot\mathbf{b}}{\lVert\mathbf{a}\rVert\,\lVert\mathbf{b}\rVert}
+\qquad
+\mathrm{dist}_{\cos}(\mathbf{a},\mathbf{b}) = 1-\cos(\mathbf{a},\mathbf{b})
+$$
+
+Where:
+
+- $\mathbf{a}, \mathbf{b}$ are two embeddings with $n$ numbers each ($n = 1536$ in DoubleA).
+- $\mathbf{a}\cdot\mathbf{b}$ is the dot product: multiply position by position, then add up.
+- $\lVert\mathbf{a}\rVert$ is the length (Euclidean norm) of $\mathbf{a}$.
+- $\cos$ lies in $[-1, 1]$; the cosine distance $1-\cos$ lies in $[0, 2]$.
+
+## Why unit length makes cosine a dot product
+
+If both vectors have length 1, the denominator is $1 \cdot 1$, so $\cos(\mathbf{a},\mathbf{b}) = \mathbf{a}\cdot\mathbf{b}$.
+The squared Euclidean distance also becomes a function of the cosine alone:
+
+$$
+\lVert\mathbf{a}-\mathbf{b}\rVert^2 = \lVert\mathbf{a}\rVert^2 + \lVert\mathbf{b}\rVert^2 - 2\,\mathbf{a}\cdot\mathbf{b} = 2 - 2\cos(\mathbf{a},\mathbf{b})
+$$
+
+So for unit vectors, cosine, dot product and Euclidean distance all rank neighbours in the same order.
+The [OpenAI embeddings guide](https://developers.openai.com/api/docs/guides/embeddings) states that its
+embeddings have unit length and recommends cosine similarity.
+
+## Neo4j's 0-to-1 score
+
+Neo4j does not return the raw cosine. Its
+[vector index docs](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/vector-indexes/)
+define the cosine score as
+
+$$
+\mathrm{score}(\mathbf{a},\mathbf{b}) = \frac{1+\cos(\mathbf{a},\mathbf{b})}{2} \in [0, 1]
+$$
+
+The function `vector.similarity.cosine` uses the same implementation as the index provider, per the
+[vector functions docs](https://neo4j.com/docs/cypher-manual/current/functions/vector/). The mapping keeps the
+order, so it never changes which neighbours win.
+
+## Worked example in 3 dimensions
+
+Take $\mathbf{a} = (1, 2, 2)$. Its length is $\sqrt{1+4+4} = 3$.
+
+| Other vector | Dot product with $\mathbf{a}$ | Lengths | $\cos$ | Neo4j score | $\lVert\mathbf{a}-\mathbf{b}\rVert^2$ of unit vectors |
+|---|---|---|---|---|---|
+| $(2, 1, 2)$ | $2+2+4 = 8$ | 3 · 3 | 0.8889 | 0.9444 | 0.2222 |
+| $(2, -2, 1)$ | $2-4+2 = 0$ | 3 · 3 | 0 | 0.5 | 2 |
+| $(-1, -2, -2)$ | $-1-4-4 = -9$ | 3 · 3 | −1 | 0 | 4 |
+| $(2, 4, 4)$ | $2+8+8 = 18$ | 3 · 6 | 1 | 1 | 0 |
+
+The last row is $2\mathbf{a}$: twice as long, same direction, so the cosine is still 1. After dividing by
+the lengths, $\hat{\mathbf{a}} = (\tfrac13, \tfrac23, \tfrac23)$ and $\hat{\mathbf{b}} = (\tfrac23, \tfrac13, \tfrac23)$,
+and their plain dot product is $\tfrac{2+2+4}{9} = 0.8889$, the same cosine.
+
+## Intuition for 1536 dimensions
+
+- Each of the 1536 numbers is not a human concept; meaning is spread across all of them.
+- For two directions picked at random in $d$ dimensions, the cosine is centred on 0 with a standard
+  deviation of about $1/\sqrt{d}$, which is $0.0255$ for $d = 1536$. Random directions are almost always
+  near a right angle. Real text embeddings are not random, so compare scores with each other, not with 0.
+- One vector of 1536 float32 values takes $1536 \times 4 = 6144$ bytes (6 KB).
+
+## In DoubleA
+
+- <Status value="built" /> Four vector indexes, all `similarity: cosine` and `dimensions: 1536`, filtered by
+  workspace inside the index: `dx_vec_issue`, `dx_vec_task`, `dx_vec_comment`, `dx_vec_chunk`
+  (`indexes.vector` in the yaml). <Src path="services/context-svc/app/graph/schema.py" />
+- <Status value="built" /> The vector leg asks each index for its nearest `2 × limit` nodes and sorts all rows
+  by Neo4j's score. RRF then keeps only the order. <Src path="services/context-svc/app/features/search.py" />
+- <Status value="built" /> The rerank takes the cosine score of each candidate (a file or an uploaded document gets the best score of
+  its chunks), min-max scales it over the candidates, and mixes it with the fused score. Min-max scaling also
+  cancels Neo4j's $(1+\cos)/2$ mapping. <Src path="services/context-svc/app/features/rerank.py" />
+- <Status value="in-progress" /> Embeddings come from OpenAI `text-embedding-3-small` with the workspace's key.
+  Tests use a fake provider; a real run (workspace key, `NON_AGENTIC=FALSE`) is not ticked in the plan yet.
+
+### The rerank score
+
+With the default weights from `search.rerank` (fused 0.6, semantic 0.4, closed penalty 0.1):
+
+$$
+\mathrm{final}(d) = \frac{0.6\, s'(d) + 0.4\, \hat c(d)}{0.6 + 0.4} - 0.1 \cdot [\,d \text{ is Done or Canceled}\,]
+\qquad
+\hat c(d) = \frac{c(d) - c_{\min}}{c_{\max} - c_{\min}}
+$$
+
+Where:
+
+- $s'(d)$ is the group-normalised RRF score (see [RRF](/en/docs/math/rrf)).
+- $c(d)$ is the Neo4j cosine score; $c_{\min}$ and $c_{\max}$ are the lowest and highest among the candidates.
+- A candidate without a vector gets the mean of $\hat c$, so it is neither helped nor hurt. If all scores
+  are equal, $\hat c = 0.5$.
+- The penalty applies to issues and tasks only. Without a query vector only the penalty and MMR apply.
+
+<Callout type="warn" title="Spec and code differ">
+  specs/context-svc.md lists three vector indexes (`dx_vec_issue`, `dx_vec_comment`, `dx_vec_chunk`). The
+  yaml also declares `dx_vec_task`, and tasks are embedded (title + description).
+</Callout>
+
+<Cards>
+  <Card title="HNSW" href="/en/docs/math/hnsw" description="How the vector index finds neighbours without comparing every vector." />
+  <Card title="Reciprocal Rank Fusion" href="/en/docs/math/rrf" description="How the vector leg is merged with the others." />
+  <Card title="Vectors" href="/en/docs/knowledge/vectors" description="The embedding pipeline in DoubleA." />
+</Cards>

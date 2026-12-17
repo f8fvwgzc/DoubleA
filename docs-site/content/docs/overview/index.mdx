@@ -1,0 +1,153 @@
+---
+title: System map
+description: What DoubleA is, who uses it, and which parts talk to which.
+status: mixed
+---
+
+<Sources>
+  <Src path="spec.md" />
+  <Src path="specs/architecture.md" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="frontend/vite.config.ts" />
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/context-svc/app/main.py" />
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/work-svc/app/models/base.py" />
+</Sources>
+
+This page answers three questions. What is DoubleA? Who and what does it talk to? Which running parts
+does it have, and who calls whom? Start here, then follow the cards at the end.
+
+<StatusLegend />
+
+## What DoubleA is
+
+DoubleA is a project management app in the style of Linear, with an optional layer of AI agents.
+
+- Work has one fixed shape: **Workspace → Team → Project → Issue → Task**. One issue has many tasks.
+  There are no sub-issues.
+- Issue statuses are fixed and the same for every team: `Backlog`, `Ready`, `InProgress`, `Waiting`, `Done`,
+  `Canceled` (enum `Status` in <Src path="services/work-svc/app/models/base.py" />).
+- Priority, estimates, milestones, cycles, labels, views and comments work like Linear.
+- Agents are optional. One switch, `NON_AGENTIC`, turns every agent flow off. It is `TRUE` when it is
+  missing, so a fresh setup is a plain project tool. See [Feature flags](/en/docs/config/flags).
+
+```mermaid
+flowchart LR
+  W["<b>Workspace</b>"] -->|has many| T["<b>Team</b>"]
+  T -->|has many| P["<b>Project</b>"]
+  P -->|has many| I["<b>Issue</b><br/>Backlog · Ready · InProgress<br/>Waiting · Done · Canceled"]
+  I -->|has many| K["<b>Task</b>"]
+```
+
+## Who uses it
+
+The login roles in the code are `platform_admin`, `workspace_admin`, `member` and `guest` (enum `Role`).
+Cedar adds two derived roles: `team_owner` (whoever created a team) and `project_lead`. Agents are users too,
+with `kind = agent`. Details: [Auth and Cedar](/en/docs/auth).
+
+<Callout type="warn" title="Spec and code differ">
+`spec.md` lists a `workspace_owner` role. The code has no such role: the login roles are the four above, and
+ownership exists only at team level (`team_owner`).
+</Callout>
+
+## Context diagram
+
+The outside view (C4 level 1). People use DoubleA in a browser. DoubleA talks to two outside systems,
+and only when an admin has configured them.
+
+```mermaid
+flowchart TB
+  M["<b>Workspace members and admins</b><br/>plan and track work"]
+  PA["<b>Platform admin</b><br/>creates workspaces in the console"]
+  subgraph DX["DoubleA"]
+    S["<b>DoubleA</b><br/>issues, tasks, boards<br/>+ optional agents"]
+  end
+  GH["<b>GitHub</b><br/>one GitHub App per workspace"]
+  OA["<b>OpenAI API</b><br/>models + embeddings"]
+  M -->|browser, HTTPS| S
+  PA -->|browser, HTTPS| S
+  S -->|"installation tokens, snapshots,<br/>branch + pull request"| GH
+  S -->|"list models, chat, Codex,<br/>embeddings"| OA
+```
+
+- **GitHub**: read snapshots of repositories and, for code runs, a branch and a pull request.
+  See [Integrations](/en/docs/config/integrations).
+- **OpenAI**: only with agents on. The key is saved per workspace in Organization settings.
+  Embeddings are also off while `NON_AGENTIC=TRUE`.
+
+## Container diagram
+
+The inside view (C4 level 2). The browser talks **only** to work-svc. work-svc calls the other services over
+JSON-RPC.
+
+```mermaid
+flowchart TB
+  B["<b>Browser</b><br/>frontend · Vite + SolidJS · :5173"]
+  IN["<b>Ingress</b><br/>Vite proxy or nginx :8080 · F5 later"]
+  W["<b>work-svc</b><br/>FastAPI · :8100"]
+  C["<b>context-svc</b><br/>FastAPI · :8101"]
+  O["<b>oce-svc</b><br/>FastAPI · :8102"]
+  GW["<b>OpenClaw Enterprise</b><br/>R88 · via OCC"]
+  SB["<b>Codex app-server</b><br/>sandbox container per run"]
+  PG[("<b>Postgres + pgvector</b><br/>:5442 · schemas work, oce")]
+  R[("<b>Redis</b><br/>:6389")]
+  N[("<b>Neo4j</b><br/>:7484 / :7697")]
+  S3[("<b>MinIO</b><br/>:9100")]
+  B -->|"/api REST, SSE, WS"| IN --> W
+  W -->|JSON-RPC /rpc| C
+  W -->|JSON-RPC /rpc| O
+  C -->|JSON-RPC /rpc| W
+  O -->|"JSON-RPC /rpc (run token)"| W
+  O -.->|"chat, plan runs (R88)"| GW
+  O -->|"docker run, stdio"| SB
+  SB -->|MCP /mcp| O
+  W --> PG
+  W --> R
+  W --> S3
+  O --> PG
+  O --> R
+  C --> N
+  C --> S3
+  C --> R
+```
+
+How to read it:
+
+1. The browser sends every call to `/api`. Today the Vite dev server proxies it to work-svc. Later an
+   F5 ingress does that (nginx stands in for it locally). <Status value="in-progress">local ingress</Status>
+2. work-svc checks the token, asks Cedar, writes Postgres, and publishes a realtime event on Redis.
+3. work-svc pushes every committed change to context-svc (`graph.ingest`). context-svc also pulls missed
+   changes from work-svc (`sync.events`).
+4. With agents on, work-svc starts runs in oce-svc. oce-svc runs code tasks in a Codex sandbox container. Chat
+   and plan runs go to OpenClaw Enterprise (R88): every DoubleA agent is its own OCE Agent (R90, not yet run live). Agent tools
+   call back into work-svc with a short-lived run token, and Cedar checks every call.
+5. `/rpc` is service to service only. The ingress never routes it.
+
+<Callout type="warn" title="Spec and code differ">
+`spec.md` says context-svc stores data in "Neo4j CE, Postgres + pgvector". The code uses Neo4j (graph and
+vector indexes), MinIO (code blobs) and Redis (embedding cache). It has no Postgres dependency
+(<Src path="services/context-svc/pyproject.toml" />). The Postgres image still ships pgvector, and work-svc's first
+migration creates the `vector` extension.
+</Callout>
+
+## Where each part lives
+
+| Part | Folder | Status |
+|---|---|---|
+| frontend | <Src path="frontend/src/" /> | <Status value="built" /> |
+| work-svc | <Src path="services/work-svc/" /> | <Status value="built" /> |
+| context-svc | <Src path="services/context-svc/" /> | <Status value="built" /> |
+| oce-svc | <Src path="services/oce-svc/" /> | <Status value="built">no end-to-end run yet</Status> |
+| Shared JSON-RPC + flag reader | <Src path="libs/common/doublea_common/" /> | <Status value="built" /> |
+| Local infra (Docker Compose) | <Src path="infra/local/" /> | <Status value="built" /> |
+| Kubernetes, F5, Azure | <Src path="k8s/" /> (parked) | <Status value="planned" /> |
+
+Ports, stacks and make targets for each part: [Services](/en/docs/overview/services).
+
+<Cards>
+  <Card title="One request, step by step" href="/en/docs/overview/request-flow" description="Browser to Postgres to every open tab, and the service-to-service calls." />
+  <Card title="Services" href="/en/docs/overview/services" description="Job, port, stack, store and folders of each service." />
+  <Card title="What is built" href="/en/docs/overview/status" description="Built, in progress and planned, across the whole system." />
+  <Card title="Run it locally" href="/en/docs/config" description="From an empty machine to a running app." />
+</Cards>

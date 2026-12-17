@@ -1,0 +1,130 @@
+---
+title: PageRank
+description: ランダムサーファーのスコア、ダンピング、ダングリングノード、べき乗法と、DoubleA のコード解析にある手書き実装をそのまま説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/code/analysis.py" line={233} />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="specs/context-svc.md" />
+</Sources>
+
+このページでは、DoubleA がリポジトリをインデックスした後、すべてのファイル、クラス、インターフェース、関数、
+メソッドに保存する `pagerank` の値を説明します。この値はコードの一部がどれだけ中心的かを表します。つまり、呼び出し、
+インポート、継承、包含を通じて、コードベースのどれだけの部分がそこに行き着くかを示します。
+
+## 考え方をひとことで
+
+コードグラフの中を歩き回る読者を想像してください。各ステップで、読者は確率 $d$ で出ていくエッジを 1 本たどるか
+（呼び出し、インポート、「contains」リンク）、確率 $1-d$ で飽きてランダムなノードにジャンプします。多くのステップの後、
+各ノードに滞在した時間の割合がそのノードの PageRank です。多くのノードから指されるノードはスコアが高くなり、
+指しているノード自体のスコアが高ければさらに高くなります。
+
+## 数式
+
+$$
+PR(v) = \frac{1-d}{N} + d\sum_{u \to v}\frac{PR(u)}{\deg^+(u)}
+$$
+
+各記号の意味は次のとおりです。
+
+- $v$ はノードです。和はエッジ $u \to v$ を持つすべてのノード $u$ にわたって取ります。
+- $N$ はノードの数です。
+- $d$ はダンピング係数で、ジャンプせずにエッジをたどる確率です（ここでは 0.85）。
+- $\deg^+(u)$ は $u$ から出ていくエッジの数です。
+- すべての $PR$ の値は正で、合計は 1 になります。
+
+DoubleA はエッジの重みを使うため、$\deg^+(u)$ は出ていく重みの合計 $W_u$ になり、各エッジは
+$w_{uv}/W_u$ の割合を渡します。
+
+## ダングリングノード
+
+出ていくエッジを持たないノード（何も呼び出さない関数のような「シンク」）は、毎ラウンドランクを吸い込んでしまい、
+合計が 1 を下回って漏れていきます。一般的な対処法であり、DoubleA も採用しているのは、シンクのランクをすべてのノードに
+均等に配ることです。
+
+$$
+PR_{t+1}(v) = \frac{1-d}{N} + \frac{d}{N}\sum_{s \in S} PR_t(s) + d\sum_{u \to v} PR_t(u)\,\frac{w_{uv}}{W_u}
+$$
+
+ここで $S$ は $W_s = 0$ のノードの集合、$t$ はラウンド数です。
+
+## べき乗法と収束
+
+すべてのノードで $PR_0(v) = 1/N$ から始め、更新を何度も繰り返し適用します。この更新は任意の 2 つの
+ランクベクトルを近づけます。ジャンプの部分は両者で同じであり、エッジをたどっても両者の合計
+（$L_1$）の差が増えることはないため、差は 1 ラウンドごとに少なくとも係数 $d$ だけ縮みます。
+
+$$
+\lVert PR_t - PR^{*} \rVert_1 \le d^{\,t}\,\lVert PR_0 - PR^{*} \rVert_1 \le 2\,d^{\,t}
+$$
+
+$d = 0.85$ で 40 ラウンドなら、$2 \cdot 0.85^{40} \approx 0.003$ です。これはすべてのノードにわたる合計誤差の
+最悪ケースの上限です。実際のグラフは通常もっと早く収束します。
+
+## 計算例: 4 ノード
+
+エッジは A→B、A→C、B→C、B→D、C→D で、重みはすべて 1 です。D は何も呼び出さないため、シンクです。$N = 4$、$d = 0.85$ とします。
+
+すべて 0.25 から始めるラウンド 1 では、基本値は $\frac{0.15}{4} + \frac{0.85 \cdot 0.25}{4} = 0.090625$ です（ジャンプ + D から配られる
+ランク）。次に、B は A から $0.85 \cdot \frac{0.25}{2}$ を受け取り、C は A の半分と B の半分を、D は B の半分と
+C のすべてを受け取ります。
+
+| ラウンド | A | B | C | D | 合計 |
+|---|---|---|---|---|---|
+| 0 | 0.2500 | 0.2500 | 0.2500 | 0.2500 | 1 |
+| 1 | 0.0906 | 0.1969 | 0.3031 | 0.4094 | 1 |
+| 2 | 0.1245 | 0.1630 | 0.2467 | 0.4658 | 1 |
+| 3 | 0.1365 | 0.1894 | 0.2587 | 0.4154 | 1 |
+| 40 | 0.1284 | 0.1830 | 0.2608 | 0.4278 | 1 |
+
+最終的にすべてから呼び出される D が 1 位になります。どこからも指されない A は最下位ですが、ジャンプ項のおかげで
+0 にはなりません。40 ラウンド後の値は、このグラフに対する NetworkX 自身の `pagerank` と小数点以下 4 桁まで一致します。
+
+## DoubleA での実装
+
+`analysis.py` は `nx.pagerank` を **呼び出しません**。NetworkX のグラフに対して独自のべき乗法を実行します。
+
+```python title="services/context-svc/app/code/analysis.py"
+def _pagerank(G: nx.DiGraph, d: float = 0.85, rounds: int = 40) -> dict[str, float]:
+    """Plain power iteration (no scipy needed)."""
+    n = G.number_of_nodes()
+    if not n:
+        return {}
+    rank = dict.fromkeys(G, 1.0 / n)
+    out_w = {u: sum(w for _, _, w in G.out_edges(u, data="weight", default=1.0)) for u in G}
+    for _ in range(rounds):
+        sink = sum(rank[u] for u in G if not out_w[u])
+        new = dict.fromkeys(G, (1 - d) / n + d * sink / n)
+        for u, v, w in G.edges(data="weight", default=1.0):
+            new[v] += d * rank[u] * w / out_w[u]
+        rank = new
+    return rank
+```
+
+- <Status value="built" /> ダンピング $d = 0.85$、ちょうど 40 ラウンド、許容誤差のチェックなし、一様な初期値、シンクは
+  均等に配分します。<Src path="services/context-svc/app/code/analysis.py" line={233} />
+- <Status value="built" /> グラフは有向で、1 つのリポジトリを保持します。ノードはファイル、クラス、インターフェース、
+  関数、メソッドです。エッジは重み 1 の `contains`（ファイルまたはクラスからその定義へ）、`imports`（ファイルからファイルへ）、
+  `inherits`（クラスから基底クラスへ）と、重みが呼び出し回数 ÷ 解決された呼び出し先の数である `calls` です。
+  そのため、ランクは呼び出し元から呼び出し先へ、インポートする側からインポートされるファイルへ流れます。
+- <Status value="built" /> 結果は各ノードに `pagerank`（小数点以下 6 桁）として保存され、`code.symbol` が返します。
+  検索の順位付けには使われません。また「god nodes」は PageRank ではなく次数で選ばれます。
+  <Src path="services/context-svc/app/features/agent.py" />
+- 比較のために挙げると、NetworkX の
+  [`pagerank`](https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.link_analysis.pagerank_alg.pagerank.html)
+  はデフォルトで `alpha=0.85`、`max_iter=100` を使い、変化が `len(G) * tol`（`tol=1e-06`）を下回ると停止します。
+  また、デフォルトでダングリングノードを一様に配分します。NetworkX 3.7 では SciPy が必要ですが、
+  context-svc は SciPy をインストールしていません。そのため、コードは独自のループを持っています。
+
+<Callout type="warn" title="仕様とコードの相違">
+  specs/context-svc.md では、PageRank が「Analysis (NetworkX)」の下に記載されています。コミュニティ、媒介中心性、循環は実際に
+  NetworkX を使っていますが、PageRank は NetworkX のグラフに対する手書きのべき乗法です。
+</Callout>
+
+<Cards>
+  <Card title="コミュニティとモジュラリティ" href="/ja/docs/math/louvain" description="同じ解析から得られるもう 1 つのグラフ指標です。" />
+  <Card title="コードグラフ" href="/ja/docs/knowledge/code" description="リポジトリがこのグラフになる仕組みです。" />
+  <Card title="DoubleA を支える数学" href="/ja/docs/math" description="すべての数学ページの一覧です。" />
+</Cards>

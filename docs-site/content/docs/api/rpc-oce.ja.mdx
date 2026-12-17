@@ -1,0 +1,1602 @@
+---
+title: oce-svc JSON-RPC
+description: "エージェントランタイムである oce-svc (:8102) の全 JSON-RPC メソッドです。エージェント、エージェント提案、ハーネスとスキル、ラン、モデル、システム状態、そして REST ルートを扱います。"
+status: built
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/features/rpc.py" />
+  <Src path="services/oce-svc/app/features/registry.py" />
+  <Src path="services/oce-svc/app/features/proposals.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/features/stream.py" />
+  <Src path="services/oce-svc/app/features/mcp.py" />
+  <Src path="services/oce-svc/app/features/model_sync.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="services/oce-svc/app/utils/occ_sync.py" />
+  <Src path="services/oce-svc/app/utils/openai_text.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/oce-svc/docs/api.md" />
+  <Src path="services/oce-svc/docs/oce.md" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="specs/oce-svc.md" />
+  <Src path="specs/agent-runs.md" />
+</Sources>
+
+このページでは oce-svc の JSON-RPC メソッドをすべて挙げ、呼び出し元、チェック内容、戻り値を説明します。
+oce-svc はエージェントランタイムです。ポート 8102 で待ち受け、`POST /rpc` で JSON-RPC 2.0 に応答します。
+呼び出すのは work-svc だけです。現在のメソッド数は <Fact k="rpc.oce-svc" /> で、すべてコードに実装されています。
+
+<Callout type="info" title="デフォルトでは無効">
+`NON_AGENTIC=TRUE` のとき、`POST /rpc` の呼び出しはすべて `-32003` で拒否されます。`NON_AGENTIC` が未設定の場合は `TRUE` とみなします。
+このとき oce-svc はシードも行わず、ランワーカーも起動しません。
+</Callout>
+
+## 呼び出し元
+
+```mermaid
+flowchart LR
+  B["ブラウザ"] -->|"REST /api/v1/agentic/*"| W["<b>work-svc</b><br/>FastAPI · :8100"]
+  W -->|"JSON-RPC /rpc"| O["<b>oce-svc</b><br/>エージェントランタイム · :8102"]
+  W -->|"SSE ランイベント (中継)"| O
+  X["Codex サンドボックス<br/>ランごとに 1 コンテナ"] -->|"POST /mcp, ブリッジキー"| O
+  O -->|"secrets.*, ラントークン付きのエージェントツール"| W
+  O -->|"context.issue · search · neighbors"| C["<b>context-svc</b><br/>:8101"]
+  O -.->|"chat · plan のラン"| G["OpenClaw Enterprise<br/>R90 · エージェントごとに Agent 1 つ · OCC 経由"]
+  O -->|"プロンプトエンハンサー"| AI["OpenAI"]
+  O --- S[("Postgres スキーマ oce<br/>Redis")]
+```
+
+1. **work-svc** は唯一の JSON-RPC 呼び出し元です。まず自前の Cedar チェック (`agent.use`、`agent.manage` など) を行い、
+   それから oce-svc を呼びます。oce-svc のエラーは HTTP (`oce-svc: <message>`) に変換します。`-32602` と `-32012` → 400、
+   `-32003` → 403、`-32004` → 404、`-32009` → 409、`-32013` → 503、それ以外 → 502 です。oce-svc に到達できない場合は 503 です。
+2. **work-svc** はランのイベントストリーム (`GET /v1/runs/{run_id}/events`) もブラウザへ中継します。
+3. **Codex** はランごとのサンドボックス内から、ツールを使うために `/mcp` を呼びます。ラントークンは渡されません。
+
+oce-svc からの外部呼び出しは次のとおりです。work-svc の `secrets.openai_key` (モデルルーター)、`agents.home` (リコンサイル、R90)、
+ラントークン付きのエージェントツール。context-svc の `context.issue` (コンテキストパック)、`context.search` と `context.neighbors`
+(ナレッジツール、R90)。そしてプロンプトエンハンサーのための OpenAI への直接呼び出しです。chat と plan のランは、コントロールプレーン OCC を通じて
+OpenClaw Enterprise (R88) へ送られます。各ランは、**エージェント自身の OCE の Agent** とチャットします (R90)。
+`agents.upsert`、`agents.disable`、`models.sync`、reconcile ループが、OCC をエージェントと OpenAI 設定に合わせます。
+実環境ではまだ動かしていません (確認時に OpenAI のクレジットがなかったため)。[ラン](/ja/docs/agents/runs) を参照してください。
+
+## ガードとパラメータ
+
+<Steps>
+<Step>
+
+### NON_AGENTIC
+
+`POST /rpc` はまずこのフラグを確認します。オンの場合は HTTP 200 で次を返します。
+`{"jsonrpc": "2.0", "id": null, "error": {"code": -32003, "message": "agentic features are disabled (NON_AGENTIC=TRUE)"}}`
+
+</Step>
+<Step>
+
+### サービストークン
+
+`SERVICE_RPC_TOKEN` が設定されている場合、`x-service-token` ヘッダーが一致する必要があります。一致しないと `-32003 "service token required"` になります。
+
+</Step>
+<Step>
+
+### パラメータ
+
+`params` はオブジェクトでなければなりません。
+
+- `runs.start` は pydantic モデルを 1 つ受け取るため、パラメータはフラットで検証されます。不正な値は `-32602 "Invalid params"` になり、`data` に pydantic のエラーが入ります。
+- `agents.upsert`、`skills.upsert`、`harness.upsert` も、1 つの dict パラメータを同じ方法で検証します。
+- その他のメソッドはキーワード引数を受け取ります。未知のキーは `-32602` になります。必須キーが欠けていると `-32603` になります。
+- 単純なパラメータは型チェックされません。`action` と `decision` もここではチェックしません。work-svc が先にリクエストボディを検証するためです。
+  UUID 文字列の形式が不正な場合は `-32603` になります。
+
+</Step>
+</Steps>
+
+## REST ルート
+
+<Status value="built" /> `/rpc` のほかに、oce-svc には次のルートがあります。
+
+| ルート | 内容 | ガード |
+|---|---|---|
+| `POST /rpc` | JSON-RPC 2.0。単一呼び出しまたはバッチ | NON_AGENTIC、次にサービストークン |
+| `GET /rpc/methods` | `{"methods": [...]}`。ソート済みのメソッド名 | なし |
+| `GET /v1/runs/{run_id}/events?since=N` | 1 つのランの Server-Sent Events。再開可能 | NON_AGENTIC または不正なサービストークン: 403。未知のラン: 404 |
+| `POST /mcp` | MCP (streamable HTTP、JSON で応答)。Codex ラン用のツールブリッジ | NON_AGENTIC: 403。未知または期限切れのブリッジキー: 401 |
+| `GET /mcp`、`DELETE /mcp` | 405 (サーバーストリームなし) と 204 | なし |
+| `GET /healthz` | `{"ok": true, "non_agentic": false}` | なし |
+
+イベントストリームは `retry: 2000` から始まります。各フレームは `id: <seq>`、`event: <type>`、`data: <json>` を持ちます。
+`Last-Event-ID` は `?since=` より優先されます。そのため接続が切れても、欠落も重複もなく再開できます。
+15 秒間何も送られないと `: ping` コメントを送ります。ストリームは `run.finished` の後に終了します。イベントの種類は [ラン](/ja/docs/agents/runs) を参照してください。
+
+```text title="GET /v1/runs/0193…a01/events?since=2 (Codex の code ラン)"
+retry: 2000
+
+id: 3
+event: delta
+data: {"text": "Added the role picker. ", "item_id": "msg_1"}
+
+id: 4
+event: run.finished
+data: {"status": "succeeded", "error": null, "output": "Added the role picker. All tests pass.", "result": {"git": {…}}}
+```
+
+<Callout type="warn" title="ドキュメントとコードの食い違い">
+`services/oce-svc/docs/api.md` には、`NON_AGENTIC=TRUE` のときすべてのルートが拒否すると書かれています。しかしコードでは、`GET /healthz`、
+`GET /rpc/methods`、`GET /mcp`、`DELETE /mcp` にガードがありません。これらはエージェントのデータを返しません。
+</Callout>
+
+## エラーコード
+
+| コード | 意味 | 例 |
+|---|---|---|
+| `-32003` | 禁止 | NON_AGENTIC がオン、サービストークンが誤っている。 |
+| `-32004` | 見つからない | `agent 'x' not found`、`harness 'x' not found`、`run not found`、`approval not found`、`proposal not found`。 |
+| `-32009` | 競合 | `run id already used`、`run is succeeded`、`run has not started yet`、`approval is decided`、`proposal is already accepted`、`agent 'x' belongs to another workspace`。 |
+| `-32010` | リース喪失 | このランを実行中の oce-svc インスタンスがないため、制御メッセージを受け取る相手がいない。 |
+| `-32012` | 未設定 | ワークスペースに OpenAI 接続がない、または有効なモデルがない (R59)。 |
+| `-32013` | 再試行 | work-svc が `secrets.openai_key` に応答しない。`models.sync` が変更を記録できない。`agents.upsert` で OpenClaw Enterprise が新しいエージェント、または再び有効にしたエージェントを受け取らなかった (R90: 何も保存されない)。OpenAI がプロンプトエンハンサーを拒否した、または応答しなかった。どれなのかはメッセージが示す。work-svc は 503 を返す。 |
+| `-32602` | 不正なパラメータ | 検証エラー、未知のパラメータ、`chat runs need input.message`、`empty message`。 |
+| `-32603` | 内部エラー | 不正な UUID、パラメータの欠落、その他すべての例外。 |
+| `-32601` | メソッドが見つからない | 未知のメソッド名。 |
+
+## 全メソッド
+
+<RpcTable service="oce-svc" />
+
+以下の例では、`0193…` は完全な UUID の省略です。行はすべてのカラムを含んで返ります。UUID と日時は文字列です。
+
+## エージェント
+
+<Status value="built" /> エージェントレジストリです。バージョン管理されたプロンプトを持つプロファイルを保持します (R23、R36)。エージェントのキーは
+全ワークスペースを通して一意です。work-svc は自身の `users` 行 (`kind = agent`) を通じてエージェントをワークスペースに紐づけます。R90 以降は、
+レジストリの行もそのホームの `workspace_id` と、エージェント自身の `model` と `effort` を持ちます。有効なエージェントは、それぞれ
+OpenClaw Enterprise の Agent 1 つでもあります。名前はエージェントのキーです。
+
+組み込みのエージェントはありません (R89)。oce-svc はエージェントをシードしないので、誰かが `agents.upsert` で作成するまで `agents.list` は `[]` を返します。
+このページの例に出てくるキー (`planner`、`coder`、`assistant`) は、誰かが作成したエージェントです。
+
+### `agents.list`
+
+全エージェントをキー順に、プロンプトを除いて返します。`workspace_id` を渡すと、そのワークスペースをホームとするエージェントだけを返します。
+
+- **呼び出し元:** work-svc の `features/agent_pick.py` です。ルートが `agent_key` を受け取らず、エージェントを選ぶ必要があるとき (R89) と、エージェントを設計できるエージェントを返すルート (R90) が呼びます。UI のエージェント一覧は、work-svc 自身の `users` テーブルから作られます。
+- `model` と `effort` はエージェント自身のものです。`null` はワークスペースの既定を意味します。
+
+<RpcParams service="oce-svc" method="agents.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "agents.list", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": [
+    {
+      "key": "coder",
+      "name": "Coder",
+      "description": "Does a task in the repository and opens a pull request.",
+      "kind": "custom",
+      "status": "active",
+      "harness_key": "code-sandboxed",
+      "skills": ["code-review"],
+      "prompt_version": 1,
+      "can_propose_agents": false,
+      "workspace_id": "0193…e01",
+      "model": null,
+      "effort": null,
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    },
+    {
+      "key": "planner",
+      "name": "Planner",
+      "description": "Proposes tasks for an issue.",
+      "kind": "custom",
+      "status": "active",
+      "harness_key": "plan-safe",
+      "skills": ["task-breakdown", "estimation"],
+      "prompt_version": 1,
+      "can_propose_agents": false,
+      "workspace_id": "0193…e01",
+      "model": "gpt-5.6-terra",
+      "effort": "high",
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+### `agents.get`
+
+1 つのエージェントを、現在のプロンプトバージョンと一緒に返します。
+
+- **呼び出し元:** work-svc の `GET /api/v1/agentic/agents/{key}` (編集フォーム) と `features/codex_threads.py` です。
+- `prompt` は `version`、`profile` (構造化されたレイヤー 2)、`body` (レンダリング済みの Markdown)、`hash` (body の sha256) を持ちます。
+
+<RpcParams service="oce-svc" method="agents.get" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 2, "method": "agents.get", "params": {"key": "planner"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "key": "planner",
+    "name": "Planner",
+    "description": "Proposes tasks for an issue.",
+    "kind": "custom",
+    "status": "active",
+    "harness_key": "plan-safe",
+    "skills": ["task-breakdown", "estimation"],
+    "prompt_version": 1,
+    "can_propose_agents": false,
+    "workspace_id": "0193…e01",
+    "model": "gpt-5.6-terra",
+    "effort": "high",
+    "created_at": "2026-12-16T14:30:00Z",
+    "updated_at": "2026-12-16T14:30:00Z",
+    "prompt": {
+      "version": 1,
+      "profile": {"role": "You plan software work for a project team.", "goals": ["Small, testable tasks"]},
+      "body": "# You are Planner\n\nYou plan software work for a project team.\n\n## Goals\n- Small, testable tasks",
+      "hash": "9b1f…"
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "agent 'planner' not found"`。
+
+### `agents.upsert`
+
+エージェントを、レジストリと OpenClaw Enterprise の両方に作成または更新します (R90)。プロンプトの本文が変わると新しいプロンプトバージョンが
+作られます。ランは開始時のバージョンを使い続けます。
+
+- **呼び出し元:** work-svc の `PUT /api/v1/agentic/agents` と、エージェント提案の承認です。work-svc は先に `users` 行とメンバーシップを確保し、
+  コミットの前の**最後**のステップとしてこのメソッドを呼びます。失敗すると work-svc はロールバックします。`created_by` はその人のユーザー ID です。
+  `workspace_id` はエージェントのホームのワークスペースです。work-svc がエージェントの `users` 行を作ったばかりのときは `new: true` を送ります。
+  それ以外のときはこのパラメータを省きます (デフォルトは `false`)。
+- レジストリに書き込んだあと、oce-svc は OpenClaw Enterprise にエージェント自身の Agent を作成または更新します。Namespace `dw-<ワークスペース ID>` に、
+  Configuration 1 つと、キーを名前にした Agent 1 つです。新しい Agent は**停止した**ままにします。デプロイするのはランです。この処理を最大 90 秒待ちます。
+- **新しいエージェントは、すべてか、何もなしかです。** それまで有効でなかったエージェントの場合、OpenAI が未設定なら `-32012`、
+  OpenClaw Enterprise が止まっている、処理中、または拒否した場合は `-32013` `<理由>: the agent was not created` (無効だったエージェントでは
+  `…was not enabled again`) を返し、レジストリは元に戻します。work-svc はこの文をそのまま 503 のテキストにするので、単独で読んで意味が通る
+  必要があります。`<理由>` は同期全体のエラーか、このエージェント 1 つについて OCC が返した内容です。OCC が 1 つのエージェントを拒否しても、
+  ワークスペースのほかのエージェントの同期は止まりません。
+- **`new: true` のときは、残っていた行から何も引き継ぎません。** この呼び出しのあとに work-svc 側で作成が失敗すると、どのエージェントのものでもない
+  レジストリの行が残ることがあります。`new: true` では、送らなかったフィールドは残っていた行の値ではなくデフォルトになります
+  (`can_propose_agents` は false、モデルとエフォートはワークスペースの既定)。別のワークスペースの、有効でない行が残っていた場合は、
+  呼び出し元のワークスペースに移し、古いプロンプトバージョンを削除します。別のワークスペースの**有効な**行は、常に `-32009` です。
+- **同じエージェントへの同時の保存は、1 つずつ順に処理します** (行ロック)。2 つ目は 1 つ目が保存した内容を読み、次のプロンプトバージョンを作ります。
+- **編集は必ず保存されます。** OpenClaw Enterprise に到達できないとき、応答は `oce.synced: false` と `reason` を持ち、reconcile ループが
+  あとで仕上げます。プロンプトやスキルの編集は OpenClaw Enterprise の何も変えません。プロンプトはチャットのリクエストごとに送るからです。
+- 送らなかったフィールドは保存済みの値を保ちます (`model`、`effort`、`can_propose_agents`)。`model` / `effort` を `null` で送ると、
+  ワークスペースの既定を意味します。
+- プロンプト本文は `profile` から作られます。`profile` がない場合は、`instructions` (なければ `description`、それもなければ `You are <name>.`) がロールになります。
+- 新しいバージョンが書き込まれるのは、本文のハッシュが変わったときだけです。保存のたびに `status` は `active` に戻ります。
+
+<RpcParams service="oce-svc" method="agents.upsert" />
+
+`agent` のフィールド:
+
+<TypeTable
+  type={{
+    key: { type: 'string', description: 'ケバブケース、2〜80 文字、英字で始まる。work-svc の users.agent_key と同じ。', required: true },
+    name: { type: 'string', description: '1〜200 文字。', required: true },
+    description: { type: 'string', default: '""' },
+    harness_key: { type: 'string', description: '存在する必要がある。存在しなければ -32004。', default: '"chat-safe"' },
+    skills: { type: 'string[]', default: '[]' },
+    profile: { type: 'object | null', description: 'レイヤー 2: role、goals、do、dont、output_format、examples。', default: 'null' },
+    instructions: { type: 'string | null', description: 'profile がないときにロールとして使うプレーンテキスト。', default: 'null' },
+    kind: { type: '"custom" | "system"', default: '"custom"' },
+    model: { type: 'string | null', description: 'エージェント自身のモデル (R90)。新規または変更のときは、ワークスペースで有効である必要がある。そうでなければ -32602。null = ワークスペースの既定。', default: '保存済みの値を保つ' },
+    effort: { type: '"none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null', description: 'エージェント自身の推論エフォート。モデルが許可するものである必要がある。null = モデルの既定。', default: '保存済みの値を保つ' },
+    can_propose_agents: { type: 'boolean | null', description: '「May design new agents」: エージェントに agents_propose ツールを与える (R32)。work-svc はワークスペース管理者のときだけ送る。null は保存済みの値を保つ。', default: '保存済みの値を保つ (新しいエージェントは false)' },
+  }}
+/>
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "agents.upsert",
+  "params": {
+    "agent": {
+      "key": "qa-bot",
+      "name": "QA bot",
+      "description": "Checks pull requests.",
+      "harness_key": "chat-safe",
+      "skills": ["code-review"],
+      "instructions": "You review pull requests.",
+      "model": "gpt-5.6-terra",
+      "effort": "medium"
+    },
+    "workspace_id": "0193…e01",
+    "created_by": "0193…f03",
+    "new": true
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests.",
+    "kind": "custom",
+    "status": "active",
+    "harness_key": "chat-safe",
+    "skills": ["code-review"],
+    "prompt_version": 1,
+    "can_propose_agents": false,
+    "workspace_id": "0193…e01",
+    "model": "gpt-5.6-terra",
+    "effort": "medium",
+    "created_at": "2026-12-17T10:02:11Z",
+    "updated_at": "2026-12-17T10:02:11Z",
+    "prompt": {
+      "version": 1,
+      "profile": {"role": "You review pull requests."},
+      "body": "# You are QA bot\n\nYou review pull requests.",
+      "hash": "4c2e…"
+    },
+    "oce": {
+      "state": "stopped",
+      "synced": true,
+      "agent_id": "agt_…",
+      "namespace_id": "ns_…",
+      "reason": null
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+結果の `oce`:
+
+| フィールド | 意味 |
+|---|---|
+| `state` | `absent`、`stopped`、`deploying`、`running`、`failed` のいずれか: OpenClaw Enterprise にあるエージェントの Agent の状態 |
+| `synced` | `true`: OpenClaw Enterprise が今の値を持っている。`false`: DoubleA にだけ保存されていて、あとで直される |
+| `agent_id`、`namespace_id` | OCC の ID、または `null` |
+| `reason` | 同期されていない理由 (文章)、または `null` |
+
+**エラー:** `-32602 "Invalid params"` (`data` に pydantic のエラー)、uuid でない `workspace_id`、`new must be true or false`、
+有効でないモデルやエフォート。`-32004 "harness 'x' not found"`。`-32009`
+`the agent key 'x' is used in another workspace: choose another key`。`-32012` OpenAI が未設定 (新しいエージェント)。
+`-32013 "<理由>: the agent was not created"` (新しいエージェント)、または `"<理由>: the agent was not enabled again"` (無効だったエージェント)。
+`<理由>` の例: `OpenClaw Enterprise is still working on this workspace`、
+`the old Agent 'qa-bot' is still being removed from OpenClaw Enterprise: try again in a minute`。
+
+### `agents.disable`
+
+エージェントを `disabled` にし、その Agent を OpenClaw Enterprise から削除します (R90)。以降、`runs.start` はこのエージェントを拒否します。
+
+- **呼び出し元:** work-svc の `DELETE /api/v1/agentic/agents/{key}` です。work-svc は先に `users.is_active = false` を設定し、この呼び出しのあとでコミットします。予約済みのキー `orchestrator` は work-svc が拒否します (409)。`agents.upsert` のあとで作成が失敗したときの取り消しにも使います。oce-svc に到達できないとき、または oce-svc が `-32004` (そのキーの行がない) を返したときも、work-svc は無効化をコミットします。そのあと reconcile ループがこちら側の行を `disabled` にし、Agent を削除します。
+- OpenClaw Enterprise が原因で失敗することはありません。OpenClaw Enterprise が止まっているか、ランがまだその Agent を使っているとき、`oce.removed` は `false` になり、`reason` が付きます。reconcile ループがあとで削除します。
+
+<RpcParams service="oce-svc" method="agents.disable" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 4, "method": "agents.disable", "params": {"key": "qa-bot", "workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests.",
+    "kind": "custom",
+    "status": "disabled",
+    "harness_key": "chat-safe",
+    "skills": ["code-review"],
+    "prompt_version": 1,
+    "can_propose_agents": false,
+    "workspace_id": "0193…e01",
+    "model": "gpt-5.6-terra",
+    "effort": "medium",
+    "created_at": "2026-12-17T10:02:11Z",
+    "updated_at": "2026-12-17T10:15:40Z",
+    "oce": {"removed": true, "reason": null}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "agent 'qa-bot' not found"`。`-32009` エージェントが別のワークスペースのもの。`-32602` uuid でない `workspace_id`。
+
+### `agents.prompt_versions`
+
+エージェントのプロンプトバージョンをすべて、新しい順に返します。未知のキーの場合は空のリストを返します。
+
+- **呼び出し元:** 現在 work-svc にはありません。
+
+<RpcParams service="oce-svc" method="agents.prompt_versions" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 5, "method": "agents.prompt_versions", "params": {"key": "qa-bot"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": [
+    {
+      "id": "0193…b21",
+      "agent_key": "qa-bot",
+      "version": 1,
+      "profile": {"role": "You review pull requests."},
+      "body": "# You are QA bot\n\nYou review pull requests.",
+      "hash": "4c2e…",
+      "created_by": "0193…f03",
+      "created_at": "2026-12-17T10:02:11Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+### `agents.enhance_prompt`
+
+大まかな説明を構造化プロファイルに変換し、現在のバージョンとの差分を示します。何も保存しません。
+
+- **呼び出し元:** work-svc の `POST /api/v1/agentic/agents/enhance-prompt` (`agent.manage`、または自分がオーナーのチームに対する `agent.create`)。
+- ワークスペースのデフォルトの有効なモデルを選び (R59)、ワークスペースのキーで **OpenAI を直接 1 回**呼びます (`POST {base_url}/responses`)。OpenClaw Enterprise の Agent は使いません (R90)。そのため、エージェントが 1 つもないワークスペースでも動きます。呼び出しは 100 秒までです。`workspace_id` がない場合は `.env` のフォールバックキーを使います。
+- OpenAI が拒否するか応答しないと、理由付きの `-32013` (クレジットなし、キーの誤り、レート制限、「OpenAI is not reachable right now: try again」「OpenAI did not answer in time: try again」) を返し、work-svc は 503 を返します。
+- `key` を渡すと、そのエージェントの現在のプロファイルがベースになり、`diff` は `current` から `proposed` への unified diff になります。
+- モデルが返したキーが有効なケバブケースでない場合、結果の `key` は `null` になります。
+
+<RpcParams service="oce-svc" method="agents.enhance_prompt" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "method": "agents.enhance_prompt",
+  "params": {"description": "a QA agent that checks PRs", "workspace_id": "0193…e01"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": {
+    "key": "qa-agent",
+    "name": "QA agent",
+    "description": "Reviews pull requests for bugs.",
+    "profile": {
+      "role": "You review pull requests for one team.",
+      "goals": ["Find bugs before style"],
+      "do": ["Quote the line you mean"],
+      "dont": ["Approve without reading the diff"],
+      "output_format": "A short list of findings."
+    },
+    "skills": ["code-review"],
+    "harness": "chat-safe",
+    "body": "# You are QA agent\n\nYou review pull requests for one team.\n\n## Goals\n- Find bugs before style",
+    "diff": "--- current\n+++ proposed\n@@ -0,0 +1,5 @@\n+# You are QA agent\n"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32012` (OpenAI が未設定、または有効なモデルがない)。`-32013` (OpenAI が拒否した、応答しなかった、または `the model did not return a usable profile: try again`)。
+
+## エージェント提案
+
+<Status value="built" /> エージェントがエージェントを設計し、人が承認します (R32)。提案はラン中の `agents_propose` ツールによってのみ作られ、
+RPC 経由では作られません。このツールを持つのは、`can_propose_agents` を付けて保存されたエージェントだけです。
+これらのメソッドを呼ぶ work-svc のルートは新しく追加されたものです。
+
+提案を書いたのはモデルなので、ツールが提案を作るときにチェックし、以下の 3 つのメソッドが応答するたびにもう一度チェックします。
+残すのは、決まった形のプロファイル項目、存在するスキル、エージェントが提案できるハーネス (`chat-safe`、`plan-safe`、`code-sandboxed`。
+それ以外は `chat-safe`) だけです。プロファイルをレンダリングできないとき、`body` は `""` になります。そのため、おかしな行が 1 つあっても
+一覧は壊れず、その行を却下することも承認することもできます。ツール自体は、未知のスキルを `-32602` と、存在するスキルの一覧で拒否します
+([ツール](/ja/docs/agents/tools#the-tools))。
+
+<Callout type="info" title="誰が提案できるか (R90)">
+組み込みのエージェントはありません (R89)。ワークスペース管理者が任意のエージェントに「May design new agents」のチェックを入れると、work-svc は
+`agents.upsert` で `can_propose_agents: true` を送ります。キー `orchestrator` は予約済みのままで、提案することもできません。
+以下の例の `orchestrator` は、R89 より前に提案を作ったエージェントのキーにすぎません。
+</Callout>
+
+### `agent_proposals.list`
+
+1 つのワークスペースの提案を新しい順に返します。各提案は、レンダリング済みのプロファイルである `body` を持ちます。
+
+- **呼び出し元:** work-svc の `GET /api/v1/agentic/agent-proposals?status=pending` (Cedar `agent.use`)。
+- `status` のデフォルトは `pending` です。`null` を渡すとすべてのステータスを返します。
+
+<RpcParams service="oce-svc" method="agent_proposals.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "agent_proposals.list",
+  "params": {"workspace_id": "0193…e01", "status": "pending"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": [
+    {
+      "id": "0193…b55",
+      "workspace_id": "0193…e01",
+      "run_id": "0193…a01",
+      "proposed_by": "orchestrator",
+      "key": "qa-bot",
+      "name": "QA bot",
+      "description": "Checks pull requests for project Web app.",
+      "profile": {"role": "You review pull requests."},
+      "skills": ["code-review"],
+      "harness_key": "chat-safe",
+      "team_ids": ["0193…d11"],
+      "project_ids": [],
+      "status": "pending",
+      "decided_by": null,
+      "created_at": "2026-12-17T10:00:02Z",
+      "decided_at": null,
+      "body": "# You are QA bot\n\nYou review pull requests."
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `workspace_id` の形式が不正な場合は `-32603`。
+
+### `agent_proposals.get`
+
+1 つの提案を返します。
+
+- **呼び出し元:** work-svc の承認ルートと却下ルートです。その後 work-svc は、提案が呼び出し元のワークスペースのものであること、
+  そしてその人が提案の各チームでエージェントを作成できることを確認します。
+
+<RpcParams service="oce-svc" method="agent_proposals.get" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 8, "method": "agent_proposals.get", "params": {"proposal_id": "0193…b55"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "result": {
+    "id": "0193…b55",
+    "workspace_id": "0193…e01",
+    "run_id": "0193…a01",
+    "proposed_by": "orchestrator",
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests for project Web app.",
+    "profile": {"role": "You review pull requests."},
+    "skills": ["code-review"],
+    "harness_key": "chat-safe",
+    "team_ids": ["0193…d11"],
+    "project_ids": [],
+    "status": "pending",
+    "decided_by": null,
+    "created_at": "2026-12-17T10:00:02Z",
+    "decided_at": null,
+    "body": "# You are QA bot\n\nYou review pull requests."
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "proposal not found"`。
+
+### `agent_proposals.decide`
+
+保留中の提案を `accepted` または `rejected` にします。エージェントは作成しません。
+
+- **呼び出し元:** work-svc の `POST /api/v1/agentic/agent-proposals/{id}/accept` (通常のフローでエージェントを作成した後。
+  まず `agents.upsert`) と `…/reject` です。`by` はその人のユーザー ID です。
+
+<RpcParams service="oce-svc" method="agent_proposals.decide" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "method": "agent_proposals.decide",
+  "params": {"proposal_id": "0193…b55", "decision": "accepted", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 9,
+  "result": {
+    "id": "0193…b55",
+    "workspace_id": "0193…e01",
+    "run_id": "0193…a01",
+    "proposed_by": "orchestrator",
+    "key": "qa-bot",
+    "name": "QA bot",
+    "description": "Checks pull requests for project Web app.",
+    "profile": {"role": "You review pull requests."},
+    "skills": ["code-review"],
+    "harness_key": "chat-safe",
+    "team_ids": ["0193…d11"],
+    "project_ids": [],
+    "status": "accepted",
+    "decided_by": "0193…f03",
+    "created_at": "2026-12-17T10:00:02Z",
+    "decided_at": "2026-12-17T10:04:30Z",
+    "body": "# You are QA bot\n\nYou review pull requests."
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "proposal not found"`、`-32009 "proposal is already accepted"` (または `rejected`)。
+
+## ハーネスとスキル
+
+<Status value="built" /> ハーネスプロファイルは、ランの実行方法 (ランナー、モデル、サンドボックス、承認、制限) を定めます。
+スキルはプロンプトに追加される SKILL.md の本文です (レイヤー 3)。シード: ハーネスは `chat-safe`、`plan-safe`、`code-sandboxed`、
+スキルは `task-breakdown`、`estimation`、`code-review`、`agent-design` です。
+
+### `harness.list`
+
+全ハーネスプロファイルをキー順に返します。
+
+- **呼び出し元:** work-svc です。各エージェントのランナーを知るために呼びます。`features/agent_pick.py` (キーが送られないときにどのエージェントが動くか、R89) と `features/codex_threads.py` (担当者が code エージェントかどうか) です。
+
+<RpcParams service="oce-svc" method="harness.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 10, "method": "harness.list", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": [
+    {
+      "key": "chat-safe",
+      "description": "Chat and Q&A through OpenClaw Enterprise. Tools: only what Cedar allows.",
+      "runner": "oce",
+      "model": "openai/gpt-5.6-terra",
+      "reasoning_effort": "medium",
+      "sandbox": "read-only",
+      "approval": "every-write",
+      "network": "off",
+      "output": "text",
+      "max_output_tokens": 2000,
+      "timeout_s": 300,
+      "max_tool_calls": 20,
+      "max_concurrent": 4,
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+### `harness.upsert`
+
+ハーネスプロファイルを作成または置き換えます。
+
+- **呼び出し元:** 現在 work-svc にはありません。
+- すべてのフィールドが書き込まれます。省略したフィールドはデフォルト値に戻るので、プロファイル全体を送ってください。
+- `model` と `reasoning_effort` はプロファイルが要求する値です。モデルルーターがそれらを使うのは、ワークスペース管理者が有効にしている場合だけです (R59)。
+
+<RpcParams service="oce-svc" method="harness.upsert" />
+
+`harness` のフィールド:
+
+<TypeTable
+  type={{
+    key: { type: 'string', description: 'ケバブケース、2〜80 文字。', required: true },
+    runner: { type: '"oce" | "codex"', description: '"oce": OpenClaw Enterprise (R88)。OCC 経由。', required: true },
+    description: { type: 'string', default: '""' },
+    model: { type: 'string', default: '"openai/gpt-5.6-terra"' },
+    reasoning_effort: { type: '"minimal" | "low" | "medium" | "high" | "xhigh" | "max"', default: '"medium"' },
+    sandbox: { type: '"read-only" | "workspace-write"', description: 'Codex のサンドボックスモード。', default: '"read-only"' },
+    approval: { type: '"every-write" | "on-request" | "never"', default: '"every-write"' },
+    network: { type: '"off" | "on"', description: 'サンドボックス内コマンドのネットワーク。', default: '"off"' },
+    output: { type: '"text" | "json"', default: '"text"' },
+    max_output_tokens: { type: 'integer', description: '100〜64000。', default: '2000' },
+    timeout_s: { type: 'integer', description: '10〜7200。ラン全体に対する値。', default: '600' },
+    max_tool_calls: { type: 'integer', description: '0〜500。', default: '20' },
+    max_concurrent: { type: 'integer', description: '1〜50。ワークスペースごと、エージェントごと。', default: '2' },
+  }}
+/>
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "harness.upsert",
+  "params": {
+    "harness": {
+      "key": "code-net",
+      "runner": "codex",
+      "sandbox": "workspace-write",
+      "network": "on",
+      "timeout_s": 1800,
+      "max_concurrent": 1
+    }
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "result": {
+    "key": "code-net",
+    "description": "",
+    "runner": "codex",
+    "model": "openai/gpt-5.6-terra",
+    "reasoning_effort": "medium",
+    "sandbox": "workspace-write",
+    "approval": "every-write",
+    "network": "on",
+    "output": "text",
+    "max_output_tokens": 2000,
+    "timeout_s": 1800,
+    "max_tool_calls": 20,
+    "max_concurrent": 1,
+    "created_at": "2026-12-17T10:20:00Z",
+    "updated_at": "2026-12-17T10:20:00Z"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32602 "Invalid params"` (`data` に pydantic のエラー)。
+
+### `skills.list`
+
+全スキルをキー順に返します。
+
+- **呼び出し元:** work-svc の `GET /api/v1/agentic/skills`。
+
+<RpcParams service="oce-svc" method="skills.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 12, "method": "skills.list", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "result": [
+    {
+      "key": "code-review",
+      "name": "Code review",
+      "description": "Review a change for bugs first, style last.",
+      "body": "Look for wrong behaviour, missing checks, unsafe input and missing tests. Quote file:line. …",
+      "version": 1,
+      "created_at": "2026-12-16T14:30:00Z",
+      "updated_at": "2026-12-16T14:30:00Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+### `skills.upsert`
+
+スキルを作成または更新します。name、description、body のいずれかが変わると `version` が 1 つ上がります。新しいスキルは 1 から始まります。
+
+- **呼び出し元:** work-svc の `PUT /api/v1/agentic/skills`。
+- `skill` のフィールド: `key` (ケバブケース) と `name` は必須です。`description` と `body` のデフォルトは `""` です。
+
+<RpcParams service="oce-svc" method="skills.upsert" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "method": "skills.upsert",
+  "params": {"skill": {"key": "release-notes", "name": "Release notes", "body": "Group changes by area."}}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "result": {
+    "key": "release-notes",
+    "name": "Release notes",
+    "description": "",
+    "body": "Group changes by area.",
+    "version": 1,
+    "created_at": "2026-12-17T10:25:00Z",
+    "updated_at": "2026-12-17T10:25:00Z"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32602 "Invalid params"` (`data` に pydantic のエラー)。
+
+### `skills.delete`
+
+スキルを削除し、すべてのエージェントから外します。すでに開始したランは、読み込んだものをそのまま使います。
+
+- **呼び出し元:** work-svc の `DELETE /api/v1/agentic/skills/{key}` (`agent.manage`)。
+
+<RpcParams service="oce-svc" method="skills.delete" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 25, "method": "skills.delete", "params": {"key": "release-notes"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 25, "result": {"key": "release-notes", "deleted": true}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "skill 'release-notes' not found"`。
+
+## ラン
+
+<Status value="built" /> エージェントの呼び出しはすべてランです (R35、R55)。これらのメソッドを呼ぶ work-svc のルートは新しく、
+まだテストがありません。実際の OpenAI キーを使ったエンドツーエンドのランもまだ実施していません (plan U5)。
+ライフサイクルとイベントは [ラン](/ja/docs/agents/runs)、停止・一時停止・再開・メッセージは [ライブ制御](/ja/docs/agents/live-control) を参照してください。
+`oce` のラン (chat、propose、plan) はすべて、そのモデルとエフォートに対応するワークスペースの OpenClaw Enterprise エージェントとチャットします (R88)。
+Codex の code ランは変わりません。
+
+### `runs.start`
+
+ランをキューに入れ、すぐに返ります。
+
+- **呼び出し元:** work-svc の `POST /api/v1/agentic/runs` と、以前からのエントリーポイント (タスク提案、タスク実行、チャット) です。
+  work-svc はまず Cedar をチェックし、`run_id` とラントークンを発行し、Cedar からエージェントの `rules` を取得します。
+- チェックの順序:
+  1. `chat` ランには `input.message` が必要です。なければ `-32602`。
+  2. エージェントが存在し、`active` である必要があります。そうでなければ `-32004`。エージェントは `workspace_id` のものである必要があります。そうでなければ `-32009` (R90)。
+     R90 より前に保存されたエージェントにはまだワークスペースがありません: `-32009`、"save the agent again"。
+  3. ハーネス: `harness_key`、なければ code ランは `code-sandboxed`、それ以外はエージェントのハーネス。未知なら `-32004`。
+  4. `code` ランには `codex` ハーネスが必要です。なければ `-32602`。それ以外の種類で `codex` ハーネスが指定された場合は、`chat-safe` (chat) または `plan-safe` に切り替わります。
+  5. 使用済みの `run_id` は `-32009` になります。
+  6. ワークスペースには OpenAI 接続と有効なモデルが必要です。なければ `-32012`。これはキューの中ではなく、この時点でチェックします。
+- その後、ラン行が `queued` として書き込まれ、ラントークンが Redis に保存され (TTL 30 分)、イベント `run.queued` が発行されます。スロットが空くとワーカーがランを取り出します。
+- `oce` ハーネスでは、モデルとエフォートはエージェント自身のものです (R90)。`input.model` と `input.effort` は `run.started` で報告されるだけです。Codex では、有効であれば使われます。
+- 使われる `input` のキー: `message`、`model`、`effort`、`title`、`description`、`issue`。`trigger` のキー: `by`、`issue_id`、
+  `issue_identifier`、`project_id`、`task_id`、`conversation`、`repository_id`。
+
+<RpcParams service="oce-svc" method="runs.start" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "method": "runs.start",
+  "params": {
+    "run_id": "0193…a01",
+    "workspace_id": "0193…e01",
+    "agent_key": "assistant",
+    "agent_user_id": "0193…f09",
+    "kind": "chat",
+    "input": {"message": "What blocks ENG-12?"},
+    "trigger": {"by": "0193…f03", "issue_id": "0193…c42", "issue_identifier": "ENG-12", "conversation": "0193…f03:c1"},
+    "rules": {
+      "principal": "0193…f09",
+      "scope": {"type": "DoubleA::Workspace", "id": "0193…e01"},
+      "tools_allow": ["context_read"],
+      "tools_deny": ["fs_read", "web_search", "web_fetch", "fs_write", "fs_move", "fs_delete", "apply_patch", "exec", "shell", "spawn"],
+      "actions": ["comment.create", "issue.read", "project.read"]
+    },
+    "run_token": "eyJhbGciOiJIUzI1NiJ9.…"
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "result": {"run_id": "0193…a01", "number": 12, "status": "queued", "runner": "oce"}
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32602` (検証、メッセージのない chat、codex 以外のハーネスでの code)、`-32004` (エージェントまたはハーネス)、
+`-32009 "run id already used"`、`"agent 'x' belongs to another workspace"` または
+`"agent 'x' has no workspace yet: save the agent again"`、`-32012 "OpenAI is not configured: configure OpenAI in Organization settings"` または
+`"no model is enabled: enable one in Organization settings → OpenAI"`。
+
+### `runs.get`
+
+1 つのランを、保留中の承認と一緒に返します。
+
+- **呼び出し元:** work-svc の `GET /api/v1/agentic/runs/{id}` と、すべてのラン制御ルート (ワークスペース、Issue、開始者を確認するため) です。
+- ステータスは `queued`、`running`、`waiting`、`paused`、`succeeded`、`failed`、`canceled` のいずれかです。
+
+<RpcParams service="oce-svc" method="runs.get" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 15, "method": "runs.get", "params": {"run_id": "0193…a02"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "result": {
+    "id": "0193…a02",
+    "number": 12,
+    "workspace_id": "0193…e01",
+    "agent_key": "coder",
+    "agent_user_id": "0193…f0a",
+    "kind": "code",
+    "status": "waiting",
+    "trigger": {"by": "0193…f03", "issue_id": "0193…c42", "task_id": "0193…a40", "repository_id": "0193…b07"},
+    "input": {"title": "Fix login", "description": ""},
+    "rules": {"principal": "0193…f0a", "tools_allow": ["context_read", "fs_write", "exec"]},
+    "harness_key": "code-sandboxed",
+    "runner": "codex",
+    "prompt_version": 1,
+    "prompt_hash": "77d0…",
+    "model": "gpt-5.6-terra",
+    "effort": "medium",
+    "session_key": "ws:0193…e01:agent:coder:0193…a02",
+    "thread_id": "thr_…",
+    "output": "",
+    "result": {},
+    "error": null,
+    "owner": "build-host:4312",
+    "last_seq": 0,
+    "created_at": "2026-12-17T10:30:00Z",
+    "started_at": "2026-12-17T10:30:01Z",
+    "finished_at": null,
+    "approvals": [
+      {
+        "id": "0193…a77",
+        "run_id": "0193…a02",
+        "kind": "command",
+        "request": {"itemId": "c1", "turnId": "t1", "reason": null, "command": "npm test", "cwd": "/work/repo", "grantRoot": null},
+        "status": "pending",
+        "decision": null,
+        "decided_by": null,
+        "created_at": "2026-12-17T10:31:12Z",
+        "decided_at": null
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "run not found"`、`run_id` の形式が不正な場合は `-32603`。
+
+### `runs.by_number`
+
+`runs.get` と同じ答えを、1 つのワークスペース内のランの公開番号で探して返します (R79)。画面には
+「Run #12」が出て、ランの id は内部だけで使います。
+
+- **呼び出し元:** work-svc の `GET /api/v1/agentic/runs/by-number/{number}` (ライブビューのドロワーの `?run=12`) です。
+- 番号はワークスペースごとに 1 から増え、`runs.start` で割り当てられ (カウンター行 `oce.run_counters`、upsert でロック)、再利用されません。
+
+<RpcParams service="oce-svc" method="runs.by_number" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "method": "runs.by_number", "params": {"workspace_id": "0193…e01", "number": 12}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "result": {"id": "0193…a02", "number": 12, "workspace_id": "0193…e01", "…": "as runs.get"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "run not found"` (このワークスペースにその番号のランがない場合)。
+
+### `runs.list`
+
+1 つのワークスペースのランを新しい順に返します。`output` は 500 文字で切り詰められます。
+
+- **呼び出し元:** work-svc の `GET /api/v1/agentic/runs?issue_id=&agent_key=&status=` です。その後 work-svc は、その人が読める Issue のランだけを残します。
+- `issue_id` は `trigger.issue_id` と照合されます。`limit` の上限は 200 です。
+
+<RpcParams service="oce-svc" method="runs.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "method": "runs.list",
+  "params": {"workspace_id": "0193…e01", "issue_id": "0193…c42", "limit": 20}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "result": [
+    {
+      "id": "0193…a01",
+      "workspace_id": "0193…e01",
+      "agent_key": "assistant",
+      "kind": "chat",
+      "status": "succeeded",
+      "trigger": {"by": "0193…f03", "issue_id": "0193…c42", "issue_identifier": "ENG-12"},
+      "runner": "oce",
+      "model": "gpt-5.6-terra",
+      "output": "ENG-12 waits on the API change in ENG-9.",
+      "error": null,
+      "created_at": "2026-12-17T10:00:00Z",
+      "finished_at": "2026-12-17T10:00:01Z"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+例では一部のカラムだけを示しています。各行には `runs.get` のすべてのカラムが含まれます (`approvals` を除く)。
+
+**エラー:** `workspace_id` の形式が不正な場合は `-32603`。
+
+### `runs.control`
+
+ランを停止、一時停止、または再開します。
+
+- **呼び出し元:** work-svc の `POST /api/v1/agentic/runs/{id}/control` です。呼べるのは、ランを開始した人か `agent.manage` を持つ人です。
+- キュー中のランは停止だけができます。停止するとすぐに `canceled` になります (`"canceled before start"`)。
+- 実行中のランには、そのランを実行している oce-svc インスタンスへ Redis pub/sub でアクションが届きます。アクションはランナーが適用します。
+  Codex はターンを中断します。今は `oce` のランが開始するとすぐに失敗するので (R88)、止められるのはキュー中のものだけです。
+
+<RpcParams service="oce-svc" method="runs.control" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 17,
+  "method": "runs.control",
+  "params": {"run_id": "0193…a02", "action": "pause", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 17, "result": {"run_id": "0193…a02", "sent": "pause"}}
+```
+
+</Tab>
+</Tabs>
+
+キュー中のランを停止した場合は、代わりに `{"run_id": "…", "status": "canceled"}` を返します。
+
+**エラー:** `-32004 "run not found"`、`-32009 "run is succeeded"` (終了済みのいずれかのステータス) または `"run has not started yet"`
+(キュー中の一時停止・再開)、ランを保持しているインスタンスがない場合は `-32010`。
+
+### `runs.cancel`
+
+`action: "stop"` を指定した `runs.control` と同じです。
+
+- **呼び出し元:** 現在 work-svc にはありません (work-svc は `runs.control` を使います)。
+
+<RpcParams service="oce-svc" method="runs.cancel" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 18, "method": "runs.cancel", "params": {"run_id": "0193…a02", "by": "0193…f03"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 18, "result": {"run_id": "0193…a02", "sent": "stop"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `runs.control` と同じです。
+
+### `runs.message`
+
+実行中のランにメッセージを送ります。
+
+- **呼び出し元:** work-svc の `POST /api/v1/agentic/runs/{id}/messages`。
+- ランは `running`、`waiting`、`paused` のいずれかである必要があります。テキストは 20 000 文字で切り詰められます。
+- Codex では実行中のターンに直接メッセージを入れて方向を変えます (steer)。一時停止中やターンの合間は、次のターンまで待ちます。
+
+<RpcParams service="oce-svc" method="runs.message" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "method": "runs.message",
+  "params": {"run_id": "0193…a02", "text": "Also update the README.", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 19, "result": {"run_id": "0193…a02", "sent": "message"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "run not found"`、`-32009 "run is queued"` (または終了済みのステータス)、`-32602 "empty message"`、`-32010`。
+
+### `runs.approve`
+
+承認リクエスト (ハーネスが人の承認を求めるコマンドやファイル変更) に回答します。
+
+- **呼び出し元:** work-svc の `POST /api/v1/agentic/runs/{id}/approvals/{approval_id}`。
+- 承認はそのランに属し、まだ `pending` である必要があります。oce-svc は `decided_by` を保存し、決定をランナーに送ります。
+  ランナーはそれを記録し、`approval.resolved` を発行します。900 秒間回答のない承認は却下 (decline) されます。
+- 決定はそのまま Codex に渡されます (`accept`、`acceptForSession`、`decline`、`cancel`)。
+
+<RpcParams service="oce-svc" method="runs.approve" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 20,
+  "method": "runs.approve",
+  "params": {"run_id": "0193…a02", "approval_id": "0193…a77", "decision": "accept", "by": "0193…f03"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 20, "result": {"approval_id": "0193…a77", "decision": "accept"}}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "approval not found"`、`-32009 "approval is decided"` (または `expired`)、`-32010`、`approval_id` の形式が不正な場合は `-32603`。
+
+### `runs.events`
+
+`since` より後のランのイベントをリストで返します。イベントストリームと同じフレームを、待たずに返します。
+
+- **呼び出し元:** 現在 work-svc にはありません。work-svc は代わりに SSE ルートを中継します。
+- `since` より後のイベントがすべて Redis ストリームに残っていれば、そこから読みます。そうでなければ Postgres を読み
+  (Postgres にはライブ専用のイベント `delta`、`command.output`、`diff`、`usage` はありません)、続けて Redis の末尾を読みます。
+
+<RpcParams service="oce-svc" method="runs.events" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 21, "method": "runs.events", "params": {"run_id": "0193…a01", "since": 0}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 21,
+  "result": [
+    {"seq": 1, "type": "run.queued", "data": {"agent": "assistant", "kind": "chat", "runner": "oce"}},
+    {
+      "seq": 2,
+      "type": "run.started",
+      "data": {
+        "runner": "oce",
+        "harness": "chat-safe",
+        "prompt_hash": "a81c…",
+        "layers": [{"name": "base", "hash": "5d2e…", "chars": 1234}],
+        "tools": ["issues_get", "issues_list", "context_issue", "issues_comment"],
+        "model": "gpt-5.6-terra",
+        "effort": "medium",
+        "requested_model": null,
+        "requested_effort": null,
+        "agent_id": "agt_…"
+      }
+    },
+    {"seq": 3, "type": "message", "data": {"text": "ENG-12 waits on the API change in ENG-9."}},
+    {
+      "seq": 4,
+      "type": "run.finished",
+      "data": {"status": "succeeded", "error": null, "output": "ENG-12 waits on the API change in ENG-9.", "result": {}}
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** `-32004 "run not found"`。
+
+### `runs.wait`
+
+ランが終わるまでブロックし、終わったら `runs.get` と同じ形で返します。タスク提案のような短いランに使います。
+
+- **呼び出し元:** work-svc の `POST /api/v1/agentic/issues/{id}/propose-tasks` で、`timeout_s: 180` を指定します。`timeout_s` 付きの
+  呼び出しでは、work-svc のクライアントはそれより 20 秒長く待つので、待機が途中で切れることはありません。タイムアウトの時点で終わっていない
+  ランは 504 `the agent is still starting or working: try again in a minute` に、失敗したランは 502 になります。
+- `timeout_s` のデフォルトは 120、上限は 600 です。タイムアウトした時点で、ステータスにかかわらずその時のランを返します。
+- propose ランの `result.tasks` は最大 12 件のタスクを持ち、それぞれ `{title, description, estimate}` です。
+
+<RpcParams service="oce-svc" method="runs.wait" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 22, "method": "runs.wait", "params": {"run_id": "0193…a03", "timeout_s": 180}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 22,
+  "result": {
+    "id": "0193…a03",
+    "workspace_id": "0193…e01",
+    "agent_key": "planner",
+    "kind": "propose",
+    "status": "succeeded",
+    "harness_key": "plan-safe",
+    "runner": "oce",
+    "result": {"tasks": [{"title": "Add the retry header", "description": "…", "estimate": 2}]},
+    "error": null,
+    "finished_at": "2026-12-17T10:40:01Z",
+    "approvals": []
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+例では一部のカラムだけを示しています。結果には `runs.get` のすべてのカラムが含まれます。
+
+**エラー:** `-32004 "run not found"`、`run_id` の形式が不正な場合は `-32603`。
+
+## モデル
+
+<Status value="built" /> ワークスペースの OpenAI 設定は work-svc にあります (R59)。oce-svc はモデルルーターでそれを読みます
+([プロンプトとモデル](/ja/docs/agents/prompts#model-router))。
+
+### `models.sync`
+
+ワークスペースの OpenAI 設定が変わったことをすべての oce-svc プロセスに伝え、設定を OpenClaw Enterprise に反映します (R88、R90)。
+
+- **呼び出し元:** work-svc。ワークスペース管理者が組織設定で OpenAI 設定を変えたあとに呼びます。ベストエフォートで、呼び出しが
+  失敗しても 60 秒の設定キャッシュが変更を拾います。`NON_AGENTIC=TRUE` のとき work-svc は呼びません。
+- Redis の `oce:settings-gen:<workspace_id>` にある設定の世代を上げます。世代はすべての oce-svc プロセスで共有されます。
+  プロセスは世代が上がる前のキャッシュを使わないので、次のランで新しいキーとモデルを読みます。
+- 続いて OCC を設定に合わせます。Namespace `dw-<workspace>`、Credential Source としてのキー、有効なエージェントそれぞれの Agent の
+  Configuration (新しいベース URL や既定のモデル) です。キーかモデルがなければ、Agent、Configuration、Source を削除します (Namespace は残ります)。
+  待つのは最大 10 秒です。これだけでは何もデプロイしません。古い値で動いている Agent だけを、バックグラウンドで再デプロイします (`deploying`)。
+- 世代を上げたあとは常に `ok: true` を返します。OpenClaw Enterprise に反映できなかったときは、同期の項目の代わりに `oce` が理由を示します
+  (例:「OpenClaw Enterprise is not reachable (make oce-up)」「still syncing in the background」「not synced: it is retried later」)。
+  reconcile ループが再試行します。キーが応答に含まれることはありません。
+
+<RpcParams service="oce-svc" method="models.sync" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 23, "method": "models.sync", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 23,
+  "result": {
+    "ok": true,
+    "namespace": "ns_…",
+    "changed": true,
+    "agents": [{"key": "planner", "model": "gpt-5.6-terra", "effort": "medium", "agent_id": "agt_…", "state": "running"}],
+    "deploying": ["planner"],
+    "errors": {}
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+`errors` は `{エージェントのキー: 理由}` です。ほかのエージェントを同期しているあいだに OCC が拒否したエージェントが入ります。
+これらは `agents` には含まれません。失敗がなければ `{}` です。
+
+**エラー:** `-32602 "workspace_id must be a workspace id (uuid)"`。`-32013 "could not record the settings change: try again"` (Redis が停止中)。
+
+## システム
+
+<Status value="built" /> ランタイムのヘルス情報をまとめて返します。
+
+### `system.status`
+
+OpenClaw Enterprise のヘルスと Console へのリンク、エージェントスロット、ワークスペースのモデル、有効なエージェントごとに 1 行 (その OCE の
+Agent 付き)、サンドボックスイメージ、`.env` フォールバックのフラグ、ワーカー数を返します。
+
+- **呼び出し元:** work-svc の `GET /api/v1/agentic/status` (Cedar `agent.use`)。呼び出した人のワークスペースの `workspace_id` を渡すので、
+  ほかのワークスペースのエージェントは見えません。`workspace_id` がない場合は `.env` フォールバックを示します。
+- `oce.health` は `ok`、またはその理由 (`not configured`、`unreachable (make oce-up)`、`OCC_API_KEY refused (make
+  oce-key, then stop and start oce-svc)`) です。接続されていないとき、または `workspace_id` がないとき、`agents` は空、
+  `namespace` は `null`、`slots.running` は 0 です。
+- `oce.namespace` は、OpenClaw Enterprise での名前が付いたワークスペースの Namespace です。最初の同期が作るまでは `null` です。
+- `slots`: `max` は `OCE_MAX_RUNNING_AGENTS`、`running` は全ワークスペースで実行中またはデプロイ中の Agent の数です (数のみ)。
+- `models` はワークスペース自身の設定から作ります。
+- `agents` は、ワークスペースの**有効な**エージェントごとに 1 項目です (R90)。`state` は `absent` (今は OpenClaw Enterprise にない。
+  理由は `reason` が示す。例:「Set up OpenAI first」「Enable a model first」)、`stopped`、`deploying`、`running`、`failed`
+  (文章の `reason` と `error {code, message, detail}` 付き。例: OpenAI のクレジットがないデプロイ) のいずれかです。`in_flight` は
+  その Agent を使っているランの数です。
+- `console_url` は OCE Console を開きます。`oce.console_url` はワークスペースの Namespace の Agent 一覧を、各エージェントの `console_url` は
+  その Agent を開きます。オリジンは `OCE_CONSOLE_URL`、なければ `OCC_URL` です。実環境ではまだ開いていません。
+- 開発用フォールバックの `OPENAI_API_KEY` が設定されていると、`openai_key_fallback` は `true` になります。ワークスペースのキーは組織設定から取得します。
+- `workers` は、このインスタンスが動かすスケジューラのワーカー数です。`OCE_WORKERS` ですが、最低でも `MAX_RUNS_PER_WORKSPACE` + 1 です (デフォルトでは 5)。
+
+<RpcParams service="oce-svc" method="system.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 24, "method": "system.status", "params": {"workspace_id": "0193…e01"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 24,
+  "result": {
+    "oce": {
+      "connected": true,
+      "occ_url": "http://127.0.0.1:3000",
+      "health": "ok",
+      "installation_id": "ins_…",
+      "console_url": "https://console.example/console/agents?namespace=ns_…",
+      "namespace": {"id": "ns_…", "name": "dw-0193…"}
+    },
+    "sandbox_image": "doublea-sandbox:0.177.4",
+    "openai_key_fallback": false,
+    "workers": 5,
+    "slots": {"max": 2, "running": 1},
+    "models": [{"id": "gpt-5.6-terra", "efforts": ["low", "medium", "high"], "default_effort": "medium", "default": true}],
+    "agents": [
+      {
+        "key": "planner",
+        "name": "Planner",
+        "model": "gpt-5.6-terra",
+        "effort": "medium",
+        "agent_id": "agt_…",
+        "namespace_id": "ns_…",
+        "state": "running",
+        "reason": null,
+        "revision": "rev_…",
+        "error": null,
+        "in_flight": 0,
+        "last_used_at": "2026-12-17T10:00:01Z",
+        "console_url": "https://console.example/console/agents/agt_…?namespace=ns_…"
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**エラー:** 固有のエラーはありません。
+
+<Cards>
+  <Card title="エージェントのラン" href="/ja/docs/agents/runs" description="ライフサイクル、イベント、runs.* を支えるスケジューラー。" />
+  <Card title="ライブ制御" href="/ja/docs/agents/live-control" description="実行中のランの停止、一時停止、再開、メッセージ。" />
+  <Card title="エージェントと Cedar" href="/ja/docs/auth/agents" description="ルール、ラントークン、エージェントにできること。" />
+  <Card title="context-svc JSON-RPC" href="/ja/docs/api/rpc-context" description="oce-svc が要求するコンテキストパック。" />
+</Cards>

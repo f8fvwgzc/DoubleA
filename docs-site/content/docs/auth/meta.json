@@ -1,0 +1,10 @@
+{
+  "title": "Auth and Cedar",
+  "icon": "ShieldCheck",
+  "pages": [
+    "index",
+    "login",
+    "cedar",
+    "agents"
+  ]
+}

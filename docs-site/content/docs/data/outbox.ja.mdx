@@ -1,0 +1,157 @@
+---
+title: イベントとアウトボックス
+description: events.commit が現在行うことを順に説明し、Redis や context-svc が落ちたときに失われるもの、計画中のトランザクショナルアウトボックス（R50）とオブザーバーによる通知（R51）を扱います。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/features/inbox.py" />
+  <Src path="services/work-svc/app/models/platform.py" />
+  <Src path="specs/context-svc.md" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+</Sources>
+
+このページでは次の問いに答えます。work-svc が何かを書き込んだとき、ブラウザと context-svc はどうやってそれを知るのか。どこかが落ちていたら
+どうなるのか。現在、永続的な記録は `activity_log` の行で、変更と同じトランザクションで書き込まれます。コミット後の処理はすべて
+ベストエフォートです。トランザクショナルアウトボックス（R50）は計画中です。
+
+## 現在：`events.commit()` <Status value="built" />
+
+書き込みルートは、`db.commit()` の代わりに `await events.commit(db, p, ws_id=…, entity=…, entity_id=…, action=…, changes=…, data=…)`
+で終わります。これは次の手順を順に実行します。
+
+<Steps>
+<Step>
+### アクティビティの行を追加する
+
+`ActivityLog(workspace_id, actor_user_id, entity_type, entity_id, action, changes)` をセッションに追加します。
+</Step>
+<Step>
+### flush する
+
+Postgres が `activity_log.id` を割り当てます。この番号が **sync_id** です。
+</Step>
+<Step>
+### キューに入った通知を取り出す
+
+ルートは事前に `events.queue_note()` で `Notification` の行をキューに入れています。これらはすでにセッションに入っています。
+</Step>
+<Step>
+### コミットする
+
+エンティティの変更、アクティビティの行、通知の行が **1 つのトランザクション**でコミットされます。
+</Step>
+<Step>
+### sync イベントを publish する
+
+`{"type":"sync","sync_id",…,"changes","data"}` を付けて `PUBLISH ws:<workspace_id>` します。失敗はログに出して握りつぶします。
+</Step>
+<Step>
+### イベントを context-svc に渡す
+
+`context_sync.push()` がイベントをプロセス内の asyncio キューに入れます。ワーカーがバッチ（最大 200 イベントまたは 200 ms）を
+context-svc の `graph.ingest` に送ります。試行は 3 回（待ち時間 0.5、1、2 秒）で、それでも失敗したらバッチを捨てます。キューが保持するのは
+最大 10 000 イベントです（最も古いものから捨てます）。`CONTEXT_SYNC=false` でオフにできます。
+</Step>
+<Step>
+### 通知を publish する
+
+キューに入った通知ごとに、`{"type":"notification","data":…}` を付けて `PUBLISH user:<user_id>` します。こちらの失敗も握りつぶします。
+</Step>
+<Step>
+### sync_id を返す
+
+ルートは通常、更新後のオブジェクト全体を返すため、呼び出し元はストリームを待つ必要がありません。
+</Step>
+</Steps>
+
+```mermaid
+sequenceDiagram
+  participant R as Route
+  participant PG as Postgres
+  participant RD as Redis
+  participant Q as context_sync queue
+  participant CS as context-svc
+  R->>PG: 変更行 + activity_log の行 + notifications
+  R->>PG: flush (sync_id) と COMMIT
+  R->>RD: PUBLISH ws:id sync イベント
+  Note over R,RD: エラーはログに出して無視
+  R->>Q: エンベロープを push (メモリ内)
+  R->>RD: 通知ごとに PUBLISH user:id
+  Q->>CS: graph.ingest バッチ (3 回試行、その後破棄)
+```
+
+## どこかが落ちたときに失われるもの
+
+| 落ちたもの | 失われるもの | 復旧の仕方 |
+|---|---|---|
+| Redis（publish 中） | ライブの `sync` フレーム | クライアントは `since=<last sync_id>` で再接続し、取りこぼした行を `activity_log` から読みます（SSE、WebSocket、または `GET /api/v1/workspaces/{ws_id}/sync`）。取りこぼしが 1000 件を超えると `reset` になり、全件を再取得します。 |
+| Redis（publish 中） | ライブの `notification` フレーム | `notifications` の行はコミット済みです。受信トレイは次回の読み込みでそれを表示します。通知は `activity_log` に入らないため、キャッチアップでは再送されません。 |
+| context-svc、または work-svc の再起動 | キュー内のバッチや捨てられたバッチ | context-svc は自分のウォーターマークから `sync.events` を取得します。イベントは順番どおりにのみ適用し、すでに持っている ID はスキップします。 |
+| Postgres（コミット前） | 何も書き込まれない | ルートは失敗します。何も publish されていません |
+
+<Callout type="warn" title="Redis が落ちると認証付きリクエストも止まる">
+トークンミドルウェアは、認証付きリクエストのたびに Redis から `revoked:<jti>` を読みます。このエラーは捕捉されないため、
+Redis が落ちていると REST の書き込みは始まる前に失敗します。上記のベストエフォートの publish が意味を持つのは、チェックと publish の間に
+Redis が落ちた場合と、トークンミドルウェアを通らないエージェントツール RPC の場合です。
+</Callout>
+
+<Callout type="warn" title="現在わかっている欠落">
+- **アクティビティ行のない書き込み**：ビュー（作成、更新、削除）、受信トレイの状態（既読、アーカイブ、お気に入り）、管理者によるユーザー変更は
+  `db.commit()` を直接呼びます。`sync` イベントも context-svc のイベントも発生しません。
+  `specs/api.md` には、すべての書き込みが行を 1 つ追加すると書かれています。
+- **コミット順は ID 順ではない**：sync_id はコミット時ではなく flush 時に割り当てられます。同時に行われた 2 つの書き込みが、11、10 の順に
+  コミットされることがあります。11 を見たライブのクライアントは 10 を捨て（`sync_id <= last` のフレームはスキップされる）、その後 11 からの
+  キャッチアップでも 10 は返りません。次に全件を再取得するまでそのままです。
+</Callout>
+
+## 計画中：トランザクショナルアウトボックス（R50） <Status value="planned" />
+
+R50：「すべての書き込みは、そのイベントを同じトランザクションで保存する。リレーがそれを publish する（通知、リアルタイム、
+context-svc の同期）。Redis やコンシューマーが落ちていても何も失われない。」
+
+現在、アウトボックスのテーブルも、モデルも、マイグレーションもありません。この要件が意味すること：
+
+1. 書き込みとそのイベント行は 1 つのトランザクションでコミットされる（`activity_log` は sync イベントについてすでにこれを行っています）。
+2. 独立したリレーが、コミット済みで未 publish のイベントを順番に読み、Redis と context-svc に publish する。
+3. リレーは publish したものに印を付けるか、その先へ進み、コンシューマーが受け付けるまで再試行する。
+4. コンシューマーはイベント ID によって冪等である。context-svc はすでにそうなっています。`sync_id <= last` をスキップし、欠番は
+   キャッチアップに回します（`specs/context-svc.md`）。そのため、アウトボックスに切り替えても変わるのは `apply` を呼ぶ側だけです。
+
+```mermaid
+sequenceDiagram
+  participant R as Route
+  participant PG as Postgres
+  participant RL as Relay (planned)
+  participant RD as Redis
+  participant CS as context-svc
+  R->>PG: 変更行 + イベント行、1 回の COMMIT
+  R-->>R: return (リクエスト内では publish しない)
+  loop publish されるまで
+    RL->>PG: 次の未 publish イベントを順に読む
+    RL->>RD: PUBLISH ws:id と user:id
+    RL->>CS: graph.ingest
+    RL->>PG: publish 済みにする
+  end
+```
+
+実装後の測り方：書き込み負荷をかけている間に Redis か context-svc を止め、再び起動し、コミットされたすべてのイベントが
+すべてのコンシューマーにちょうど 1 回ずつ届いたことを（イベント ID で）確認します。
+
+## 計画中：オブザーバーによる通知（R51） <Status value="planned" />
+
+R51：「オブザーバーパターンによる通知。イベントの種類ごとの購読者が、誰に通知するかを決める。」
+
+現在、通知は各ルートの中でその場で決めています。たとえば `PATCH /api/v1/issues/{issue_id}` は、ステータスが変わると
+`inbox.subscribers()` と `inbox.notify()` を呼び、新しい担当者にも通知します。その通知は `events.commit()` に乗って送られます。
+イベントの種類ごとの購読者レジストリはまだありません。
+
+<Cards>
+  <Card title="Redis" href="/ja/docs/data/redis" description="ws: と user: のチャンネル、そのほかのキー。" />
+  <Card title="リアルタイム" href="/ja/docs/api/realtime" description="クライアント側のフレーム、キャッチアップ、reset。" />
+  <Card title="コンテキスト同期" href="/ja/docs/knowledge/sync" description="context-svc がイベントを適用し、キャッチアップする仕組み。" />
+  <Card title="レジリエンス" href="/ja/docs/reliability/resilience" description="何が失敗し、どう復旧するか。" />
+</Cards>

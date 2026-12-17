@@ -1,0 +1,189 @@
+---
+title: ベクトルと HNSW
+description: Issue、タスク、コメント、コードチャンクに埋め込みが付く流れ、ベクトルの保存場所、HNSW ベクトルインデックスが近傍を高速に見つける仕組みを説明します。
+status: in-progress
+---
+
+<Sources>
+  <Src path="services/context-svc/app/embed/" />
+  <Src path="services/context-svc/app/utils/openai_api.py" />
+  <Src path="services/context-svc/app/utils/rcache.py" />
+  <Src path="services/context-svc/app/graph/schema.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/tests/test_live_rag.py" />
+  <Src path="specs/rag-and-impact.md" />
+</Sources>
+
+このページが答える問いは、共通する単語がなくても、クエリと*同じ意味*のアイテムを DoubleA がどうやって見つけるか、です。
+テキストを 1536 個の数値からなるベクトル（埋め込み）に変換し、Neo4j のノードに保存し、HNSW インデックスで検索します。
+
+<Callout type="info" title="ステータス">
+コードは実装済みで、偽の埋め込みプロバイダーでテストしています。HNSW の再現率は実際の Neo4j に対してテストしています。
+実際の OpenAI API に対するラン（`NON_AGENTIC=FALSE` のワークスペースキーを使用）は、U4 プランでまだ未完了です。
+</Callout>
+
+## 埋め込みが有効になる条件
+
+ワークスペースについて、次の 3 つがすべて満たされる必要があります。
+
+1. `embeddings.provider` が `openai` である（環境変数 `EMBEDDINGS_PROVIDER`、デフォルトは `openai`。`none` で無効）
+2. NON_AGENTIC がオフである。このフラグは**変数が未設定のとき TRUE** になるため、初期状態では埋め込みは無効です
+3. 管理者が組織設定で OpenAI キーを保存している。context-svc はこのキーを work-svc の `secrets.openai_key` に問い合わせます
+
+いずれかを満たさない場合、`embeddings.status` がその理由を返します：「embeddings.provider is none」、「NON_AGENTIC is on」、
+「no OpenAI key (Organization settings)」、「work-svc: …」、「key refused (401/403)」。この場合、検索はベクトルレッグなしで実行されます。
+
+## 埋め込みの対象
+
+| ラベル | テキスト（プロパティを改行で連結） |
+|---|---|
+| Issue | `title`、`description` |
+| Task | `title`、`description` |
+| Comment | `body` |
+| Chunk | `path`、`text`（ファイルの 60 行ウィンドウ） |
+
+テキストは 8000 文字で切り詰めます。その sha256 を `emb_hash` に、`model@dimensions` を `emb_model` に保存します。
+
+## エンベッダーの処理手順
+
+<Steps>
+<Step>
+### 処理対象に印を付ける
+
+インジェストは、書き込んだすべての Issue、Task、Comment、Chunk に、同じトランザクション内で `emb_dirty = true` を設定します。その後、インジェストとリポジトリのインデックス処理がエンベッダーを起こします。
+120 秒ごとのスイープが安全網になります（たとえばキーが保存された直後など）。
+</Step>
+<Step>
+### 未処理のノードを読む
+
+ワークスペースとラベルごとに、256 ノードずつページングします。対象は、dirty なノード、ハッシュのないノード、別のモデルタグを持つノードです。
+テキストのハッシュとモデルが変わっていないノードは、API を呼ばずにクリーンとしてマークします。
+</Step>
+<Step>
+### Redis キャッシュを引く
+
+キーは `ctx:emb:<model@dims>:<provider>:<sha256 of text>` です。provider はベース URL の sha256 の先頭 16 進 10 桁です。
+ヒットすれば API 呼び出しは発生しません。エントリの寿命は 30 日です。Redis が失敗した場合は 30 秒間キャッシュを飛ばし、ランは続行します。
+</Step>
+<Step>
+### 残りについて API を呼ぶ
+
+`POST {base_url}/embeddings` を `model: text-embedding-3-small`、`dimensions: 1536` で、1 回あたり 64 テキストずつ呼びます。
+
+| リトライ規則 | 値 |
+|---|---|
+| 試行回数 | 5 |
+| リトライするステータス | 408、409、429、500、502、503、504、およびネットワークエラー |
+| 待ち時間 | 1 秒から倍々に増やし、上限 30 秒、さらに 0〜25 % のジッター。`retry-after` は 60 秒まで尊重 |
+| 1 回あたりのタイムアウト | 60 秒 |
+| その他のステータス | 即座に失敗。401/403 ならそのワークスペースを 30 秒間無効にし、その後キーを再度問い合わせる |
+
+キーは bearer ヘッダーとしてだけ送られ、エラーメッセージではマスクされます。
+</Step>
+<Step>
+### ガード付きでベクトルを書き込む
+
+`db.create.setNodeVectorProperty` は、ノードがベクトルの元になったテキストをまだ保持している場合にだけベクトルを書き込みます。
+その間に編集が入っていれば編集が優先され、そのノードは次の回のために dirty のまま残ります。
+</Step>
+</Steps>
+
+再インデックスされたファイルでは、変更のないチャンクのベクトルが保持されます。ファイルを書き直す前に古いベクトルを `emb_hash` で退避し、あとで戻すからです。
+手動で実行するには、`embeddings.backfill` RPC か `python -m app.embed backfill [--workspace ID] [--recheck]` を使います。
+
+## ベクトルの保存場所
+
+ベクトルは Neo4j のノード自体に保存されます（`work.pg` の `Embedded` インターフェースによる `embedding`）。context-svc は Postgres も pgvector も持ちません。
+正となるベクトルはノード上にあり、Redis はキャッシュにすぎません。
+
+<Callout type="warn" title="古いドキュメントにある pgvector">
+`spec.md` は context-svc を「Neo4j CE, Postgres + pgvector」と記載しており、`aidlc-docs/inception/requirements.md` には「Neo4j CE + pgvector RAG」とあります。
+コードが使うのは Neo4j のベクトルインデックスだけです。`specs/context-svc.md` はコードと一致しています（「Neo4j vector indexes, not pgvector」）。
+</Callout>
+
+## ベクトルインデックス
+
+`graph.apply` が `indexes.vector` と `indexes.hnsw` から生成します。
+
+```cypher title="services/context-svc/app/graph/schema.py (output of desired())"
+CREATE VECTOR INDEX dx_vec_issue IF NOT EXISTS FOR (n:Issue) ON (n.embedding) WITH [n.ws]
+OPTIONS {indexConfig: {`vector.dimensions`: 1536, `vector.similarity_function`: 'cosine',
+  `vector.hnsw.m`: 16, `vector.hnsw.ef_construction`: 100, `vector.default_search_expansion_factor`: 3.0}}
+```
+
+| インデックス | ラベル | 次元数 | 類似度 | インデックス内のフィルタ |
+|---|---|---|---|---|
+| `dx_vec_issue` | Issue | 1536 | cosine | `ws` |
+| `dx_vec_task` | Task | 1536 | cosine | `ws` |
+| `dx_vec_comment` | Comment | 1536 | cosine | `ws` |
+| `dx_vec_chunk` | Chunk | 1536 | cosine | `ws` |
+
+`WITH [n.ws]` はワークスペース id をインデックス内に保存します。そのため `SEARCH … WHERE n.ws = $ws` は、検索のあとではなく検索中にフィルタします。
+Neo4j 上のインデックスの設定が yaml と異なる場合、`graph.apply` はそれを削除して作り直します。ベクトルはノード上に残ります。
+コサインについては[コサイン類似度](/ja/docs/math/cosine)で説明しています。
+
+## HNSW をやさしく
+
+クエリを保存済みのすべてのベクトルと比較すれば正確ですが、遅くなります。HNSW（Hierarchical Navigable Small World）は代わりにグラフを作ります。
+各ベクトルを近傍のいくつかとリンクし、そのグラフをたどって探します。
+
+```mermaid
+flowchart TB
+  subgraph L2["top layer: few nodes, long jumps"]
+    A2((A)) --- E2((E))
+  end
+  subgraph L1["middle layer"]
+    A1((A)) --- C1((C)) --- E1((E))
+  end
+  subgraph L0["layer 0: every vector, short links"]
+    A0((A)) --- B0((B)) --- C0((C)) --- D0((D)) --- E0((E))
+  end
+  E2 -. "go down" .-> E1
+  C1 -. "go down" .-> C0
+  Q["query"] -. "nearest: D" .-> D0
+```
+
+1. **レイヤー。** すべてのベクトルはレイヤー 0 にあります。ランダムに選ばれた一部は上位レイヤーにもあり、上に行くほど少なくなります。上位レイヤーは長いリンクを持ちます。
+2. **貪欲探索。** 最上位レイヤーのエントリポイントから始めます。クエリに最も近い近傍へ移動します。より近い近傍がなくなったら 1 つ下のレイヤーに降りて、同じことを繰り返します。
+3. **最下層の候補リスト。** レイヤー 0 では、それまでの最良候補のリストを保持しながら探索し、上位 k 件を返します。
+
+トレードオフは 3 つのパラメーターで決まります。
+
+| パラメーター | 意味 | 大きくすると |
+|---|---|---|
+| `M` | 各ノードが保持するリンク数 | 再現率が上がり、メモリが増え、挿入が遅くなる |
+| `efConstruction` | 挿入時の候補リストのサイズ | グラフの質が上がり、挿入が遅くなる |
+| `efSearch` | 検索時の候補リストのサイズ | 再現率が上がり、クエリが遅くなる |
+
+要するに**再現率とレイテンシのトレードオフ**です。探索を広げれば真の最近傍をより多く見つけられますが、時間がかかります。数学的な詳細は [HNSW](/ja/docs/math/hnsw) を参照してください。
+
+## DoubleA の現在の設定
+
+| 設定 | DoubleA | Neo4j のデフォルト（[vector index docs](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/vector-indexes/)） |
+|---|---|---|
+| `vector.hnsw.m` | 16 | 16 |
+| `vector.hnsw.ef_construction` | 100 | 100 |
+| `vector.default_search_expansion_factor` | 3.0 | 量子化による：なしなら 1.0、scalar なら 1.5、binary なら 3.0 |
+| 量子化の種類 | **未設定** | `binary`。Neo4j 2026.08 より前は `scalar` |
+| efSearch | 未設定 | Neo4j のインデックス設定には存在しない |
+
+DoubleA は Neo4j 自身のデフォルト値を明示的に書いています。これでデフォルトが変わっても値は固定されたままになり、`graph.apply` がずれを検出できます。ローカルのイメージは `neo4j:2026-community` で、これは 2026 系の動くタグです。
+そのため、どの量子化デフォルトが適用されるかは、pull されたマイナーバージョン次第です。
+クエリ時には、コードはラベルごとに `LIMIT limit × 2` を要求します。拡張係数により、Neo4j は要求より多くの近傍を取得し、
+binary 量子化の場合はそれらを完全なベクトルで再スコアリングします。
+
+**計測結果。** `tests/test_live_rag.py`（`make test-graph` で実行）は、同じ設定のインデックスを、クラスタ化された 1,000 個の
+1536 次元ベクトルに対して構築し、20 個のクエリを実行して、上位 10 件を厳密なコサインと比較します。テストは再現率 0.95 以上を要求しており、U6 プランには 1.000 と記録されています。
+
+<Callout type="warn" title="仕様とコードの相違">
+- `specs/context-svc.md`：「a refused key stops that workspace until the key changes」。コードでは 30 秒間無効にし、その後 work-svc に再度問い合わせます。
+- 同じ仕様：「retries on 429/5xx」。コードは 408、409、ネットワークエラーもリトライします。
+- `specs/rag-and-impact.md`：「binary quantization with 3× full-vector re-scoring」。コードが設定するのは拡張係数 3.0 だけです。binary は Neo4j 2026.08 以降のデフォルトによるものです。
+</Callout>
+
+<Cards>
+  <Card title="HNSW" href="/ja/docs/math/hnsw" description="グラフ、レイヤー、計算量。" />
+  <Card title="コサイン類似度" href="/ja/docs/math/cosine" description="なぜ長さではなく角度なのか。" />
+  <Card title="検索" href="/ja/docs/knowledge/search" description="ベクトルレッグがほかのレッグとどう合流するか。" />
+  <Card title="フラグ" href="/ja/docs/config/flags" description="NON_AGENTIC と、それが無効にするもの。" />
+</Cards>

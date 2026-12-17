@@ -1,0 +1,16 @@
+---
+title: REST reference
+description: Every work-svc route, generated from its OpenAPI document. One page per tag; the number is how many operations it has.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/work-svc/app/features/" />
+</Sources>
+
+The pages below are generated at build time from work-svc's own OpenAPI document (`pnpm docs:sync` dumps it from
+the code). Today it has <Fact k="operations" /> operations. Routes need a `Bearer` token unless they are public;
+see [Auth and Cedar](/en/docs/auth).
+
+<RestIndex />

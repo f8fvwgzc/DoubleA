@@ -1,0 +1,324 @@
+---
+title: Runs
+description: Every agent call is a run. What starts one, the Cedar checks in work-svc, the run token, the queue and its limits, the runner, the events and how results come back.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="services/work-svc/app/features/agent_pick.py" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/features/execute.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/runners/base.py" />
+  <Src path="services/oce-svc/app/utils/occ_agents.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/utils/events.py" />
+  <Src path="services/oce-svc/app/config.py" />
+  <Src path="specs/agent-runs.md" />
+</Sources>
+
+A **run** is one agent doing one job (R35). Its `kind` is `chat`, `propose` (tasks for an issue), `plan` or `code`.
+This page follows one run from the click to the last event. Every number below comes from the code.
+
+## What starts a run
+
+| Trigger | work-svc route | Kind | Status |
+|---|---|---|---|
+| Any run | `POST /api/v1/agentic/runs` (202) | any | <Status value="in-progress" /> |
+| Chat sidebar | `POST /api/v1/agentic/chat` (`agent_key` optional) | `chat` | <Status value="in-progress" /> |
+| Propose tasks | `POST /api/v1/agentic/issues/{id}/propose-tasks` (`agent_key` optional) | `propose` | <Status value="in-progress" /> |
+| Run a task | `POST /api/v1/agentic/tasks/{id}/execute` (`agent_key` optional) | `code` | <Status value="in-progress" /> |
+| @mention, issue assigned to an agent | none yet (named in `specs/agent-runs.md`) | | <Status value="planned" /> |
+| Scheduled runs (R54) | none yet | | <Status value="planned" /> |
+
+The work-svc routes have unit tests with oce-svc faked (`tests/test_agents_oce.py`, `test_agent_chats.py`,
+`test_agent_pick.py` and others); none has run against a live runtime. Propose tasks waits 180 s (`runs.wait`;
+work-svc's client for this call waits 200 s, so the wait is never cut short). It answers 502 when the run failed,
+and 504 `the agent is still starting or working: try again in a minute` when the run is not done by then: a
+`plan-safe` run may go on for up to 600 s, and a run whose OpenClaw Enterprise Agent must deploy first (R90) can
+take most of those 180 s before the model starts. After a 504 the run goes on in oce-svc.
+
+A `conversation` sent to `POST /api/v1/agentic/runs` is stored as `<caller id>:api:<value>`. It is the caller's own
+label: it can never name a saved chat or another person's conversation.
+
+### Which agent runs
+
+No agent is built in (R89): a workspace starts with none, and admins and team owners create each one. So no route
+assumes a key such as `planner` or `coder`; where this page shows such a key, it is an example agent that someone
+created. Chat, propose tasks, run a task and the first message on a Codex thread use the `agent_key` the caller
+sends (a wrong key answers 404). Without one, work-svc picks from the workspace's agents, oldest first
+(`features/agent_pick.py`):
+
+| Job | Pick |
+|---|---|
+| Code | the first agent on a Codex harness, else the first agent |
+| Chat | skips agents on a Codex harness: the first whose harness output is `text`, else the first one left |
+| Propose tasks | skips agents on a Codex harness: the first whose harness output is `json`, else the first one left |
+
+Only active agents count: the agent is at home in the workspace and `active` in oce-svc. The key `orchestrator` is
+never picked. A chat or Codex thread that already exists keeps its agent. `POST /api/v1/agentic/runs` and live
+voice always need `agent_key`.
+
+| Case | Answer |
+|---|---|
+| No usable agent | 409 `No agent yet: create one in Organization settings → Agents` |
+| Chat, and every agent runs on Codex | 409 `No agent can chat yet: create one with a chat or plan harness in Organization settings → Agents` |
+| Propose tasks, and every agent runs on Codex | 409 `No agent can propose tasks yet: create one with a chat or plan harness in Organization settings → Agents` |
+
+The answer names the agent used: `agent_key` in the propose-tasks result, `agent` in the chat's `started` event.
+The pick is only a default. A caller that sends a Codex agent's key for a chat or propose run still gets a run:
+oce-svc switches the harness ([Which runner](#which-runner)).
+
+## A full run
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant W as work-svc
+  participant O as oce-svc RPC
+  participant R as Redis
+  participant K as oce-svc worker
+  participant X as Codex (or OCE)
+  B->>W: POST /api/v1/agentic/runs
+  W->>W: Cedar check 1 - may this person use the agent here
+  W->>W: Cedar check 2 - rules for the agent as principal
+  W->>W: mint the run token
+  W->>O: runs.start with rules and run_token
+  O->>R: store token, emit run.queued, enqueue
+  O-->>W: run_id, queued, runner
+  W-->>B: 202 with the stream URL
+  K->>R: BLPOP the queue, take a slot
+  K->>K: load agent, route model, context pack, filter tools, build prompt
+  K->>R: run.started
+  K->>X: prompt layers 1 to 6 and the input
+  X-->>K: text deltas and tool calls
+  K->>W: each tool call with the run token
+  W-->>K: result or Cedar denial
+  X-->>K: done
+  K->>R: run.finished
+```
+
+<Callout type="warn" title="Chat and plan runs on OpenClaw Enterprise: not yet run live">
+An `oce` run (chat, propose, plan) chats with its agent's own OCE Agent through OCC (R88, R90,
+`runners/oce.py`); oce-svc runs each tool call and sends the result back. This path is tested against a fake OCC
+only: the live deploy stopped at OCE's model check (no OpenAI credits). Codex code runs are unchanged.
+</Callout>
+
+<Steps>
+<Step>
+### Cedar checks twice, in work-svc
+
+First the **person**: `agent.use` on the workspace, and with an issue also `agent.use` on that issue. A code run
+also needs `issue.update` on the issue. Propose and code runs without an issue get 422. "Run a task" also checks
+`task.write` for the person and for the agent.
+
+Then the **agent**: `authz.rules` with the agent as principal returns `principal`, `scope`, `tools_allow`,
+`tools_deny` and `actions`. For an issue, work-svc adds those of `issue.read`, `comment.create`,
+`artifact.create` and `task.write` that Cedar allows. A code run needs `exec` and `fs_write` in `tools_allow`,
+else 403.
+</Step>
+<Step>
+### work-svc mints a run token
+
+An HS256 JWT with `typ = agent_run`, `sub` = the agent's user id, `ws`, `run`, and `project` / `issue` when set.
+It lives 30 minutes, or 60 minutes for `code`. It proves **who** the agent is, never what it may do: every
+agent RPC verifies it and asks Cedar again. work-svc also mints the run id.
+</Step>
+<Step>
+### oce-svc `runs.start` queues it
+
+The checks, in order: a chat run needs `input.message` (`-32602`). The agent must exist and be active
+(`-32004`). It must belong to the run's workspace: `-32009` `agent '<key>' belongs to another workspace`, or
+`agent '<key>' has no workspace yet: save the agent again` for an agent saved before R90. The harness must exist
+(`-32004`). A reused run id gives `-32009`. OpenAI must be configured and some
+model enabled (`-32012`, see [model router](/en/docs/agents/prompts#model-router)). Then the run row is written as
+`queued`, the run token goes to Redis `oce:run:<id>:secrets` for 1800 s, `run.queued` is emitted and the id is
+pushed on the queue. The answer is `run_id`, `status: "queued"` and `runner`.
+
+work-svc maps oce-svc errors to HTTP: `-32602` and `-32012` → 400, `-32003` → 403, `-32004` → 404,
+`-32009` → 409, `-32013` (try again) → 503, anything else → 502.
+</Step>
+<Step>
+### A worker executes it
+
+A worker takes the run when a slot is free (limits below). It claims the run first: `queued` → `running` in one
+conditional write, so a run canceled in the queue never starts. It loads the agent, harness, current prompt version
+and skills. Then it routes the model: an `oce` run leases its agent's own OpenClaw Enterprise Agent here, which may
+have to deploy or wait for a free slot (up to `OCE_DEPLOY_WAIT_S`, see [below](#the-agent-in-openclaw-enterprise)).
+A code run with `trigger.repository_id` asks work-svc `secrets.run_credentials` for a GitHub token. The worker
+fetches a context pack when `trigger.issue_id` is set, filters the tools and assembles the prompt
+([Prompts](/en/docs/agents/prompts)). It emits `run.started` and runs the runner under the harness timeout.
+</Step>
+<Step>
+### Results come back only through work-svc
+
+oce-svc never writes work-svc tables. Comments go through `issues.add_agent_comment`. Artifacts go through
+`artifacts.create` (MinIO, team visibility, at most 2 MiB). A code run's pull request link is saved as an artifact
+of kind `pull_request`, or a `patch` artifact without GitHub. Proposed tasks stay in the run's `result.tasks` until a
+person accepts them (`accept-tasks`, Cedar `task.write`). Proposed agents wait in `oce.agent_proposals` until a
+person accepts or rejects them.
+</Step>
+</Steps>
+
+## Which runner
+
+| Case | Harness used | Runner |
+|---|---|---|
+| `harness_key` passed | that one | its runner |
+| `kind = code` | `code-sandboxed` | `codex` |
+| `kind = code` on a non-codex harness | refused, `-32602` | |
+| `chat` on a codex harness | switched to `chat-safe` | `oce` |
+| `propose` or `plan` on a codex harness | switched to `plan-safe` | `oce` |
+| anything else | the agent's harness | its runner |
+
+The runner is stored on the run. Runs that finished before R88 keep runner `openclaw`; the oce-svc migration
+`c4e1a7b90d52` moved harness profiles and unfinished runs to `oce`.
+
+## The agent in OpenClaw Enterprise
+
+<Status value="built" /> (R90; unit tests against a fake OCC, not yet run live.)
+
+An `oce` run always uses **its agent's own Agent** in OpenClaw Enterprise. It never moves to another agent's Agent.
+The model and effort are the agent's (else the workspace default). What the chat or the run asked for is only
+reported in `run.started` as `requested_model` and `requested_effort`.
+
+| The Agent is… | What the run does |
+|---|---|
+| running | uses it at once |
+| running on old values (a model, effort or key change that is not deployed yet), and no other run is on it | deploys it again first (`reason: "starting"`), so the answer comes from the model that `run.started` names |
+| stopped, and a slot is free | deploys it; the chat shows `agent.deploying` with `reason: "starting"` |
+| stopped, and every slot is in use | stops the running Agent that was unused longest and has no run in flight, then deploys |
+| stopped, and every running Agent has a run in flight | waits (`reason: "waiting"`), checking every 2 s |
+
+A slot is one running Agent (one pod). There are `OCE_MAX_RUNNING_AGENTS` (2) of them, over every workspace. The
+whole wait is capped at `OCE_DEPLOY_WAIT_S` (300 s); then the run fails with a readable reason such as
+`all agent slots are busy: try again` or
+`the agent is still starting in OpenClaw Enterprise: try again in a minute`. A failed deploy is stopped at once and
+tried again at most once per 60 s. When that stop does not reach OpenClaw Enterprise, the Agent keeps its slot and
+the stop is sent again (every 60 s, and at the next sync). Stop works during the wait: the run ends `canceled`. An
+Agent that no run used for `OCE_AGENT_IDLE_S` (1800 s) is stopped; none is kept warm.
+
+<Callout type="warn" title="Known limits of the wait">
+A run that waits for a free Agent slot keeps its scheduler worker and its run slots for up to `OCE_DEPLOY_WAIT_S`.
+Waiting runs of several workspaces together can hold every worker; other runs then stay `queued` until one ends.
+And when a run finds its Agent on old values while another run is on it, it uses the Agent as it is: `run.started`
+then names the new model although the answer comes from the old revision. The redeploy follows when the Agent is
+free.
+</Callout>
+
+Earlier turns of a chat are only the runs that **the same person** started in that conversation, and the OCC session
+is per workspace, agent, person, conversation and Agent revision. So a person never gets another person's turns,
+and a redeployed Agent starts a fresh session with the last turns sent again.
+
+oce-svc remembers per session which runs OCC already holds (a time mark in Redis). The mark moves once OCC sent
+anything in a run, also when the answer was then cut (stop, pause, error, timeout), and it never moves back. A run
+that got nothing from OCC leaves it, so the next run sends the same history again. When two runs of one
+conversation start together, the first request to a session without a mark is sent by one run at a time: the
+second waits up to 20 s, then reads the mark again, so the history is sent once.
+
+## Queue and limits
+
+The queue is the Redis list `oce:queue`, with the set `oce:queued` to drop duplicates. Postgres `status = queued` is
+the source of truth: on startup every queued run is pushed again.
+
+| Limit | Value | Set by |
+|---|---|---|
+| Workers per oce-svc instance | 5: `OCE_WORKERS` (4), but at least `MAX_RUNS_PER_WORKSPACE` + 1 | `OCE_WORKERS` |
+| Running runs per workspace | 4 | `MAX_RUNS_PER_WORKSPACE` |
+| Running runs per agent per workspace | harness `max_concurrent`: `chat-safe` 4, `plan-safe` 2, `code-sandboxed` 1 | harness |
+| Queue wait | `BLPOP` with a 5 s timeout | code |
+| No free slot | back of the queue, then a 0.5 s pause | code |
+| Slot counter TTL | harness `timeout_s` + 900 s, renewed every 10 s while the run lives | code |
+| Lease `oce:lease:<id>` | 30 s, heartbeat every 10 s | code |
+| Whole run | harness `timeout_s` (300 / 600 / 1800 s seeded) of `running` time, then `failed` "timed out" | harness |
+| Waiting for a person (`waiting` or `paused`) | the clock above is held, for 3600 s at most | `HOLD_MAX_S` |
+| Approval wait | 900 s, then `decline` | `APPROVAL_TIMEOUT_S` |
+| Tool calls in one run | harness `max_tool_calls`; a call that the person declined counts too. Past it the model gets one more answer, then `failed` "tool call limit reached (N)" | harness |
+| Running OpenClaw Enterprise Agents | 2, over every workspace | `OCE_MAX_RUNNING_AGENTS` |
+| Wait for the Agent (deploy or free slot) | 300 s | `OCE_DEPLOY_WAIT_S` |
+| Run token in Redis | 1800 s from `runs.start` | `RUN_TOKEN_TTL_S` |
+
+Both slot counters are taken in one Lua script, so two workers cannot both take the last slot. A run that holds a
+slot also has the mark `oce:slot:<run_id>`; whoever deletes the mark gives the slot back, so it is given back
+exactly once. After a crash, `running`, `waiting` and `paused` runs without a lease are marked `failed` ("oce-svc
+restarted during the run") and their slots are given back. oce-svc looks at start and once more 40 s later: after
+a quick restart the dead process's leases (30 s) are still alive at start.
+
+<Callout type="warn" title="Token TTL mismatch">
+A code run's token lives 60 minutes, but oce-svc keeps it in Redis for only 1800 s. A run that waits in the queue
+longer than 30 minutes fails with "run token expired before the run started; start it again".
+</Callout>
+
+## Run states
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued: runs.start
+  queued --> running: worker takes a slot
+  queued --> canceled: stop before start
+  queued --> failed: token expired or setup error
+  running --> waiting: an approval is needed
+  waiting --> running: decision
+  waiting --> paused: decision while paused
+  running --> paused: pause
+  paused --> running: resume
+  running --> succeeded
+  running --> failed: error, timed out, restart
+  waiting --> failed: timed out, restart
+  paused --> failed: timed out, restart
+  running --> canceled: stop
+  waiting --> canceled: stop
+  paused --> canceled: stop
+  succeeded --> [*]
+  failed --> [*]
+  canceled --> [*]
+```
+
+Active: `queued`, `running`, `waiting`, `paused`. Final: `succeeded`, `failed`, `canceled`. The harness timeout
+counts only `running` time: it is held while the run is `waiting` or `paused`, for 1 hour at most
+([Live control](/en/docs/agents/live-control)). An `oce` model turn is also capped at 600 s by OCC. A run that ends
+while an approval is open closes it as `cancel`.
+
+## Events
+
+Each event gets a per-run `seq` (Redis `INCR`). It goes to the Redis stream `oce:run:<id>:events` (about 20000
+entries, kept 7 days after `run.finished`) and to `oce.run_events`. Live-only types skip Postgres: `delta`,
+`command.output`, `diff`, `usage` (and `reasoning.delta`, which nothing emits). Every payload is redacted first.
+
+| Event | Emitted when | Data |
+|---|---|---|
+| `run.queued` | `runs.start` | agent, kind, runner |
+| `agent.deploying` | an `oce` run waits for its Agent, before `run.started`; at most once per reason | agent_key, name, model, effort, reason (`starting` or `waiting`) |
+| `run.started` | the worker starts | runner, harness, prompt_hash, layers, tools, model, effort (used; on `oce` the agent's own), requested_model, requested_effort, agent_key, agent_id (`oce` runs: the OCE Agent), revision (that Agent's active revision) |
+| `delta` | streamed text | text, item_id |
+| `message` | a Codex agent message completes, or an `oce` answer ends | item_id, text |
+| `tool.call`, `tool.result` | a tool call | call_id or item_id, name, arguments / ok, result |
+| `user.message` | a person sends a message | text, by, queued (`oce`: sent after the current answer) |
+| `run.paused`, `run.resumed` | pause, resume | by |
+| `approval.needed`, `approval.resolved` | an approval (Codex, or an `oce` tool call that needs one); `resolved` also when the run ends first (`cancel`) | approval_id, kind, request fields / approval_id, decision |
+| `workspace.ready`, `thread.started` | a Codex run starts | branch, base, repo / thread_id, model |
+| `turn.started`, `turn.finished` | a Codex turn | turn_id / turn_id, status, error |
+| `command`, `command.output` | a sandbox command | item_id, command, cwd, status, exit_code, output / item_id, text |
+| `file_change`, `diff`, `reasoning`, `usage` | Codex items | changes / diff / summary / token usage |
+| `error` | a Codex error, or the artifact save failed | message (+ will_retry) |
+| `artifact` | a PR or patch is delivered | kind, url or id, branch or title |
+| `agent.proposed` | an agent with "May design new agents" (`can_propose_agents`) proposes an agent (R32) | proposal_id, key, name |
+| `run.finished` | always last | status, error, output (≤ 20000 chars; the run row keeps up to 100000, and work-svc reads a longer chat answer from `runs.get` before it saves the message), result |
+
+<Callout type="warn" title="Spec and docs lag behind the code">
+`specs/agent-runs.md` lists 7 events and points to `services/oce-svc/docs/runs.md`. That doc says the full text is
+stored once in `message`, but only Codex emits `message`. It also says `run.queued` carries model and prompt data; the code sends
+only agent, kind and runner.
+</Callout>
+
+<Cards>
+  <Card title="Tools" href="/en/docs/agents/tools" description="What a tool call does and where Cedar decides." />
+  <Card title="Live control" href="/en/docs/agents/live-control" description="Stream, resume, stop, pause, message, approve." />
+  <Card title="Cedar for agents" href="/en/docs/auth/agents" description="Agent rules, tool groups and guards." />
+  <Card title="oce-svc JSON-RPC" href="/en/docs/api/rpc-oce" description="runs.start and the other runs.* methods." />
+</Cards>

@@ -1,0 +1,136 @@
+---
+title: コサイン類似度
+description: 内積、長さ、角度。単位長の埋め込みでコサインが内積になる理由と、DoubleA のベクトルインデックスとリランクでの使われ方を説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/context-svc/app/graph/schema.py" />
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/app/embed/" />
+</Sources>
+
+このページでは、DoubleA が 2 つのテキストが「同じ意味である」ことをどう測るかを説明します。各テキストは
+1536 個の数値のリストである埋め込みに変換されます。2 つの埋め込みは、その間の角度で比較します。角度が小さいほど
+意味が近くなります。この尺度がコサイン類似度です。
+
+## 考え方をひとことで
+
+各埋め込みを原点から伸びる矢印と考えてください。同じ話題のテキストは、おおよそ同じ方向を向きます。
+矢印の長さは意味についてほとんど何も語らないため、方向だけを比較します。同じ方向を向いた矢印は 1、
+直角の矢印は 0、逆向きの矢印は −1 になります。
+
+## 数式
+
+$$
+\mathbf{a}\cdot\mathbf{b}=\sum_{i=1}^{n} a_i b_i
+\qquad
+\lVert\mathbf{a}\rVert=\sqrt{\mathbf{a}\cdot\mathbf{a}}
+$$
+
+$$
+\cos(\mathbf{a},\mathbf{b})=\frac{\mathbf{a}\cdot\mathbf{b}}{\lVert\mathbf{a}\rVert\,\lVert\mathbf{b}\rVert}
+\qquad
+\mathrm{dist}_{\cos}(\mathbf{a},\mathbf{b}) = 1-\cos(\mathbf{a},\mathbf{b})
+$$
+
+各記号の意味は次のとおりです。
+
+- $\mathbf{a}, \mathbf{b}$ はそれぞれ $n$ 個の数値を持つ 2 つの埋め込みです（DoubleA では $n = 1536$）。
+- $\mathbf{a}\cdot\mathbf{b}$ は内積です。位置ごとに掛け合わせ、それを合計します。
+- $\lVert\mathbf{a}\rVert$ は $\mathbf{a}$ の長さ（ユークリッドノルム）です。
+- $\cos$ は $[-1, 1]$ の範囲にあり、コサイン距離 $1-\cos$ は $[0, 2]$ の範囲にあります。
+
+## 単位長だとコサインが内積になる理由
+
+両方のベクトルの長さが 1 なら、分母は $1 \cdot 1$ なので $\cos(\mathbf{a},\mathbf{b}) = \mathbf{a}\cdot\mathbf{b}$ です。
+ユークリッド距離の 2 乗も、コサインだけの関数になります。
+
+$$
+\lVert\mathbf{a}-\mathbf{b}\rVert^2 = \lVert\mathbf{a}\rVert^2 + \lVert\mathbf{b}\rVert^2 - 2\,\mathbf{a}\cdot\mathbf{b} = 2 - 2\cos(\mathbf{a},\mathbf{b})
+$$
+
+したがって単位ベクトルでは、コサイン、内積、ユークリッド距離のどれを使っても近傍の順位は同じになります。
+[OpenAI の埋め込みガイド](https://developers.openai.com/api/docs/guides/embeddings) には、同社の
+埋め込みは単位長であると書かれており、コサイン類似度の使用が推奨されています。
+
+## Neo4j の 0〜1 スコア
+
+Neo4j は生のコサインを返しません。
+[ベクトルインデックスのドキュメント](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/vector-indexes/)
+では、コサインスコアを次のように定義しています。
+
+$$
+\mathrm{score}(\mathbf{a},\mathbf{b}) = \frac{1+\cos(\mathbf{a},\mathbf{b})}{2} \in [0, 1]
+$$
+
+[ベクトル関数のドキュメント](https://neo4j.com/docs/cypher-manual/current/functions/vector/) によれば、関数
+`vector.similarity.cosine` はインデックスプロバイダーと同じ実装を使います。この変換は順序を保つため、
+どの近傍が勝つかを変えることはありません。
+
+## 3 次元での計算例
+
+$\mathbf{a} = (1, 2, 2)$ を考えます。長さは $\sqrt{1+4+4} = 3$ です。
+
+| 相手のベクトル | $\mathbf{a}$ との内積 | 長さ | $\cos$ | Neo4j スコア | 単位ベクトルの $\lVert\mathbf{a}-\mathbf{b}\rVert^2$ |
+|---|---|---|---|---|---|
+| $(2, 1, 2)$ | $2+2+4 = 8$ | 3 · 3 | 0.8889 | 0.9444 | 0.2222 |
+| $(2, -2, 1)$ | $2-4+2 = 0$ | 3 · 3 | 0 | 0.5 | 2 |
+| $(-1, -2, -2)$ | $-1-4-4 = -9$ | 3 · 3 | −1 | 0 | 4 |
+| $(2, 4, 4)$ | $2+8+8 = 18$ | 3 · 6 | 1 | 1 | 0 |
+
+最後の行は $2\mathbf{a}$ です。長さは 2 倍ですが方向は同じなので、コサインはやはり 1 です。長さで割ると
+$\hat{\mathbf{a}} = (\tfrac13, \tfrac23, \tfrac23)$、$\hat{\mathbf{b}} = (\tfrac23, \tfrac13, \tfrac23)$ となり、
+その単純な内積は $\tfrac{2+2+4}{9} = 0.8889$ で、同じコサインになります。
+
+## 1536 次元の直感
+
+- 1536 個の数値のそれぞれが人間の概念に対応しているわけではありません。意味はすべての数値に分散しています。
+- $d$ 次元でランダムに選んだ 2 つの方向のコサインは、0 を中心とし、標準偏差が約 $1/\sqrt{d}$ の分布になります。
+  $d = 1536$ では $0.0255$ です。ランダムな方向はほぼ常に直角に近くなります。実際のテキストの埋め込みはランダムではないため、
+  スコアは 0 とではなく、スコア同士で比較してください。
+- 1536 個の float32 値からなる 1 本のベクトルは $1536 \times 4 = 6144$ バイト（6 KB）を占めます。
+
+## DoubleA での実装
+
+- <Status value="built" /> 4 つのベクトルインデックスがあり、すべて `similarity: cosine`、`dimensions: 1536` で、
+  インデックス内でワークスペースごとに絞り込まれます。`dx_vec_issue`、`dx_vec_task`、`dx_vec_comment`、`dx_vec_chunk` です
+  （yaml の `indexes.vector`）。<Src path="services/context-svc/app/graph/schema.py" />
+- <Status value="built" /> vector レッグは各インデックスに最も近い `2 × limit` 個のノードを問い合わせ、すべての行を
+  Neo4j のスコアで並べ替えます。その後 RRF は順序だけを残します。<Src path="services/context-svc/app/features/search.py" />
+- <Status value="built" /> リランクは各候補のコサインスコアを取り（ファイルやアップロードされた文書は、そのチャンクの
+  最良スコアを使います）、候補全体で min-max スケーリングし、統合スコアと混ぜ合わせます。min-max スケーリングは
+  Neo4j の $(1+\cos)/2$ 変換も打ち消します。<Src path="services/context-svc/app/features/rerank.py" />
+- <Status value="in-progress" /> 埋め込みは、ワークスペースのキーを使って OpenAI `text-embedding-3-small` から取得します。
+  テストでは偽のプロバイダーを使います。実際のラン（ワークスペースのキー、`NON_AGENTIC=FALSE`）は、計画でまだチェックされていません。
+
+### リランクのスコア
+
+`search.rerank` のデフォルトの重み（統合 0.6、意味 0.4、クローズ済みのペナルティ 0.1）では次のようになります。
+
+$$
+\mathrm{final}(d) = \frac{0.6\, s'(d) + 0.4\, \hat c(d)}{0.6 + 0.4} - 0.1 \cdot [\,d \text{ is Done or Canceled}\,]
+\qquad
+\hat c(d) = \frac{c(d) - c_{\min}}{c_{\max} - c_{\min}}
+$$
+
+各記号の意味は次のとおりです。
+
+- $s'(d)$ はグループ正規化された RRF スコアです（[RRF](/ja/docs/math/rrf) を参照）。
+- $c(d)$ は Neo4j のコサインスコアです。$c_{\min}$ と $c_{\max}$ は候補の中の最小値と最大値です。
+- ベクトルを持たない候補には $\hat c$ の平均が与えられるため、有利にも不利にもなりません。すべてのスコアが
+  等しい場合は $\hat c = 0.5$ です。
+- ペナルティは Issue とタスクにのみ適用されます。クエリベクトルがない場合は、ペナルティと MMR だけが適用されます。
+
+<Callout type="warn" title="仕様とコードの相違">
+  specs/context-svc.md には 3 つのベクトルインデックス（`dx_vec_issue`、`dx_vec_comment`、`dx_vec_chunk`）が記載されています。
+  yaml ではさらに `dx_vec_task` も宣言されており、タスクも埋め込まれます（タイトル + 説明）。
+</Callout>
+
+<Cards>
+  <Card title="HNSW" href="/ja/docs/math/hnsw" description="すべてのベクトルと比較せずに、ベクトルインデックスが近傍を見つける仕組みです。" />
+  <Card title="Reciprocal Rank Fusion" href="/ja/docs/math/rrf" description="vector レッグを他のレッグと統合する仕組みです。" />
+  <Card title="ベクトル" href="/ja/docs/knowledge/vectors" description="DoubleA の埋め込みパイプラインです。" />
+</Cards>

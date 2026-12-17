@@ -1,0 +1,89 @@
+// DoubleA authorization model. Cedar, PARC style (specs/auth.md, R22).
+//
+//   P  Principal  User = a person or an AI agent (same `users` table, R23). It is `in` every Role it holds.
+//   A  Action     grouped (read, create, work, manage, platform, agentic, tools.*), so policies name groups.
+//   R  Resource   Platform | Workspace > Team > Project > Issue | Artifact. Each entity lists its whole
+//                 parent chain, so `resource in context.workspace` needs no extra lookups.
+//   C  Context    the active workspace from the token, and whether agentic features are on.
+//
+// Every allow/deny is in the .cedar files next to this schema. Python only builds the entities.
+namespace DoubleA {
+  // ---------- P: principals and roles ----------
+  // Role::"platform_admin" | "workspace_admin" | "member" | "guest"  login role (role picker)
+  // Role::"team_owner" | "project_lead"                             held while owning a team / leading a project
+  // Role::"agent"                                                   every AI agent (users.kind = agent)
+  entity Role;
+  entity User in [Role, Workspace, Team, Project] = {
+    owner_of: Set<Team>,    // team_owner scope
+    lead_of: Set<Project>,  // project_lead scope
+  };
+
+  // ---------- R: resources ----------
+  entity Platform;
+  entity Workspace;
+  entity Team in [Workspace];
+  entity Project in [Team, Workspace] = { team: Team };
+  entity Issue in [Project, Team, Workspace] = { team: Team, project?: Project };
+  entity Artifact in [Project, Team, Workspace] = { team: Team, project?: Project, visibility: String };
+
+  // ---------- C: context ----------
+  type Ctx = { workspace?: Workspace, agentic: Bool };
+
+  // ---------- A: action groups ----------
+  action "read", "create", "work", "manage", "platform", "agentic";
+  action "tools" in ["agentic"];
+  action "tools.read", "tools.write", "tools.run" in ["tools"];
+
+  // ---------- A: actions ----------
+  action "platform.manage", "workspace.create", "workspace.list" in ["platform"]
+    appliesTo { principal: User, resource: Platform, context: Ctx };
+
+  action "workspace.read", "repository.read" in ["read"]
+    appliesTo { principal: User, resource: Workspace, context: Ctx };
+  action "team.create", "label.create", "view.create" in ["create"]
+    appliesTo { principal: User, resource: Workspace, context: Ctx };
+  // settings.manage: Organization settings (OpenAI key, GitHub App); repository.manage: connect, sync, remove repos.
+  action "workspace.update", "member.manage", "settings.manage", "repository.manage" in ["manage"]
+    appliesTo { principal: User, resource: Workspace, context: Ctx };
+
+  action "team.read" in ["read"]
+    appliesTo { principal: User, resource: Team, context: Ctx };
+  action "team.update", "team.invite", "project.create" in ["manage"]
+    appliesTo { principal: User, resource: Team, context: Ctx };
+
+  action "project.read" in ["read"]
+    appliesTo { principal: User, resource: Project, context: Ctx };
+  action "project.update", "project.assign_lead", "milestone.write" in ["manage"]
+    appliesTo { principal: User, resource: Project, context: Ctx };
+  action "issue.create" in ["work"]
+    appliesTo { principal: User, resource: Project, context: Ctx };
+
+  action "issue.read" in ["read"]
+    appliesTo { principal: User, resource: Issue, context: Ctx };
+  action "issue.update", "issue.delete", "task.write" in ["work"]
+    appliesTo { principal: User, resource: Issue, context: Ctx };
+  action "comment.create"
+    appliesTo { principal: User, resource: Issue, context: Ctx };
+
+  // Agentic (all hidden and denied when NON_AGENTIC=TRUE).
+  action "artifact.read" in ["agentic"]
+    appliesTo { principal: User, resource: Artifact, context: Ctx };
+  action "artifact.create" in ["agentic"]
+    appliesTo { principal: User, resource: Issue, context: Ctx };
+  action "agent.use" in ["agentic"]
+    appliesTo { principal: User, resource: [Workspace, Issue], context: Ctx };
+  action "agent.manage" in ["manage", "agentic"]
+    appliesTo { principal: User, resource: Workspace, context: Ctx };
+  // Create an agent that joins this team (R46): workspace admins for any team, team owners for their own.
+  action "agent.create" in ["manage", "agentic"]
+    appliesTo { principal: User, resource: Team, context: Ctx };
+
+  // Agent tools: the name after "tool." is the agent tool name. oce-svc gets the result via authz.rules.
+  // tool.context_read: knowledge from context-svc (issue context, code graph, search) (R29).
+  action "tool.fs_read", "tool.web_search", "tool.web_fetch", "tool.context_read" in ["tools.read"]
+    appliesTo { principal: User, resource: [Workspace, Project], context: Ctx };
+  action "tool.fs_write", "tool.fs_move", "tool.fs_delete", "tool.apply_patch" in ["tools.write"]
+    appliesTo { principal: User, resource: [Workspace, Project], context: Ctx };
+  action "tool.exec", "tool.shell", "tool.spawn" in ["tools.run"]
+    appliesTo { principal: User, resource: [Workspace, Project], context: Ctx };
+}

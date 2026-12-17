@@ -1,0 +1,43 @@
+import type { RawDict } from "../en";
+
+/** 日本語: search. Same keys as en/search.ts (checked by `satisfies`). */
+export default {
+  placeholder: "課題、コード、ドキュメントを検索…",
+  startTitle: "すべてを検索",
+  startHint:
+    "課題、タスク、コメント、プロジェクト、コード、ナレッジを検索できます。2 文字以上入力してください。",
+  searching: "検索中…",
+  noResults: (q: string) => `「${q}」に一致する結果はありません`,
+  noResultsHint: "別のキーワードを試すか、表記を確認してください。",
+  failed: "検索に失敗しました",
+  kind: {
+    Issue: "課題",
+    Task: "タスク",
+    Comment: "コメント",
+    Project: "プロジェクト",
+    Milestone: "マイルストーン",
+    Artifact: "成果物",
+    View: "ビュー",
+    Label: "ラベル",
+    User: "ユーザー",
+    Team: "チーム",
+    File: "ファイル",
+    Function: "関数",
+    Method: "メソッド",
+    Class: "クラス",
+    Interface: "インターフェース",
+    Module: "モジュール",
+    Endpoint: "エンドポイント",
+    Package: "パッケージ",
+    Service: "サービス",
+    Script: "スクリプト",
+    Config: "設定ファイル",
+    Community: "コミュニティ",
+    Insight: "インサイト",
+    Decision: "決定事項",
+    Problem: "問題",
+    Solution: "解決策",
+    Learning: "学び",
+    Concept: "概念",
+  },
+} satisfies RawDict["search"];

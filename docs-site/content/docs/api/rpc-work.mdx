@@ -1,0 +1,947 @@
+---
+title: work-svc JSON-RPC
+description: Every JSON-RPC method of work-svc. Who calls it, how Cedar checks it, params, examples and errors.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/rpc.py" />
+  <Src path="services/work-svc/app/features/agent_rpc.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/policies/" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+  <Src path="specs/api.md" />
+</Sources>
+
+work-svc answers JSON-RPC 2.0 at `POST /rpc`. Other services use it to read work data, ask Cedar, and act for
+agents. This page lists every method that is in the code today, with a real request and response for each.
+Transport, envelope and error codes: [Three doors](/en/docs/api).
+
+## Who calls it
+
+Only services. The browser never reaches `/rpc`.
+
+| Caller | Methods it calls | Where |
+|---|---|---|
+| context-svc | `sync.head`, `sync.events`, `sync.export` (graph rebuild and catch-up), `repositories.status`, `secrets.github_token` (indexing), `secrets.openai_key` (embeddings), `files.url` (attachment text), `authz.check` (agent context reads) | <Src path="services/context-svc/app/graph/ingest.py" /> <Src path="services/context-svc/app/repos/jobs.py" /> <Src path="services/context-svc/app/embed/provider.py" /> <Src path="services/context-svc/app/docs/worker.py" /> <Src path="services/context-svc/app/utils/work.py" /> |
+| oce-svc | `issues.get`, `issues.list`, `issues.add_agent_comment`, `artifacts.create` (agent tools), `secrets.run_credentials` (code runs), `secrets.openai_key` (model router), `agents.home` (the reconcile, R90) | <Src path="services/oce-svc/app/features/tools.py" /> <Src path="services/oce-svc/app/features/execute.py" /> <Src path="services/oce-svc/app/utils/models.py" /> <Src path="services/oce-svc/app/utils/occ_sync.py" /> |
+| Agents | Never directly. An agent calls a tool in oce-svc; oce-svc calls work-svc with the run's token. | <Src path="services/oce-svc/app/utils/clients.py" /> |
+| Nobody yet | `system.config`, `authz.policies`, `authz.rules`. work-svc computes an agent's rules in-process and sends them with `runs.start`. | <Src path="services/work-svc/app/features/agent_runs.py" /> |
+
+Every call passes the service guard first: when `SERVICE_RPC_TOKEN` is set, a missing or wrong
+`x-service-token` gives `-32003 "service token required"` for every method below.
+
+## Cedar with the agent as principal
+
+Methods that act for an agent ask Cedar with the **agent** as principal, not the service that calls.
+
+1. work-svc loads the agent user. It must be `kind = agent`, active, and a member of the workspace.
+2. It builds the principal `User::"<agent id>"`. Parents: `Role::"agent"`, its workspace role, its workspace,
+   its teams and its projects.
+3. Context: `agentic` (false when `NON_AGENTIC=TRUE`) and the workspace.
+4. Cedar decides. `agent.cedar` forbids all admin work (`platform`, `manage`, `create`), allows read tools in
+   the whole workspace, and allows write and run tools only in projects the agent is a member of.
+   `guards.cedar` denies agents everything when `NON_AGENTIC=TRUE`.
+
+Details: [Agents in Cedar](/en/docs/auth/agents).
+
+## Two ways to name the agent
+
+| | `agent_id` | `run_token` |
+|---|---|---|
+| Methods | `authz.rules`, `authz.check` | `issues.get`, `issues.list`, `issues.add_agent_comment`, `artifacts.create`, `secrets.run_credentials` |
+| Who picks the agent | the calling service | work-svc, when it starts the run |
+| What it is | a user id | a JWT: `typ = agent_run`, `sub` (agent), `ws`, `run`, `project?`, `issue?` |
+| Lifetime | none | 30 min; 60 min for `code` runs |
+| `NON_AGENTIC=TRUE` | still answers; Cedar denies everything | `-32003` before anything else |
+
+A run token proves **who** the agent is, never **what** it may do. Cedar decides that on every call. Sending the
+old `agent_id` param to a run-token method gives `-32602 "Unknown params: ['agent_id']"`.
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant W as work-svc
+  participant O as oce-svc
+  participant A as Agent runner
+  B->>W: POST /api/v1/agentic/runs
+  W->>W: Cedar checks, rules, mint run token
+  W->>O: runs.start (rules, run_token)
+  O->>A: start the run with its tools
+  A->>O: tool call issues.get
+  O->>W: issues.get (run_token, issue_id)
+  W->>W: verify token, agent still a member, Cedar issue.read
+  W-->>O: the issue
+  O-->>A: tool result
+```
+
+## All methods
+
+<RpcTable service="work-svc" />
+
+## System
+
+### `system.config`
+
+Tells a service whether agentic features are off.
+
+- **Called by:** no service today. oce-svc and context-svc read `NON_AGENTIC` from their own env.
+- **Auth:** service guard only.
+
+<RpcParams service="work-svc" method="system.config" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 1, "method": "system.config", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 1, "result": {"non_agentic": false}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** none of its own.
+
+## Authorization
+
+### `authz.policies`
+
+Returns the Cedar schema and every policy file as text: the rules every agent follows.
+
+- **Called by:** no service today. The same files are shown to people at `GET /api/v1/agentic/policies`.
+- **Auth:** service guard only.
+
+<RpcParams service="work-svc" method="authz.policies" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 2, "method": "authz.policies", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "schema.cedarschema": "// DoubleA authorization model. Cedar, PARC style (specs/auth.md, R22).\n…",
+    "agent.cedar": "// AI agents are users (users.kind = agent) in Role::\"agent\" (R23). …",
+    "artifact.cedar": "// Artifacts (agent run outputs on issues and tasks) are never public (R13): …",
+    "guards.cedar": "// Guards: forbids win over every permit in every other file.\n…",
+    "guest.cedar": "// guest: read and comment only …",
+    "member.cedar": "// Members: people and agents invited into the workspace. …",
+    "platform_admin.cedar": "// platform_admin: the platform console only …",
+    "project_lead.cedar": "// project_lead: set by the team owner. …",
+    "team_owner.cedar": "// team_owner: the member who created the team. …",
+    "workspace_admin.cedar": "// workspace_admin: everything inside the active workspace …"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+The values are trimmed here; the real answer holds each whole file. **Errors:** none of its own.
+
+### `authz.rules`
+
+What Cedar allows one agent in a workspace, or in one project: allowed tools, denied tools, allowed actions.
+
+- **Called by:** no service over RPC today. work-svc runs the same function in-process (`agents.rules_for`)
+  and sends the result as `rules` in oce-svc `runs.start`. People see it at `GET /api/v1/agentic/agents/{key}/rules`.
+- **Auth:** service guard. The agent (`agent_id`) must be an active member of `workspace_id`.
+- **Cedar:** one batch call. Resource = the project when `project_id` is given and found, else the workspace.
+  Actions asked = the 11 `tool.*` actions + the project actions (`project.read`, `project.update`,
+  `milestone.write`, `issue.create`) or the workspace actions.
+
+<RpcParams service="work-svc" method="authz.rules" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "authz.rules",
+  "params": {"agent_id": "0193a1…", "workspace_id": "0193b2…", "project_id": "0193c3…"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "principal": "0193a1…",
+    "scope": {"type": "DoubleA::Project", "id": "0193c3…"},
+    "tools_allow": ["fs_read", "web_search", "web_fetch", "context_read", "fs_write", "fs_move",
+                    "fs_delete", "apply_patch", "exec", "shell", "spawn"],
+    "tools_deny": [],
+    "actions": ["project.read", "issue.create"]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+This answer is for an agent that is a member of the project and its team, with `NON_AGENTIC=FALSE`.
+`project.update` and `milestone.write` are `manage` actions, so `agent-no-admin` forbids them.
+With `NON_AGENTIC=TRUE` all 11 tools are in `tools_deny` and `actions` is empty.
+
+**Errors:**
+- `-32004 "agent not found in this workspace"`: no such user, not an agent, inactive, or not a member.
+- `-32603`: a param is not a UUID.
+- An unknown `project_id` is not an error: the answer falls back to the workspace scope.
+
+### `authz.check`
+
+One yes/no Cedar decision for an agent, an action and one resource.
+
+- **Called by:** context-svc, before it answers an agent's context request. It asks `tool.context_read` on the
+  `Workspace` (configurable), caches the answer for 30 s, and treats any error as a deny.
+- **Auth:** service guard. The agent must be an active member of the resource's workspace.
+- **Cedar:** `resource_type` is `Issue`, `Project` or `Workspace`. work-svc builds the resource entity with its
+  team, project and workspace parents, then asks Cedar.
+
+<RpcParams service="work-svc" method="authz.check" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "authz.check",
+  "params": {
+    "agent_id": "0193a1…",
+    "action": "tool.context_read",
+    "resource_type": "Workspace",
+    "resource_id": "0193b2…"
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 4, "result": {"allowed": true}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:**
+- `-32004 "<type> <id> not found"`: unknown `resource_type`, or no issue / project with that id.
+  A `Workspace` id is not looked up.
+- `-32004 "agent not found in this workspace"`: the agent is not an active member of the resource's workspace.
+- `-32603`: an id is not a UUID.
+
+## Agent tools
+
+These methods act **as an agent** during a run. oce-svc calls them when the agent uses a tool. Each takes the
+run token and runs the same checks first:
+
+1. **Token.** `NON_AGENTIC=TRUE` → `-32003 "agentic features are disabled (NON_AGENTIC=TRUE)"`.
+   A bad, expired or wrong-type token → `-32003 "invalid or expired run token"`.
+2. **Member.** The agent must still be an active member of the token's workspace, else
+   `-32003 "the agent is not an active member of this workspace"`.
+3. **Issue** (issue methods). The issue must be in the token's workspace, else
+   `-32004 "issue not found in this workspace"`.
+4. **Cedar.** The action on the issue, with the agent as principal, else `-32003 "Cedar denied '<action>'"`.
+
+<Callout type="info" title="The token's issue does not limit the issue">
+The checks use the token's workspace, not its `issue` or `project` claim. An agent may read or comment on
+any issue of the workspace that Cedar allows. Only `secrets.run_credentials` uses the `project` claim.
+</Callout>
+
+### `issues.get`
+
+One issue, in a small shape for agents.
+
+- **Called by:** oce-svc agent tool (`features/tools.py`).
+- **Cedar:** `issue.read` on the issue.
+
+<RpcParams service="work-svc" method="issues.get" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "method": "issues.get",
+  "params": {"run_token": "eyJhbGciOiJIUzI1NiIs…", "issue_id": "0193d4…"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": {
+    "id": "0193d4…",
+    "identifier": "ENG-12",
+    "title": "Fix login redirect",
+    "description": "After sign-in the app loses the next= param.",
+    "status": "InProgress",
+    "priority": 2,
+    "estimate": 3,
+    "project_id": "0193c3…",
+    "team_id": "0193e5…"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** the shared checks (`-32003`, `-32004`); `-32603` when `issue_id` is not a UUID.
+
+### `issues.list`
+
+Issues the agent may read, newest first, with optional filters.
+
+- **Called by:** oce-svc agent tool (`features/tools.py`).
+- **Cedar:** `issue.read`, one batch call for all rows (`authz.keep`).
+- **How:** `query` matches title or identifier (`ILIKE`). `status` is a raw status value such as `InProgress`.
+  `limit` is clamped to 1–50. work-svc reads `limit × 3` rows, keeps the allowed ones, and returns at most
+  `limit`. So a page can be shorter than `limit` even when more readable issues exist.
+
+<RpcParams service="work-svc" method="issues.list" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "method": "issues.list",
+  "params": {"run_token": "eyJhbGciOiJIUzI1NiIs…", "query": "login", "status": "InProgress", "limit": 5}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "result": [
+    {
+      "id": "0193d4…",
+      "identifier": "ENG-12",
+      "title": "Fix login redirect",
+      "description": "After sign-in the app loses the next= param.",
+      "status": "InProgress",
+      "priority": 2,
+      "estimate": 3,
+      "project_id": "0193c3…",
+      "team_id": "0193e5…"
+    }
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** token and member checks (`-32003`); `-32603` for a bad `project_id` UUID or a `status` that is not a
+status value.
+
+### `issues.add_agent_comment`
+
+Adds a comment to an issue, written by the agent.
+
+- **Called by:** oce-svc agent tool (`features/tools.py`).
+- **Cedar:** `comment.create` on the issue.
+- **Effect:** `body` is cut to 20 000 characters. The comment row has the agent as author. `events.commit()`
+  writes an `activity_log` row (`entity: "comment"`, `action: "created"`), so browsers get a realtime frame and
+  context-svc gets the event.
+
+<RpcParams service="work-svc" method="issues.add_agent_comment" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "issues.add_agent_comment",
+  "params": {
+    "run_token": "eyJhbGciOiJIUzI1NiIs…",
+    "issue_id": "0193d4…",
+    "body": "Root cause: the callback URL drops the next= param."
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 7, "result": {"id": "0193f6…"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** the shared checks (`-32003`, `-32004`).
+
+### `artifacts.create`
+
+Saves an agent output (report, patch, pull request, …) on an issue. The body goes to MinIO.
+
+- **Called by:** oce-svc agent tool (`features/tools.py`) and the Codex runner (pull request or patch at the end
+  of a code run).
+- **Cedar:** `artifact.create` on the issue. `agent.cedar` allows it only on issues of a team the agent is a
+  member of.
+- **Effect:** `title` is cut to 300 characters, `body` to 2 MiB (UTF-8 bytes). Visibility is always `team`.
+  Object key `artifacts/<workspace_id>/<artifact_id>`. `events.commit()` writes `entity: "artifact"`,
+  `action: "created"`, `changes: {"run_id": …}` (the param, or the token's run id).
+
+<RpcParams service="work-svc" method="artifacts.create" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "artifacts.create",
+  "params": {
+    "run_token": "eyJhbGciOiJIUzI1NiIs…",
+    "issue_id": "0193d4…",
+    "title": "Investigation report",
+    "body": "# Findings\n\nThe callback drops next=.",
+    "kind": "report",
+    "run_id": "0193aa…"
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 8, "result": {"id": "0193a7…"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:**
+- `-32602 "kind must be one of ['code', 'file', 'log', 'patch', 'pull_request', 'report']"`. This is checked
+  before the token.
+- The shared checks (`-32003`, `-32004`).
+- `-32603` when MinIO fails.
+
+## Sync
+
+context-svc keeps its graph in step with these three methods. `sync_id` is the `activity_log` id.
+
+### `sync.head`
+
+The newest `sync_id`. context-svc reads it before a rebuild, then catches up from there.
+
+- **Called by:** context-svc `rebuild` (`graph/ingest.py`).
+- **Auth:** service guard only. The value is global: across all workspaces.
+
+<RpcParams service="work-svc" method="sync.head" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 9, "method": "sync.head", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 9, "result": {"sync_id": 4211}}
+```
+
+</Tab>
+</Tabs>
+
+`0` when `activity_log` is empty. **Errors:** none of its own.
+
+### `sync.events`
+
+Every `activity_log` row after `since`, in order, with each entity's **current** state.
+
+- **Called by:** context-svc `catch_up` (`graph/ingest.py`), page by page, when it sees a gap or after a rebuild.
+- **Auth:** service guard only. There is no workspace filter: rows of all workspaces come back.
+- **Shape:** each event is an envelope `{sync_id, ws, actor, at, entity, id, action, changes, data}`.
+  `at` is the row's `created_at`. `data` is the entity as it is **now** (same shape as its live event), or
+  `null` for `deleted`. `limit` is capped at 1000.
+- **Extra rows:** when an `issue` row has `changes.tasks_added`, every task of that issue follows as
+  `{sync_id: 0, entity: "task", action: "upsert"}`.
+
+<RpcParams service="work-svc" method="sync.events" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 10, "method": "sync.events", "params": {"since": 4200, "limit": 2}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 10,
+  "result": {
+    "events": [
+      {
+        "sync_id": 4201,
+        "ws": "0193b2…",
+        "actor": "0193a1…",
+        "at": "2026-12-16T14:30:02.511000+00:00",
+        "entity": "comment",
+        "id": "0193f6…",
+        "action": "created",
+        "changes": {},
+        "data": {
+          "id": "0193f6…",
+          "issue_id": "0193d4…",
+          "parent_id": null,
+          "author_id": "0193a1…",
+          "body": "Root cause: the callback URL drops the next= param.",
+          "created_at": "2026-12-16T14:30:02.498000Z"
+        }
+      },
+      {
+        "sync_id": 4202,
+        "ws": "0193b2…",
+        "actor": "0193a9…",
+        "at": "2026-12-16T14:30:09.004000+00:00",
+        "entity": "relation",
+        "id": "0193c1…",
+        "action": "deleted",
+        "changes": {},
+        "data": null
+      }
+    ]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` for a bad param value.
+
+### `sync.export`
+
+A full backfill, one kind at a time, paged by id. context-svc uses it for `graph.rebuild`.
+
+- **Called by:** context-svc `rebuild` (`graph/ingest.py`), in its configured `backfill_order`.
+- **Auth:** service guard only. `workspace_id` is optional: without it, all workspaces.
+- **Kinds (17):** `workspace`, `member`, `team`, `team_member`, `project`, `project_member`, `milestone`,
+  `cycle`, `label`, `issue`, `relation`, `task`, `comment`, `view`, `attachment`, `artifact`, `repository`.
+- **Paging:** keyset on the row id (`id > after`), ordered by id, `limit` capped at 1000. `next` is the last id
+  when the page is full, else `null`.
+- **Shape:** the same envelope as `sync.events`, with `sync_id: 0` and `action: "upsert"`. Two special cases:
+  `member` and `team_member` carry `changes: {member, role}`; `project_member` comes out as `entity: "project"`
+  with `changes: {member, role}` and `data: null`.
+
+<RpcParams service="work-svc" method="sync.export" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "sync.export",
+  "params": {"kind": "team", "workspace_id": "0193b2…", "limit": 500}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "result": {
+    "events": [
+      {
+        "sync_id": 0,
+        "ws": "0193b2…",
+        "actor": null,
+        "at": "2026-12-16T14:31:00.120000+00:00",
+        "entity": "team",
+        "id": "0193e5…",
+        "action": "upsert",
+        "changes": {},
+        "data": {
+          "id": "0193e5…",
+          "workspace_id": "0193b2…",
+          "name": "Engineering",
+          "key": "ENG",
+          "description": null,
+          "color": "#6366f1",
+          "estimate_type": "fibonacci",
+          "estimate_allow_zero": false,
+          "estimate_extended": false,
+          "estimate_options": [1, 2, 3, 5, 8],
+          "my_role": null
+        }
+      }
+    ],
+    "next": null
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:**
+- `-32602 "unknown kind 'x'"` with `data: {"kinds": [...]}` (the 17 kinds).
+- `-32603` when `after` or `workspace_id` is not a UUID.
+
+## Files
+
+### `files.url`
+
+A short presigned MinIO URL to an attachment's bytes, plus what to check them against (R77). context-svc
+downloads the file with it, then extracts, chunks and embeds the text.
+
+- **Called by:** context-svc attachment worker (`docs/worker.py`), after an `attachment created` event.
+- **Auth:** service guard only. No Cedar. The attachment must belong to an issue of a team in `workspace_id`.
+- **Effect:** none. The URL is valid for 300 s (`URL_SECONDS`); `expires_in` says so. New uploads are stored once per
+  content under `<workspace_id>/blobs/<sha256>`.
+
+<RpcParams service="work-svc" method="files.url" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "method": "files.url",
+  "params": {"workspace_id": "0193b2…", "attachment_id": "0193ab…"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "result": {
+    "url": "http://127.0.0.1:9100/doublea-attachments/0193b2…/blobs/5f2c…?X-Amz-Algorithm=AWS4-HMAC-SHA256&…",
+    "sha256": "5f2c…",
+    "size": 48213,
+    "content_type": "text/markdown",
+    "filename": "design.md",
+    "path": "docs/design.md",
+    "expires_in": 300
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+`path` is set only for folder uploads (else `null`). `sha256` is `null` for uploads from before R78.
+
+**Errors:**
+- `-32004 "attachment not found"`: no such attachment, or it is in another workspace.
+- `-32603` when `attachment_id` is not a UUID, or MinIO cannot sign the URL.
+
+## Repositories and secrets
+
+### `repositories.status`
+
+context-svc reports indexing progress for a connected repository.
+
+- **Called by:** context-svc indexing jobs (`repos/jobs.py`).
+- **Auth:** service guard only.
+- **Effect:** sets `status` and `status_detail` (omitted means cleared). Sets `head_sha` when given,
+  `default_branch` only when the row has none, `indexed_at` from ISO 8601. Then `events.commit()` with no actor:
+  `entity: "repository"`, `action: "updated"`, `changes: {status, head_sha?}`. Browsers get a realtime frame.
+
+<RpcParams service="work-svc" method="repositories.status" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 12,
+  "method": "repositories.status",
+  "params": {
+    "repository_id": "0193b8…",
+    "status": "ready",
+    "head_sha": "9f1c2ab…",
+    "indexed_at": "2026-12-16T14:40:00+00:00"
+  }
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 12, "result": {"ok": true}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:**
+- `-32004 "repository not found"`.
+- `-32603` when `status` is not `pending`, `indexing`, `ready` or `error`, or a date or UUID is bad.
+
+### `secrets.github_token`
+
+A short-lived GitHub App installation token for **one** repository. The App's private key never leaves work-svc.
+
+- **Called by:** context-svc indexing jobs (`repos/jobs.py`), with the default `access: "read"`, to clone.
+- **Auth:** service guard only. No Cedar and no `NON_AGENTIC` check.
+- **Credentials:** the workspace secret `github_app` (Organization settings), else the env fallback
+  `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_APP_INSTALLATION_ID`.
+- **Installation id:** the repository row's `installation_id` (if the repo is connected in this workspace), else
+  the saved or env id, else GitHub's `GET /repos/{full_name}/installation`.
+- **Scope:** `read` = contents read + metadata read. `write` = contents write + pull requests write + metadata
+  read. Tokens are cached in-process until 5 minutes before they expire.
+
+<RpcParams service="work-svc" method="secrets.github_token" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "method": "secrets.github_token",
+  "params": {"workspace_id": "0193b2…", "full_name": "acme/web", "access": "read"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{"jsonrpc": "2.0", "id": 13, "result": {"token": "ghs_…", "expires_at": "2026-12-16T15:40:00Z"}}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:**
+- `-32010 "GitHub App is not configured (Organization settings → GitHub App)"`.
+- `-32011`: GitHub refused, or `access` is not `read` / `write` (`unknown access 'x'`).
+- `-32603`: the saved secret cannot be decrypted (`SECRETS_KEY` missing or changed).
+
+### `secrets.openai_key`
+
+The workspace's OpenAI connection and the only models agents may use (R59).
+
+- **Called by:** oce-svc model router (`utils/models.py`) and context-svc embeddings (`embed/provider.py`).
+- **Auth:** service guard only. No `NON_AGENTIC` check here; both callers check it themselves.
+- **Not configured:** `api_key: null`, `base_url: "https://api.openai.com/v1"`, `models: []`,
+  `default_model: null`, `updated_at: null`. oce-svc then falls back to its own env in dev.
+- Efforts are from `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+
+<RpcParams service="work-svc" method="secrets.openai_key" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 14, "method": "secrets.openai_key", "params": {"workspace_id": "0193b2…"}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "result": {
+    "api_key": "sk-…",
+    "base_url": "https://api.openai.com/v1",
+    "models": [{"id": "gpt-5.2", "efforts": ["low", "medium", "high"], "default_effort": "medium"}],
+    "default_model": "gpt-5.2",
+    "updated_at": "2026-12-16T13:02:11.000000+00:00"
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:** `-32603` when the secret cannot be decrypted or `workspace_id` is not a UUID.
+
+<Callout type="warn" title="Secrets travel in clear JSON">
+`secrets.github_token` and `secrets.openai_key` return live credentials. They are protected only by
+`SERVICE_RPC_TOKEN` and by `/rpc` never being routed from outside. Set `SERVICE_RPC_TOKEN` outside local dev.
+</Callout>
+
+### `secrets.run_credentials`
+
+A code run's GitHub access: a write token for the one repository the run works on (R34). oce-svc uses it on the
+host to clone, push and open a pull request. It never enters the sandbox.
+
+- **Called by:** oce-svc `features/execute.py`, for Codex runs that have a `repository_id`.
+- **Auth:** a run-token method: the token and member checks of [Agent tools](#agent-tools) apply first.
+- **Checks, in order:**
+  1. The repository is in the token's workspace.
+  2. The run has a project, and the repository has no team or the project's team.
+  3. Cedar `tool.fs_write` on the project, with the agent as principal.
+- Then it reuses `secrets.github_token` with `access: "write"`.
+
+<RpcParams service="work-svc" method="secrets.run_credentials" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "method": "secrets.run_credentials",
+  "params": {"run_token": "eyJhbGciOiJIUzI1NiIs…", "repository_id": "0193b8…"}
+}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "result": {
+    "github": {
+      "token": "ghs_…",
+      "expires_at": "2026-12-16T15:51:00Z",
+      "repo": "acme/web",
+      "default_branch": "main",
+      "host": "github.com",
+      "api": "https://api.github.com"
+    }
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+`default_branch` falls back to `main`. `api` is `GITHUB_API_URL` or `https://api.github.com`.
+
+**Errors:**
+- Token and member checks (`-32003`).
+- `-32004 "repository not found in this workspace"`.
+- `-32003 "the run's project does not own this repository"`.
+- `-32003 "Cedar denied 'tool.fs_write' on the project"`.
+- `-32010`, `-32011` from the GitHub token path.
+
+## Agents
+
+### `agents.home`
+
+Lists every agent user with its home workspace and whether it is active (R90). oce-svc uses it to keep its registry
+and OpenClaw Enterprise in line with work-svc, which is the one place that says whether an agent exists.
+
+- **Called by:** oce-svc's reconcile loop (`utils/occ_sync.py`), 5 s after it starts and then every
+  `OCE_RECONCILE_S` (600 s). It sends no `workspace_id`.
+- **Auth:** service guard only. No run token: it is not an agent tool.
+- **Home** is the agent's first workspace membership. A later membership in another workspace is not its home.
+- **Committed rows only.** It reads in a new session, so an agent whose save is still open is not listed.
+- The reserved key `orchestrator` is never listed (R89), so oce-svc disables a registry row left from before.
+- With `workspace_id`: only the agents at home there.
+
+What oce-svc does with the answer, for registry rows older than 120 s: an agent that is missing or not active here
+becomes `disabled` there (and its Agent leaves OpenClaw Enterprise); an agent that is active here but `disabled`
+there becomes `active` again; a registry row with no workspace gets this one.
+
+<RpcParams service="work-svc" method="agents.home" />
+
+<Tabs items={['Request', 'Response']}>
+<Tab value="Request">
+
+```json
+{"jsonrpc": "2.0", "id": 16, "method": "agents.home", "params": {}}
+```
+
+</Tab>
+<Tab value="Response">
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 16,
+  "result": [
+    {"key": "coder", "workspace_id": "0193b8…", "user_id": "0193c1…", "is_active": true},
+    {"key": "qa-bot", "workspace_id": "0193b8…", "user_id": "0193c4…", "is_active": false}
+  ]
+}
+```
+
+</Tab>
+</Tabs>
+
+**Errors:**
+- `-32003 "agentic features are disabled (NON_AGENTIC=TRUE)"`.
+- `-32602 "workspace_id must be a uuid"`.
+
+<Callout type="warn" title="Spec and code differ">
+`specs/api.md` lists neither `system.config` nor `files.url`, and names only `-32003` and `-32004` as error
+codes. The code has both methods and also returns `-32602`, `-32603`, `-32010` and `-32011` (see each method
+above). `specs/rag-and-impact.md` writes `files.url(attachment_id)`; the code also requires `workspace_id`.
+</Callout>
+
+<Cards>
+  <Card title="Three doors" href="/en/docs/api" description="REST, JSON-RPC and realtime: envelope and error codes." />
+  <Card title="context-svc JSON-RPC" href="/en/docs/api/rpc-context" description="The service that calls the sync methods." />
+  <Card title="oce-svc JSON-RPC" href="/en/docs/api/rpc-oce" description="Runs and the agent tools that call work-svc." />
+  <Card title="Agents in Cedar" href="/en/docs/auth/agents" description="Run tokens, rules and the agent policies." />
+  <Card title="Realtime" href="/en/docs/api/realtime" description="What the browser sees after these writes." />
+</Cards>

@@ -1,0 +1,224 @@
+---
+title: エージェントの全体像
+description: oce-svc は DoubleA とエージェントランタイムをつなぐアダプターです。chat と plan のランは OpenClaw Enterprise（R88）へ送られ、そこでは DoubleA のエージェントがそれぞれ自分の Agent を持ちます（R90）。code のランは Codex へ送られます。何を誰が持つか、データがどこにあるか、NON_AGENTIC でどうすべてを止めるかを説明します。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/oce-svc/app/features/" />
+  <Src path="services/oce-svc/app/runners/" />
+  <Src path="services/oce-svc/app/models/" />
+  <Src path="services/oce-svc/migrations/" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/docs/oce.md" />
+  <Src path="services/oce-svc/app/utils/occ_sync.py" />
+  <Src path="services/oce-svc/app/utils/occ_agents.py" />
+  <Src path="aidlc-docs/construction/plans/r90-agents-in-oce.md" />
+  <Src path="infra/local/sandbox/Dockerfile" />
+  <Src path="specs/oce-svc.md" />
+</Sources>
+
+このページは 1 つの問いに答えます。DoubleA でエージェントを動かしているのは何で、各部分の責任者は誰か、です。
+短く言うと、**oce-svc がアダプター**です。oce-svc はランタイムの上に DoubleA に必要なものを足します。Cedar ルール、
+プロンプト、ランの記録、イベント、ライブ操作です。chat と plan のランは **OpenClaw Enterprise**（R88）へ送られます。
+code のランは **Codex** へ送られ、ランごとに 1 つのサンドボックスで動きます。
+
+<Callout type="warn" title="OpenClaw Enterprise：実装済み、実環境では未実施">
+R88 でオープンソースの OpenClaw ゲートウェイを OpenClaw Enterprise に置き換えました。R90 で、DoubleA のエージェントは
+それぞれ OCE に自分の Agent を持つようになりました。oce-svc は各ワークスペースをそこに同期し、`oce` のラン（chat、plan、propose）を
+すべてそこで動かします。テストは偽の OCC に対してだけです。実環境のデプロイは、OpenAI アカウントにクレジットがなかったため
+OCE 起動時のモデル確認で止まりました。R90 のマイグレーションもまだ適用していません。Codex の code ランはこれまでどおり動きます。計画：
+<Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />、
+<Src path="aidlc-docs/construction/plans/r90-agents-in-oce.md" />。
+</Callout>
+
+<Callout type="warn" title="エンドツーエンドでは未実行">
+バックエンドはコードにあり、ユニットテストもあります（プロンプト、ツールフィルター、マスキング、`/mcp`、モデルルーター、
+NON_AGENTIC）。ただし、実際の OpenAI キー、GitHub App、Codex サンドボックスを使ったエンドツーエンドの実行は**まだ**していません。
+計画の最後のチェック項目（人がエージェントを作成 → エージェントがタスクを提案 → code エージェントが PR を作成）は未完了です。
+</Callout>
+
+## 全体図
+
+```mermaid
+flowchart LR
+  B["<b>ブラウザ</b><br/>frontend"]
+  subgraph svc["DoubleA サービス"]
+    W["<b>work-svc</b><br/>FastAPI · :8100<br/>ID · Cedar · ラントークン"]
+    O["<b>oce-svc</b><br/>FastAPI · :8102<br/>レジストリ · ラン · ツールブリッジ"]
+    C["<b>context-svc</b><br/>:8101 · ナレッジ"]
+  end
+  subgraph rt["エージェントランタイム"]
+    G["<b>OpenClaw Enterprise</b><br/>R90 · DoubleA のエージェントごとに Agent 1 つ"]
+    X["<b>Codex app-server</b><br/>ランごとに 1 つのサンドボックスコンテナー"]
+  end
+  PG[("Postgres<br/>schema oce")]
+  R[("Redis<br/>oce:*")]
+  GH["GitHub"]
+  B -- "REST + SSE /api/v1/agentic" --> W
+  W -- "JSON-RPC /rpc · SSE 中継" --> O
+  O -- "ラントークン付きのツール呼び出し" --> W
+  O -- "context.issue · search · neighbors" --> C
+  O -.->|"chat · plan · propose"| G
+  O -- "code · stdio JSON-RPC" --> X
+  X -- "MCP /mcp · ブリッジキー" --> O
+  O --> PG
+  O --> R
+  O -- "ホストで clone · push · PR" --> GH
+```
+
+oce-svc を呼ぶのは work-svc だけです。ブラウザが oce-svc、OpenClaw Enterprise、サンドボックスと直接通信することはありません。
+
+## 2 つのランナー
+
+<Steps>
+<Step>
+### OpenClaw Enterprise：chat、plan、propose
+
+ランナーが `oce` のハーネスです（シードの `chat-safe` と `plan-safe`）。有効な DoubleA のエージェントは、それぞれ自分の OCE の Agent を
+持ちます（R90）。`runners/oce.py` は OCC を通じてその Agent とチャットし、DoubleA のツールを自分で実行します。
+</Step>
+<Step>
+### Codex app-server：code、ランごとに 1 つのサンドボックス
+
+code ランでは、oce-svc がイメージ `doublea-sandbox:0.177.4` を `docker run -i --rm` で起動し、stdio 経由で
+`codex app-server` と通信します。このイメージは、バージョン固定した npm パッケージ（`@openai/codex@0.177.4`）から Codex を
+インストールし、ツールチェーン（Python、Node、Go、Rust、Java、C/C++）を追加したものです。デフォルトの制限は 2 CPU、メモリ `4g`、
+プロセス 1024、`no-new-privileges` です。マウントされるのはそのランのフォルダーだけです。ツールは MCP 経由で oce-svc の
+`/mcp` から渡されます。
+</Step>
+</Steps>
+
+<Callout type="info" title="R53 は R88 で置き換えられた">
+R53 は、オープンソースの OpenClaw イメージとその codex プラグインをランタイムとしていました。R88 はこれを OpenClaw Enterprise に
+置き換えます。Codex がそのプラグインを通ったことはありません。oce-svc は Codex を自前のサンドボックスイメージで、ランごとに
+1 つのコンテナーとして動かします。
+</Callout>
+
+## 何を誰が持つか
+
+| 対象 | 責任者 | 保存場所 |
+|---|---|---|
+| エージェントの ID とメンバーシップ（R23） | work-svc | `kind = agent` の `users`、メンバーテーブル |
+| エージェントに許可される操作（R24） | work-svc Cedar | `policies/*.cedar`、`authz.rules` |
+| ラントークンの発行と検証 | work-svc | `utils/run_tokens.py` |
+| OpenAI キーと有効なモデル（R59） | work-svc | 組織設定。`secrets.openai_key` で読み出す |
+| GitHub App キー（R34） | work-svc | インストールトークンだけを渡す |
+| エージェントレジストリ：エージェント、プロンプトバージョン、スキル、ハーネスプロファイル、各エージェントのモデルとエフォート | oce-svc | スキーマ `oce` |
+| OpenClaw Enterprise にあるエージェントの Agent と Configuration、ワークスペースのキー（R90） | OCE。oce-svc が同期を保つ | OCC。何があるかは `oce.occ_namespaces` と `oce.occ_agents` |
+| ラン、ランイベント、承認、エージェント提案 | oce-svc | スキーマ `oce` + Redis |
+| ナレッジとコンテキストパック（R29） | context-svc | Neo4j + pgvector |
+
+エージェントの作成もこの分担に従います。work-svc が Cedar をチェックし、`users` の行を確保し、コミットの直前の最後のステップとして
+oce-svc の `agents.upsert` を呼びます。oce-svc はレジストリに書き込み、OpenClaw Enterprise に Agent を作ります。oce-svc が断ると
+work-svc はロールバックするので、エージェントは 3 か所すべてにあるか、どこにもないかのどちらかです。OpenClaw Enterprise が
+エージェントを受け取らなかったときの 503 には、理由を述べる oce-svc 自身の文がそのまま入ります。oce-svc は work-svc の
+テーブルに一切触れません。結果はすべて work-svc の JSON-RPC を通して戻ります。
+
+## エージェント 1 つに OCE の Agent 1 つ
+
+<Status value="built" />（R90。偽の OCC に対してテスト済み。実環境では未確認。）
+
+| DoubleA | OpenClaw Enterprise |
+|---|---|
+| ワークスペース | Namespace `dw-<ワークスペース ID>` |
+| ワークスペースの OpenAI キー | その Namespace の Credential Source `openai` |
+| エージェント | Configuration 1 つ + Agent 1 つ。名前はエージェントの**キー** |
+| エージェントの名前、説明、モデル、エフォート | その Configuration |
+
+名前や説明には `${NAME}` のようなテキストが入ることがあります。oce-svc はこれをエスケープして保存します（`$${NAME}`）。
+そのため OpenClaw が、モデルキーのような Pod の環境変数に置き換えることはありません。その名前の変数が設定されていなくても、
+Agent は起動します。
+
+1. **保存。** 「+ 新しいエージェント」で Agent が停止した状態で作られます。保存では何もデプロイしません。
+2. **最初のチャット。** Agent は、ランが最初に必要としたときにデプロイされます。起動のあいだ、ランはイベント
+   `agent.deploying` を送るので、チャットはエージェントが起動中であることを表示できます。
+3. **スロット。** 動いている Agent は Pod 1 つです。全ワークスペースを合わせて、同時に動くのは最大 `OCE_MAX_RUNNING_AGENTS`（2）です。
+   すべて使用中なら、いちばん長く使われていないものを先に止めます。どれもランの実行中なら、ランは最大 5 分待ちます。
+4. **アイドル。** `OCE_AGENT_IDLE_S`（30 分）使われなかった Agent は止められます。
+5. **無効化。** Agent は OpenClaw Enterprise から削除されます。oce-svc が止まっているあいだも無効化は成功します。
+   あとで reconcile が追いつきます。
+
+モデルとエフォートはチャットではなくエージェントのものです。プロンプト、スキル、ツール一覧は OpenClaw Enterprise には保存しません。
+チャットのリクエストごとに送ります。詳細：[ラン](/ja/docs/agents/runs#the-agent-in-openclaw-enterprise)。
+
+## `oce` スキーマ
+
+oce-svc は Postgres サーバーを work-svc と共有しますが、専用のロール `oce` と専用のスキーマ `oce` を持ちます
+（`scripts/oce-db.sh`）。テーブルは Alembic からのみ作成します（`make oce-migrate`）。スキーマをまたぐ外部キーや結合は
+ありません。ランは work-svc の行を ID で参照します（`workspace_id`、`agent_user_id`、`trigger.issue_id`）。
+
+| テーブル | 中身 |
+|---|---|
+| `agents` | キー（= work-svc の `users.agent_key`）、名前、種別 `custom` / `system`、ステータス、ハーネス、スキル、現在のプロンプトバージョン、ホームのワークスペース、モデル、エフォート、`can_propose_agents` |
+| `prompt_versions` | エージェントとバージョンごとに 1 行：プロファイル JSON、レンダリング済み本文、sha256 ハッシュ、作成者 |
+| `skills` | バージョン番号付きの SKILL.md 本文 |
+| `harness_profiles` | ランの実行方法：ランナー、モデル、サンドボックス、承認、制限（[プロンプト](/ja/docs/agents/prompts)） |
+| `runs` | エージェント呼び出し 1 回分：種別、ステータス、トリガー、入力、Cedar ルール、モデル、effort、プロンプトハッシュ、出力、結果 |
+| `run_events` | イベントストリームの永続コピー。`(run_id, seq)` は一意 |
+| `approvals` | サンドボックスの承認リクエストとその判断 |
+| `agent_proposals` | エージェントが設計し、人の判断を待っているエージェント（R32） |
+| `occ_namespaces`、`occ_agents` | oce-svc が OpenClaw Enterprise に作ったもの：ワークスペースごとに Namespace 1 つ、有効なエージェントごとに Agent 1 つ（R90） |
+
+Redis は `oce:` 配下にライブ側のデータを持ちます。ランキュー、同時実行スロット、リース、イベントストリーム、制御チャネル、
+ラントークンです。oce-svc には pgvector はありません。
+
+## シード
+
+起動時、oce-svc はハーネスプロファイル 3 つ（`chat-safe`、`plan-safe`、`code-sandboxed`）とスキル 4 つ
+（`task-breakdown`、`estimation`、`code-review`、`agent-design`）を、存在しない場合に書き込みます。既存のものを上書きすることはありません。
+
+エージェントは**シードしません**（R89）。ワークスペースはエージェントなしで始まります。`planner`、`assistant`、`coder`、`orchestrator` は、
+oce-svc も、`make seed` も、エージェント一覧の取得も、もう作りません。エージェントはすべて、ワークスペース管理者とチームオーナーが
+組織設定の「+ 新しいエージェント」で作成します。これらのページに `planner` のようなキーが出てくる場合、それは誰かが作成したエージェントの例です。
+エージェントを指定しないランは、ワークスペースで条件に合う最初のエージェントを使うか、409 を返します
+（[ラン](/ja/docs/agents/runs#which-agent-runs)）。
+
+<Callout type="info" title="エージェント提案：管理者が印を付けた任意のエージェント">
+組み込みの orchestrator はありません。ワークスペース管理者が、任意のエージェントに「May design new agents」のチェックを入れます（R32、R90）。
+そのエージェントはツール `agents_propose` を持ち、「Ask」はそのエージェントとチャットします。提案は 1 件ずつ人が承認または却下します。
+キー `orchestrator` は予約済みのままです。このキーの作成、編集、無効化には 409 を返します。R89 より前に書き込まれたレジストリの行は
+データベースに残ります。work-svc に有効なエージェントとして残っていないものは、oce-svc のリコンサイルが無効にします。
+</Callout>
+
+## NON_AGENTIC
+
+1 つのスイッチで、エージェント関連の経路をすべて止めます（R39）。値がない場合は `TRUE` とみなします。
+
+| 場所 | `NON_AGENTIC=TRUE` のとき |
+|---|---|
+| oce-svc 起動時 | シードもワーカーもなし。OpenClaw Enterprise のループもなし（OCC を呼ばない） |
+| oce-svc `POST /rpc` | JSON-RPC エラー `-32003`（HTTP 200、`id: null`） |
+| oce-svc `POST /mcp`、`GET /v1/runs/{id}/events` | HTTP 403 |
+| work-svc `/api/v1/agentic/*` | HTTP 403 |
+| work-svc ラントークン | 検証時に `-32003` |
+| Cedar | `guards.cedar` がエージェント関連のアクションと、エージェントによるすべてのアクションを禁止 |
+| compose | エージェントランタイムはない。`sandbox` プロファイルは Codex イメージをビルドするだけ（`make sandbox-image`） |
+| frontend | `<Agentic>` がエージェント関連の UI を隠す |
+
+<Callout type="warn" title="すべてのルートが拒否するわけではない">
+仕様では、oce-svc はすべての RPC と REST 呼び出しを拒否するとしています。しかし `GET /healthz`、`GET /rpc/methods`（メソッド名を
+一覧表示）、`GET /mcp`（405）、`DELETE /mcp`（204）にはガードがありません。`/rpc` の拒否は 403 ではなく、HTTP 200 の JSON-RPC エラーです。
+</Callout>
+
+## ステータス
+
+| 部分 | ステータス |
+|---|---|
+| oce-svc：レジストリ、ラン、スケジューラー、Codex ランナー、ツールブリッジ、`/mcp`、SSE、モデルルーター | <Status value="built" /> |
+| work-svc：`/api/v1/agentic/runs*`、ラントークン付きエージェント RPC、提案の承認と却下 | <Status value="in-progress" /> |
+| フロントエンドのランドロワーとライブログ | <Status value="in-progress" /> |
+| OpenClaw Enterprise での chat と plan のラン（R88）。DoubleA のエージェントごとに Agent 1 つ（R90）：実装済み、偽の OCC に対するユニットテストあり、実環境では未実行 | <Status value="in-progress" /> |
+| 定期ラン（R54） | <Status value="planned" /> |
+
+<Cards>
+  <Card title="ラン" href="/ja/docs/agents/runs" description="エージェント呼び出しはすべてランです。チェック、トークン、キュー、イベント。" />
+  <Card title="ツール" href="/ja/docs/agents/tools" description="ツールブリッジ、/mcp、呼び出しごとの Cedar。" />
+  <Card title="プロンプトとモデル" href="/ja/docs/agents/prompts" description="ハーネスプロファイル、プロンプトレイヤー、モデルルーター。" />
+  <Card title="ライブ操作" href="/ja/docs/agents/live-control" description="監視、停止、一時停止、再開、メッセージ、承認。" />
+  <Card title="oce-svc JSON-RPC" href="/ja/docs/api/rpc-oce" description="runs.*、agents.*、harness.* の全メソッド。" />
+</Cards>

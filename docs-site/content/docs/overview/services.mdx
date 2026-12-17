@@ -1,0 +1,181 @@
+---
+title: Services
+description: The job, port, stack, store, folders and make target of every running part of DoubleA.
+status: mixed
+---
+
+<Sources>
+  <Src path="Makefile" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="specs/architecture.md" />
+  <Src path="frontend/package.json" />
+  <Src path="services/work-svc/pyproject.toml" />
+  <Src path="services/context-svc/pyproject.toml" />
+  <Src path="services/oce-svc/pyproject.toml" />
+  <Src path="pyproject.toml" />
+</Sources>
+
+This page answers "what runs where?". It gives each service one short card: its job, port, stack, store,
+key folders and the make target that starts it. A ports table for everything, infra included, closes the page.
+
+## Shared basics
+
+- All Python services: Python 3.15 (`requires-python = ">=3.15"`), FastAPI, REST + OpenAPI and JSON-RPC 2.0
+  on `POST /rpc`. They use PEP 810 `lazy import`.
+- One uv workspace and one `.venv` for all of them (<Src path="pyproject.toml" />). Python itself is installed
+  inside the repo, in `.tools/python`.
+- Every service reads the repo-root `.env`, passed by `uv run --env-file ../../.env` in the Makefile.
+- Shared code: <Src path="libs/common/doublea_common/" /> holds the JSON-RPC server and client and the
+  `NON_AGENTIC` reader.
+
+## frontend
+
+<Status value="built" />
+
+- **Job:** the app in the browser. Lists, boards, issue pages, settings, the platform console.
+- **Port:** `:5173` (Vite, `strictPort`). Proxies `/api` (and the WebSocket) to work-svc.
+- **Stack:** SolidJS, TypeScript 7, Vite, Tailwind 4, a Solid port of shadcn (Kobalte), TanStack Query
+  persisted to IndexedDB, zustand, zod. The API client is generated from work-svc's OpenAPI (`make openapi`).
+- **Store:** IndexedDB cache in the browser.
+- **Folders:** <Src path="frontend/src/components/ui/" /> is the shadcn layer and is never edited;
+  app UI lives in <Src path="frontend/src/components/custom/" />; API code in <Src path="frontend/src/api/" />.
+- **Run:** `make frontend`.
+
+## work-svc
+
+<Status value="built" />
+
+- **Job:** the one API the browser talks to (a modular monolith). Login, tokens, Cedar, all work data,
+  realtime, Organization settings, secrets, and the entry point for agent runs.
+- **Port:** `:8100`. REST under `/api/v1`, SSE `/api/v1/stream`, WebSocket `/api/v1/ws`, JSON-RPC `/rpc`.
+- **Stack:** FastAPI, SQLAlchemy async + asyncpg, Alembic, cedarpy, redis, pyjwt, pwdlib (argon2), minio, httpx.
+- **Store:** Postgres schema `work` (24 tables), Redis (revoked token ids and pub/sub), MinIO bucket
+  `doublea-attachments` (attachments and artifacts).
+- **Folders:** <Src path="services/work-svc/app/features/" /> (one module per feature),
+  <Src path="services/work-svc/app/middleware/" /> (token, Cedar), <Src path="services/work-svc/policies/" />
+  (Cedar files), <Src path="services/work-svc/migrations/" />.
+- **Run:** `make migrate`, `make seed`, then `make work`.
+- **Read more:** [REST API](/en/docs/api), [Auth and Cedar](/en/docs/auth), [Data](/en/docs/data).
+
+## context-svc
+
+<Status value="built" />
+
+- **Job:** the knowledge graph. It maps every work change onto a typed ontology, indexes repositories
+  (tree-sitter + NetworkX analysis), and serves search and agent context packs.
+- **Port:** `:8101`. Internal only: JSON-RPC `/rpc` and `/healthz`. The ingress never routes it.
+- **Stack:** FastAPI, neo4j driver, tree-sitter (Python, JavaScript, TypeScript, Go, Rust, Java), networkx, minio, redis, httpx, pyyaml.
+- **Store:** Neo4j (graph and vector indexes), MinIO bucket `doublea-code` (file blobs), Redis
+  (embedding cache, R69).
+- **Folders:** <Src path="services/context-svc/graph/" /> (ontology and `context-graph.yaml`),
+  <Src path="services/context-svc/app/graph/" />, <Src path="services/context-svc/app/code/" />,
+  <Src path="services/context-svc/app/embed/" />, <Src path="services/context-svc/app/features/" />.
+- **Run:** `make context`.
+- **Read more:** [Knowledge](/en/docs/knowledge).
+
+## oce-svc
+
+<Status value="built">end to end not run yet</Status>
+
+- **Job:** the agent runtime adapter. It keeps the agent registry, prompts and harness profiles, queues runs,
+  drives Codex, streams run events, and bridges agent tools to work-svc. Chat and plan runs go to OpenClaw
+  Enterprise (R88) through its control plane OCC; oce-svc keeps each workspace's Namespace, key and Agents there.
+- **Port:** `:8102`. JSON-RPC `/rpc`, MCP `/mcp` (for Codex), SSE `/v1/runs/{run_id}/events`.
+- **Stack:** FastAPI, SQLAlchemy async + asyncpg, Alembic, redis, httpx.
+- **Store:** Postgres schema `oce` with its own role (no cross-schema joins), Redis keys under `oce:`
+  (queue, run event streams, leases).
+- **Folders:** <Src path="services/oce-svc/app/features/" />, <Src path="services/oce-svc/app/runners/" />,
+  <Src path="services/oce-svc/app/prompts/" />, <Src path="services/oce-svc/docs/" />.
+- **Run:** `make oce-db oce-migrate`, then `make oce`. With `NON_AGENTIC=TRUE` it starts but refuses every call
+  and starts no workers.
+- **Read more:** [Agents](/en/docs/agents).
+
+## OpenClaw Enterprise
+
+<Status value="in-progress">R88</Status>
+
+- **Job:** chat and plan runs go here (R88). It replaces the open-source OpenClaw gateway, which R88 step 1 removed.
+- **Today:** runs locally on k3d (`make oce-up`, step 2). oce-svc talks to its control plane OCC (`OCC_URL`,
+  `x-api-key`): per workspace a Namespace and the OpenAI key as a Credential Source, and one Agent per DoubleA agent
+  (R90); runs chat with their agent's Agent (step 3, <Src path="services/oce-svc/app/runners/oce.py" />).
+- **Next:** a live chat once the OpenAI account has credits (the deploy check stopped there). Plan:
+  <Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />.
+
+## Codex app-server sandbox
+
+<Status value="built">not run end to end</Status>
+
+- **Job:** runs code tasks. oce-svc starts **one container per code run** (`docker run -i --rm`; by default 2 CPUs,
+  4 GB, 1024 pids, `no-new-privileges`) and speaks JSON-RPC to `codex app-server` over stdio.
+- **Image:** `doublea-sandbox:<CODEX_VERSION>` (default `0.177.4`), built from
+  <Src path="infra/local/sandbox/Dockerfile" />: Debian with Python, Node, Go, Rust, Java, C/C++ toolchains.
+  Codex comes from its pinned npm package, `@openai/codex@<CODEX_VERSION>`.
+- **Run:** `make sandbox-image` once. oce-svc starts the containers itself.
+- Git clone, push and the pull request happen on the oce-svc host, never in the sandbox.
+
+## Docs site
+
+<Status value="in-progress" />
+
+This site. Next.js 16 + Fumadocs, static export, port `:4000`. `make docs` runs it, `make docs-build` writes
+`docs-site/out`. Folder: <Src path="docs-site/" />.
+
+## Ports
+
+All Docker ports bind to `127.0.0.1` only.
+
+| What | Port | Started by |
+|---|---|---|
+| frontend (Vite) | 5173 | `make frontend` |
+| work-svc | 8100 | `make work` |
+| context-svc | 8101 | `make context` |
+| oce-svc | 8102 | `make oce` |
+| Postgres + pgvector | 5442 (5432 is taken on the dev Mac) | `make infra-up` |
+| Redis | 6389 | `make infra-up` |
+| Neo4j HTTP / Bolt | 7484 / 7697 | `make infra-up` |
+| MinIO API / console | 9100 / 9101 | `make infra-up` |
+| Docs site | 4000 | `make docs` |
+| Local ingress (R41) | 8080 (`INGRESS_PORT`) | `make infra-up` or `make ingress-up` |
+
+Infra ports can be changed with `PG_PORT`, `REDIS_PORT`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `MINIO_PORT`,
+`MINIO_CONSOLE_PORT` and `INGRESS_PORT` in `.env`.
+
+<Callout type="info" title="Local ingress">
+<Src path="infra/local/ingress/" /> serves `doublea.localhost:8080` (the frontend, `/api` to work-svc, `/rpc` → 404)
+and `localhost:8080` for Microsoft sign-in callbacks. Vite and work-svc run on the host. There is no console host
+since R88 step 1.
+</Callout>
+
+```mermaid
+flowchart LR
+  subgraph Host["Your machine (services on the host)"]
+    F["frontend :5173"]
+    W["work-svc :8100"]
+    C["context-svc :8101"]
+    O["oce-svc :8102"]
+  end
+  subgraph Compose["Docker Compose (infra/local)"]
+    PG[("Postgres :5442")]
+    R[("Redis :6389")]
+    N[("Neo4j :7697")]
+    S3[("MinIO :9100")]
+    IN["ingress :8080"]
+  end
+  IN --> F
+  IN --> W
+  F --> W
+  W --> PG
+  W --> R
+  W --> S3
+  C --> N
+  C --> S3
+  C --> R
+  O --> PG
+  O --> R
+```
+
+<Cards>
+  <Card title="Run it locally" href="/en/docs/config" description="Every make target, in the order you need them." />
+  <Card title="One request, step by step" href="/en/docs/overview/request-flow" description="How the services call each other." />
+  <Card title="What is built" href="/en/docs/overview/status" description="Status of every unit and requirement." />
+</Cards>

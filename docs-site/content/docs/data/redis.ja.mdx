@@ -1,0 +1,120 @@
+---
+title: Redis
+description: DoubleA が現在使っているすべての Redis キーとチャンネル。コードにある値と TTL、計画中のキャッシュ。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/utils/redis.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/features/session.py" />
+  <Src path="services/work-svc/app/utils/entra.py" />
+  <Src path="services/work-svc/app/features/entra_login.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="services/oce-svc/app/utils/redis.py" />
+  <Src path="services/context-svc/app/utils/rcache.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+</Sources>
+
+このページでは次の問いに答えます。DoubleA は Redis に何を、どんな名前で、どれくらいの期間保持するのか。Redis が永続的なデータの
+正となることはありません。保持するのは、短命のセキュリティ用キー、リアルタイムのファンアウト、oce-svc のランの仕組み、
+context-svc の埋め込みキャッシュです。
+
+## 1 つの Redis、3 つのプレフィックス
+
+3 つのサービスはすべて同じ Redis（Docker Compose、デフォルトのポート `6389`、データベース `0`）と通信します。キーのプレフィックスで
+区別します。
+
+```mermaid
+flowchart LR
+  W["<b>work-svc</b><br/>プレフィックスなし"] -->|"revoked:, used:,<br/>entra:state:, entra:ticket:"| R[("Redis :6389 / db 0")]
+  W -->|"PUBLISH ws:, user:"| R
+  O["<b>oce-svc</b><br/>oce:"] -->|"キュー、ストリーム、リース、<br/>スロット、制御、シークレット、<br/>設定世代"| R
+  C["<b>context-svc</b><br/>ctx:"] -->|"埋め込みキャッシュ"| R
+  R -->|"SUBSCRIBE"| S["SSE / WebSocket<br/>クライアントごと"]
+```
+
+| サービス | クライアント | 備考 |
+|---|---|---|
+| work-svc | 共有の `Redis.from_url(redis://REDIS_HOST:REDIS_PORT/0, decode_responses=True)` を 1 つ | publish のエラーはログに出して無視します |
+| oce-svc | 同じ URL。`socket_timeout=60`、接続タイムアウト 5 秒、30 秒ごとのヘルスチェック | タイムアウトは `BLPOP`（5 秒）と `XREAD BLOCK`（15 秒）より長くしてあります |
+| context-svc | `graph/context-graph.yaml` の `cache.redis`。ソケットと接続のタイムアウトは 0.5 秒 | フェイルオープン：エラーの後は 30 秒間 Redis をスキップします |
+
+## work-svc のキー <Status value="built" />
+
+| キー | 値 | TTL | 書き込み元 | 読み取り元 |
+|---|---|---|---|---|
+| `revoked:<jti>` | `"1"` | トークンの残り有効期間、最低 1 秒 | ログアウト、switch-role（`revoke()`） | すべてのリクエスト（`authenticate()`） |
+| `used:<jti>` | `"1"`, `SET NX` | 600 秒 | `POST /api/v1/auth/select-role` | 同じ `SET NX`。2 回目の使用は失敗します |
+| `entra:state:<state>` | JSON：nonce、PKCE verifier、目的、遷移先 URL、リダイレクト URI、ブラウザ紐づけ用ハッシュ | 600 秒 | Entra の `start` | Entra の `finish`。`GETDEL` で読む（1 回だけ） |
+| `entra:ticket:<ticket>` | JSON：ユーザー ID、Cookie `dx_app_bind` のハッシュ | 60 秒 | Entra の `callback` | `POST /api/v1/auth/entra/redeem`。`GETDEL` で読む（1 回だけ） |
+
+work-svc は Redis に**キャッシュを一切持ちません**。唯一のキャッシュはプロセス内のもので、GitHub App のインストールトークンを dict に
+保持しています（`app/utils/github.py`）。
+
+## work-svc の pub/sub <Status value="built" />
+
+| チャンネル | ペイロード | 発行元 | 購読者 |
+|---|---|---|---|
+| `ws:<workspace_id>` | `{"type":"sync","sync_id",…,"data"}` | Postgres のコミット後に `events.commit()` | そのワークスペースのすべての SSE / WebSocket 接続 |
+| `user:<user_id>` | `{"type":"notification","data":NotificationOut}` | `events.commit()`。キューに入った通知ごとに 1 つ | そのユーザーのすべての接続 |
+
+各接続は、まず両方のチャンネルを購読し、次に Postgres からキャッチアップを読み、その後ライブのフレームを流します。
+pub/sub は何も保持しません。オフラインだったクライアントは `activity_log` からキャッチアップします。[アウトボックス](/ja/docs/data/outbox) を参照してください。
+
+## oce-svc のキー <Status value="built" />
+
+すべてのキーは `oce:` で始まります。
+
+| キー | 型と用途 | TTL またはサイズ |
+|---|---|---|
+| `oce:queue` | キューに入ったラン ID のリスト（FIFO）。ワーカーが 5 秒のタイムアウトで `BLPOP` | なし |
+| `oce:queued` | キューの重複を除くためのセット | なし |
+| `oce:run:<id>:events` | ランイベントのストリーム：`seq`、`type`、`data` | `MAXLEN ~20000`。`run.finished` の 7 日後に期限切れ |
+| `oce:run:<id>:seq` | イベントの `seq` 用の `INCR` カウンター | `run.finished` の 7 日後 |
+| `oce:run:<id>:control` | pub/sub：`stop`、`pause`、`resume`、`message`、`approval` | – |
+| `oce:run:<id>:secrets` | `run_token` を持つハッシュ | `run_token_ttl_s` = 1800 秒。ラン終了時に削除 |
+| `oce:mcp:<key>` | ランごとの MCP ブリッジキー → ラン ID | ハーネスの `timeout_s` + 3600 秒 + 600 秒。状態が変わるたびに更新。ラン終了時に削除 |
+| `oce:run:<id>:mcp_calls` | 別のインスタンスが `/mcp` を処理するときのツール呼び出しカウンター | 設定なし |
+| `oce:lease:<id>` | そのランを実行しているインスタンス（`hostname:pid`） | 30 秒。10 秒ごとに更新 |
+| `oce:slots:ws:<ws>`, `oce:slots:agent:<ws>:<key>` | 実行中のランのカウンター。Lua スクリプトで変更 | ハーネスの `timeout_s` + 900 秒。スロットを持つ各ランのハートビートが 10 秒ごとに更新。0 になったら削除 |
+| `oce:slot:<id>` | そのランが同時実行スロットを持っていることを示す目印。この目印を削除した側がスロットを返す（ラン終了時のワーカー、またはクラッシュ後のリカバリー）。そのため、スロットの返却はちょうど 1 回 | カウンターと同じ。同じハートビートで更新 |
+| `oce:settings-gen:<ws>` | 設定の世代（`models.sync` が `INCR`）。変わると、すべての oce-svc プロセスがワークスペースの OpenAI 設定を読み直す | なし |
+| `oce:occ:lock:<ws>`, `oce:occ:dirty:<ws>`, `oce:occ:lock:slots` | R88：ワークスペースごとに OpenClaw Enterprise への同期を 1 つずつ、実行中に頼まれた同期、スロットの変更。ロック（`SET NX PX`）は持ち主のトークンを持ち、保持中は更新され、その持ち主だけが解放する | 120 秒（スロット：30 秒）。保持中は更新 |
+| `oce:occ:busy:<agent_id>` | R88：OCE エージェントで実行中のランのソート済みセット（リース → 期限）。メンバーがいる間は停止も再デプロイもしない | リースは 90 秒有効で、プロセスが 30 秒ごとに更新する。止まったプロセスのリースは自然に消える。ランが生きているのに Redis から消えたリースは、次の更新で書き直される |
+| `oce:occ:seen:<agent_id>:<label>` | 時刻の印：この OCC セッションが持っている最後のランが作られた時刻。印がなければ直近のターンを送り、印があればそれより後のランだけを送る。印は、ランで OCC が何かを送ってきた時点で進み、戻ることはない。ラベルには人と Agent のリビジョンが含まれる（R90） | 30 日 |
+| `oce:occ:seenlock:<agent_id>:<label>` | ロック：印のない OCC セッションへの最初のリクエストを 1 つのランずつにする。同時に始まった 2 つのランでも、履歴を送るのは 1 回になる。そのリクエストが終わると解放 | 60 秒。保持中は更新。ほかのランが待つのは最大 20 秒 |
+
+ランイベントは Postgres（`oce.run_events`）にも書き込まれます。ただし `delta` のようなライブ専用の種類は除きます。
+Redis のストリームは、再開可能な SSE のためのライブのコピーです。
+
+## context-svc の埋め込みキャッシュ（R69） <Status value="built" />
+
+2026-12-17 に実装しました（`app/utils/rcache.py`）。値は float32 のバイト列です（1536 次元で 6 KB）。
+
+| キー | 値 | TTL |
+|---|---|---|
+| `ctx:emb:<model@dims>:<provider>:<sha256 of text>` | インデックス対象テキストの埋め込み | 30 日（`embedding_ttl_days`） |
+| `ctx:qemb:<model@dims>:<provider>:<sha256 of query>` | 検索クエリの埋め込み | 86 400 秒（`query_ttl_s`） |
+
+- `<provider>` は埋め込みのベース URL の sha256 の先頭 16 進 10 文字です。そのため、同じ名前のモデルを提供する 2 つのエンドポイントが
+  ベクトルを共有することはありません。
+- 同じテキストなら同じキーです。再インデックス、別のレプリカ、同一のテキストを持つ別のワークスペースでは、API 呼び出しが発生しません。
+- クエリのベクトルは、まず 512 エントリのプロセス内 LRU、次に Redis、最後に API の順で探します。
+- フェイルオープン：Redis でエラーが起きると、`retry_after_s`（30 秒）の間はすべての検索がミスになり、書き込みもスキップされます。
+- 正となるベクトルは Neo4j のノードにあります。Redis を失っても API 呼び出しが増えるだけで、データは失われません。
+
+## 計画中のキャッシュ <Status value="planned" />
+
+| 要件 | キャッシュ | ステータス |
+|---|---|---|
+| R69 | `ctx:sim:<ws>:<label>:<id>`：類似 Issue またはタスクの上位 10 件。再計算時に置き換え、ノードとともに削除 | 計画中（U6 ステップ 2、`specs/rag-and-impact.md`） |
+| R48 | 正確な無効化を伴う work-svc の読み取りキャッシュ | 計画中。設計もキー名もまだない |
+
+<Cards>
+  <Card title="ログインとトークン" href="/ja/docs/auth/login" description="revoked: と used: の出どころ。" />
+  <Card title="アウトボックス" href="/ja/docs/data/outbox" description="Redis が落ちているとき ws: の publish はどうなるか。" />
+  <Card title="エージェントのラン" href="/ja/docs/agents/runs" description="oce-svc がキュー、リース、ストリームをどう使うか。" />
+  <Card title="ベクトル" href="/ja/docs/knowledge/vectors" description="埋め込み、HNSW、context のキャッシュ。" />
+</Cards>

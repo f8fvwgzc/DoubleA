@@ -1,0 +1,177 @@
+---
+title: ボトルネックを避ける
+description: DoubleA で負荷を分散させている設計上の選択、最初に本当のボトルネックが現れる場所、そしてそれをどう確認するか。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/middleware/cedar.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/utils/redis.py" />
+  <Src path="services/context-svc/app/graph/ingest.py" />
+  <Src path="frontend/src/lib/persist.ts" />
+  <Src path="frontend/src/lib/realtime/" />
+</Sources>
+
+「ボトルネックがない」は**設計上の目標**であり、計測された事実ではありません。まだ何も負荷テストしていません。このページでは、
+コピーを増やすだけで DoubleA の処理能力を増やせるようにしている選択を示し、次に負荷が最初に集中する場所と、
+それを確認するためのコマンドや数値を挙げます。
+
+## 負荷の形
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>TanStack cache + IndexedDB"] -->|"REST"| I["<b>Ingress</b>"]
+  B <-->|"SSE / WS"| I
+  I --> W1["<b>work-svc</b> pod 1<br/>ステートレス"]
+  I --> W2["<b>work-svc</b> pod N<br/>ステートレス"]
+  W1 --> PG[("<b>Postgres</b><br/>信頼できる唯一の情報源")]
+  W2 --> PG
+  W1 -->|"PUBLISH ws:id"| R[("<b>Redis</b><br/>pub/sub · キュー · スロット")]
+  R -->|"開いているストリームごとに 1 コピー"| W2
+  W1 -. "非同期バッチ<br/>graph.ingest" .-> C["<b>context-svc</b><br/>書き手は 1 つ"]
+  C --> N[("<b>Neo4j</b>")]
+  W1 -->|"runs.start"| O["<b>oce-svc</b><br/>インスタンスあたり 5 ワーカー"]
+  O --> R
+  O --> X["コードのランごとのサンドボックス"]
+```
+
+## 負荷を分散させる 7 つの選択
+
+<Steps>
+<Step>
+### ingress の背後のステートレスな work-svc <Status value="mixed" />
+
+リクエストは必要なものをすべて持っています。JWT で、Postgres と Redis に照らして確認されます。プロセス内にセッションはありません。
+リアルタイムの状態は Pod ではなく Redis のチャネルにあります。そのため 2 台目、3 台目、10 台目の Pod を足せば、調整なしで処理能力が増えます。
+プロセスごとに持つものは、context-sync のキュー（ベストエフォートで、キャッチアップで回復）と GitHub トークンのキャッシュ
+（キャッシュなので失っても安全）です。
+
+実装済み: ステートレスなコード。計画中: 2 つ以上のレプリカ、オートスケール、ingress（開発では :8100 で 1 プロセスを動かします）。
+</Step>
+<Step>
+### ワークスペースごとに 1 回のクエリ、その後はクライアントキャッシュ <Status value="built" />
+
+`GET /api/v1/workspaces/{ws}/issues` は、ワークスペースの未完了 Issue をすべて、決まった回数のクエリで読み込みます。
+`teams` と結合した `SELECT` が 1 回（`LIMIT 5000`）、ラベルは SQLAlchemy の `selectin` ローダー（`IN` リストをまとめて送る）で、
+タスク数は `GROUP BY` が 1 回です。クエリ数は Issue の数に比例して増えません。N+1 はありません。
+
+ブラウザは結果を TanStack Query（`staleTime` 30 s、`gcTime` 24 h）に保持し、IndexedDB に永続化します（書き込みは最大で 1 秒に 1 回、
+保持は 24 時間）。チーム、プロジェクト、「自分の Issue」のページは、そのリストをメモリ上で絞り込みます。リロード時はまずディスクから描画し、
+その後で再取得します。リアルタイムフレームは、リストを再取得するのではなく、id で個々の Issue を更新します。
+
+制限: リストは未完了 Issue 5 000 件が上限で、カーソルはありません。キーセットページネーション（R49）と、列・件数・メタデータを返す
+ボード優先のリクエスト（R52）は <Status value="planned" /> です。
+</Step>
+<Step>
+### Cedar はプロセス内でバッチ実行する <Status value="built" />
+
+認可は work-svc 内の `cedarpy`（Rust のコア）で行います。ネットワークを経由しません。ポリシーセットはプロセスごとに 1 回だけパースします。
+一覧のチェック（`authz.keep`）は、全行に対して `is_authorized_batch` を **1 回**だけ呼びます。アーティファクト、検索結果、
+エージェントの `issues.list` がこれを使います。ユーザーのメンバーシップはリクエストごとに 1 回読み込みます。
+</Step>
+<Step>
+### Redis pub/sub でリアルタイムをファンアウトする <Status value="built" />
+
+書き込みのたびに `ws:<workspace_id>` に 1 件のメッセージを publish します。開いている SSE や WebSocket のストリームはそれぞれ自分の
+サブスクリプションを持つので、Redis がメッセージを各サブスクライバーにコピーします。Pod 同士が通信することはありません。
+ストリームは Postgres の接続を保持しません。Cedar のチェックとキャッチアップは、ライブループが始まる前に閉じる短いセッションを使います。
+</Step>
+<Step>
+### グラフ同期は投げっぱなし <Status value="built" />
+
+コミット後、`events.commit` はエンベロープをプロセス内のキューに入れてすぐ戻ります。バックグラウンドのワーカーが、最大 200 件
+（または 200 ms 以内に届いた分）のイベントをまとめて context-svc の `graph.ingest` に送ります。ユーザーのリクエストが Neo4j を待つことはありません。
+キューは最大 10 000 件を保持し、それを超えると最も古いものが捨てられます。捨てられたものは context-svc のキャッチアップが `activity_log` から取り戻します。
+</Step>
+<Step>
+### エージェントのランは制限付きのキューを通る <Status value="built" />
+
+エージェントのランが work-svc のリクエスト内で実行されることはありません。`POST /api/v1/agentic/runs` は `202` を返し、クライアントはストリームを追います。
+oce-svc では、ランは Redis のリスト `oce:queue` で待ちます。各インスタンスには 5 つのワーカーがいます（`OCE_WORKERS` = 4。ただし最低でも `MAX_RUNS_PER_WORKSPACE` + 1）。ワーカーがランを取るのは、
+アトミックな Lua スクリプトが両方の制限の下で空きスロットを見つけたときだけです。
+
+| 制限 | デフォルト | 出どころ |
+|---|---|---|
+| ワークスペースあたりのラン数 | 4（`MAX_RUNS_PER_WORKSPACE`） | oce-svc の設定 |
+| ワークスペース内のエージェントあたりのラン数 | ハーネスの `max_concurrent`: `chat-safe` 4、`plan-safe` 2、`code-sandboxed` 1 | シードされたハーネスプロファイル |
+
+スロットは Redis にあるので、制限は oce-svc のインスタンスをまたいで効きます。「リクエスト内で決して待たない」の例外が 1 つあります。
+`propose-tasks` はランを待ちます（下記参照）。
+</Step>
+<Step>
+### Postgres と Neo4j は別の仕事をする <Status value="built" />
+
+Postgres は作業データを持ち、アプリの読み書きに応えます。Neo4j は派生したグラフを持ち、グラフと検索のクエリに応えます。
+重いグラフクエリが、同じデータベースで Issue の更新と競合することはありません。context-svc は意図的に 1 つの `asyncio.Lock` の下でイベントを適用します。
+書き手を 1 つにすることで同期の順序を単純に保ち、その代わりにスループットを犠牲にしています。
+</Step>
+</Steps>
+
+<Callout type="warn" title="仕様とコードが食い違っている">
+`specs/frontend.md` には、IndexedDB のキャッシュバスターは「アプリのバージョン + ユーザー id」とあります。コードは定数
+`CACHE_VERSION = "doublea-v2"` を使い、ログアウト時にキャッシュを消去します。`specs/api.md` には、クライアントは `data` をそのまま
+キャッシュに適用するとあります。しかし（再接続後の）キャッチアップフレームは `data: null` を持つので、クライアントは代わりに無効化して再取得します。
+</Callout>
+
+## 最初に負荷が集中する場所
+
+これは**コードからの推測**で、問題になりそうな早い順に並べています。どれも計測したものではありません。
+
+| # | 場所 | 問題になる理由 | 確認方法 |
+|---|---|---|---|
+| 1 | プロセスごとの Postgres プール（`pool_size=5`、`max_overflow=10` → 15） | リクエストのセッションは、最初のクエリから終わりまで接続を保持します。長い待ちがそれを握り続けます。`propose-tasks` は oce-svc を待ち（最大 180 s。その後 504 を返します）、検索とリポジトリ概要は context-svc を待ちます（クライアントのタイムアウト 30 s）。 | `pg_stat_activity` の `idle in transaction` の行、SQLAlchemy の「QueuePool limit … reached, connection timed out」エラー |
+| 2 | すべてのリクエストでの認証 | トークンミドルウェアは、認証済みリクエストごとに Redis の `EXISTS` を 1 回と Postgres の読み取りを 1〜2 回行います。これはあらゆる呼び出しの最低コストで、Redis を経路上に置きます。 | Redis の `INFO commandstats`、リクエストあたりの Postgres 呼び出し数 |
+| 3 | 再接続の嵐 | デプロイ後、すべてのストリームが再接続します。クライアントは 1 s、2 s、4 s … 最大 30 s とバックオフしますが、ジッターがないので、クライアントが足並みをそろえてリトライします。再接続 1 回 = 認証 + Cedar + キャッチアップクエリ（最大 1 001 行）。 | ingress での接続レート、Redis の `INFO clients` |
+| 4 | 欠落後のリスト全体の再取得 | キャッチアップの `issue` フレームには `data` がないので、クライアントは部分更新せず Issue リスト全体（最大 5 000 行）を無効化します。`reset`（欠落が 1 000 超）ではワークスペースのすべてのクエリを再取得します。 | `GET …/issues` の ingress バイト数、ブラウザのネットワークパネル |
+| 5 | 大きなワークスペースでのファンアウト | 1 回の書き込みが、開いているストリームごとに 1 件の Redis メッセージになり、各ストリームがそれぞれ JSON をパースします。コストは書き込み数 × 開いているタブ数で増えます。 | `PUBSUB NUMSUB ws:<id>`、work-svc の CPU |
+| 6 | oce-svc のワーカーとスロット | ワーカーはランの間ずっと（ハーネスの `timeout_s` まで）占有されます。ランが OpenClaw Enterprise の Agent スロットの空きを待っている間も同じです（最大 `OCE_DEPLOY_WAIT_S` = 300 s）。`code-sandboxed` はワークスペース内のエージェントあたり 1 ランしか許しません。30 分を超えて待ったランは失敗します。ランのトークンが Redis に 1 800 s しか保持されないからです。 | `LLEN oce:queue`、`oce.runs` の `status = 'queued'` の件数とその経過時間 |
+| 7 | context-svc の単一の書き手と単一のインデックスワーカー | すべての取り込みに 1 つのロック、インデックスは一度に 1 リポジトリ。負荷がかかるとグラフが遅れますが、ユーザーをブロックはしません。 | `/healthz` の `last_sync_id` と work-svc の `sync.head` の比較、`index_queue` |
+| 8 | JSON-RPC 呼び出しごとの新しい HTTP 接続 | `JsonRpcClient.call` は毎回新しい `httpx.AsyncClient` を開くので、サービス間で接続が再利用されません。 | `search` と `overview` の呼び出しのレイテンシ |
+
+<Callout type="info" title="スケール前に確認すること">
+`GET /api/v1/agentic/runs/{id}/stream` はデータベースのセッションを取り（`Depends(get_db)`）、その後ランが続く間ずっとストリームします。
+セッションがストリーム終了後にしか閉じられないなら、開いているランのストリームはそれぞれプールの接続を 1 つ占有します。
+リアルタイムのストリームは、短命なセッションで意図的にこれを避けています。負荷をかける前にテストで確認してください。
+</Callout>
+
+## 今、確認する方法
+
+メトリクスのエンドポイントはまだありません（<Status value="planned" />）が、ストアに直接問い合わせることはできます。ポートは
+`specs/architecture.md` にあるローカルのものです。
+
+```bash title="Redis (port 6389)"
+redis-cli -p 6389 PUBSUB NUMSUB ws:<workspace_id>   # open streams on one workspace
+redis-cli -p 6389 INFO clients                       # connected_clients ≈ streams + pools
+redis-cli -p 6389 LLEN oce:queue                     # runs waiting for a worker
+redis-cli -p 6389 GET oce:slots:ws:<workspace_id>    # runs holding a workspace slot
+```
+
+```sql title="Postgres (port 5442)"
+-- connections by state: many "idle in transaction" = sessions held during a wait
+SELECT application_name, state, count(*) FROM pg_stat_activity GROUP BY 1, 2 ORDER BY 3 DESC;
+
+-- the issue list query plan for one workspace
+EXPLAIN ANALYZE
+SELECT i.* FROM work.issues i JOIN work.teams t ON t.id = i.team_id
+WHERE t.workspace_id = '<workspace_id>' AND i.archived_at IS NULL
+ORDER BY NULLIF(i.priority, 0) NULLS LAST, i.sort_order, i.updated_at DESC LIMIT 5000;
+```
+
+```bash title="context-svc lag"
+curl -s localhost:8101/healthz   # last_sync_id, index_queue
+```
+
+<Cards>
+  <Card title="レジリエンス" href="/ja/docs/reliability/resilience" description="部品が遅いときや落ちているときに何が起きるか。" />
+  <Card title="キャパシティの計算" href="/ja/docs/reliability/capacity" description="前提を明示して、これらの制限を数値にする。" />
+  <Card title="リトルの法則" href="/ja/docs/math/littles-law" description="利用率が 100 % に近づくとキューが爆発する理由。" />
+  <Card title="信頼性の目標" href="/ja/docs/reliability" description="99.9 % の SLO と、それをどう計測するか。" />
+</Cards>

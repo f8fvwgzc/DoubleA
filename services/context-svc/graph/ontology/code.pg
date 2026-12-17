@@ -1,0 +1,359 @@
+// DoubleA code graph (R28): repository snapshots → tree-sitter AST, config, dependencies, file data.
+// Written by the context-svc indexer (@derived(code)); file contents live in MinIO (blob_key).
+// Ids are repository-scoped: "<repo id>:<path>[#<qualified name>]". `ws` is the repository's workspace.
+// Names are resolved through Symbol hubs (one per repo + name): calls, imports and inheritance point
+// at a Symbol; definitions declare one. Callers / callees join through the hub.
+
+node Repository implements Entity @source(repository) {
+    provider: enum(github, local)
+    full_name: String @index
+    default_branch: String?
+    status: enum(pending, indexing, ready, error) @index
+    head_sha: String?
+    indexed_at: DateTime?
+}
+
+node Commit implements Entity {
+    sha: String @index
+    repo: String @index
+    indexed_at: DateTime
+    files: I64?
+}
+
+node Directory implements Entity {
+    repo: String @index
+    path: String @index
+    name: String
+}
+
+node File implements Entity {
+    repo: String @index
+    path: String @index
+    name: String @index
+    ext: String?
+    language: String? @index
+    size: I64
+    lines: I64
+    sha256: String @index
+    blob_key: String?
+    is_test: Bool
+    is_config: Bool
+    is_doc: Bool
+    imports: [String]?
+    refs: [String]?
+    degree: I64?
+    pagerank: F64?
+    betweenness: F64?
+    community: I64?
+    god: Bool?
+    bridge: Bool?
+}
+
+node Language {
+    id: String @key
+    name: String
+}
+
+node Module implements Entity {
+    repo: String @index
+    name: String @index
+    external: Bool
+}
+
+node Class implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    qualified_name: String @index
+    start_line: I64
+    end_line: I64
+    signature: String?
+    docstring: String?
+    degree: I64?
+    pagerank: F64?
+    betweenness: F64?
+    community: I64?
+    god: Bool?
+    bridge: Bool?
+}
+
+node Interface implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    qualified_name: String @index
+    start_line: I64
+    end_line: I64
+    signature: String?
+    docstring: String?
+    degree: I64?
+    pagerank: F64?
+    betweenness: F64?
+    community: I64?
+    god: Bool?
+    bridge: Bool?
+}
+
+node Function implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    qualified_name: String @index
+    start_line: I64
+    end_line: I64
+    signature: String?
+    docstring: String?
+    is_async: Bool?
+    is_test: Bool?
+    degree: I64?
+    pagerank: F64?
+    betweenness: F64?
+    community: I64?
+    god: Bool?
+    bridge: Bool?
+}
+
+node Method implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    qualified_name: String @index
+    owner: String?
+    start_line: I64
+    end_line: I64
+    signature: String?
+    docstring: String?
+    is_async: Bool?
+    is_test: Bool?
+    degree: I64?
+    pagerank: F64?
+    betweenness: F64?
+    community: I64?
+    god: Bool?
+    bridge: Bool?
+}
+
+node Variable implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    qualified_name: String @index
+    line: I64
+    kind: enum(constant, global, field)
+}
+
+node Symbol implements Entity {
+    repo: String @index
+    name: String @index
+}
+
+node Endpoint implements Entity {
+    repo: String @index
+    file_id: String @index
+    kind: enum(http, jsonrpc, websocket)
+    method: String?
+    path: String @index
+}
+
+node Package implements Entity {
+    name: String @index
+    ecosystem: enum(pypi, npm, cargo, go, maven, docker, github_action) @index
+}
+
+node Config implements Entity {
+    repo: String @index
+    file_id: String @index
+    kind: String @index
+    path: String
+}
+
+node Service implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    image: String?
+    ports: [String]?
+}
+
+node Workflow implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    triggers: [String]?
+}
+
+node Job implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    runs_on: String?
+}
+
+node Script implements Entity {
+    repo: String @index
+    file_id: String @index
+    name: String @index
+    kind: enum(npm, make, uv, cargo)
+    command: String?
+}
+
+// Names only. Values are never read or stored.
+node EnvVar implements Entity {
+    repo: String @index
+    name: String @index
+}
+
+// Search unit: a window of a file (code, docs, config). `embedding` is filled when an
+// embeddings provider is configured (context-graph.yaml: embeddings).
+node Chunk implements Entity, Embedded {
+    repo: String? @index
+    file_id: String? @index
+    path: String?
+    kind: String @index
+    text: String
+    start_line: I64?
+    end_line: I64?
+}
+
+// ── Repository and snapshots ───────────────────────────────────────────────
+
+edge RepositoryOf: Repository -> Workspace @via(workspace_id) @card(1..1)
+edge RepositoryOfTeam: Repository -> Team @via(team_id) @card(0..1)
+edge RepositoryOfProject: Repository -> Project @via(project_ids)   // R76: one repository, many projects
+edge ConnectedBy: Repository -> User @via(created_by) @card(0..1)
+edge ActivityOnRepository: Activity -> Repository @activity_target
+edge ConnectedRepository: User -> Repository @activity(created)
+edge HeadCommit: Repository -> Commit @derived(code) @card(0..1)
+edge HasCommit: Repository -> Commit @derived(code)
+edge RootDirectory: Repository -> Directory @derived(code) @card(0..1)
+edge ContainsDirectory: Directory -> Directory @derived(code)
+edge ContainsFile: Directory -> File @derived(code)
+edge FileInRepository: File -> Repository @derived(code) @card(1..1)
+edge IndexedAt: File -> Commit @derived(code) @card(0..1)
+edge WrittenIn: File -> Language @derived(code) @card(0..1)
+edge ChunkOfFile: Chunk -> File @derived(code) @card(0..1)
+edge ChunkOfDocument: Chunk -> Document @derived(docs) @card(0..1)
+
+// ── AST (tree-sitter) ──────────────────────────────────────────────────────
+
+edge FileModule: File -> Module @derived(code) @card(0..1)
+edge DefinesClass: File -> Class @derived(code)
+edge DefinesInterface: File -> Interface @derived(code)
+edge DefinesFunction: File -> Function @derived(code)
+edge DefinesVariable: File -> Variable @derived(code)
+edge DefinesMethod: File -> Method @derived(code)
+edge HasMethod: Class -> Method @derived(code)
+edge HasField: Class -> Variable @derived(code)
+edge DeclaresMethod: Interface -> Method @derived(code)
+edge NestedClass: Class -> Class @derived(code)
+edge NestedFunction: Function -> Function @derived(code)
+edge ClassSymbol: Class -> Symbol @derived(code) @card(1..1)
+edge InterfaceSymbol: Interface -> Symbol @derived(code) @card(1..1)
+edge FunctionSymbol: Function -> Symbol @derived(code) @card(1..1)
+edge MethodSymbol: Method -> Symbol @derived(code) @card(1..1)
+edge VariableSymbol: Variable -> Symbol @derived(code) @card(1..1)
+edge InheritsFrom: Class -> Symbol @derived(code)
+edge ImplementsInterface: Class -> Symbol @derived(code)
+edge ExtendsInterface: Interface -> Symbol @derived(code)
+edge Calls: Function -> Symbol @derived(code) {
+    count: I64
+    confidence: enum(EXTRACTED, INFERRED, AMBIGUOUS)?
+    kind: enum(direct, self, member)?
+}
+edge MethodCalls: Method -> Symbol @derived(code) {
+    count: I64
+    confidence: enum(EXTRACTED, INFERRED, AMBIGUOUS)?
+    kind: enum(direct, self, member)?
+}
+edge DecoratedBy: Function -> Symbol @derived(code)
+edge MethodDecoratedBy: Method -> Symbol @derived(code)
+edge TestsSymbol: Function -> Symbol @derived(code)
+edge Imports: File -> Module @derived(code)
+edge ImportsSymbol: File -> Symbol @derived(code)
+edge ImportsFile: File -> File @derived(code) {
+    confidence: enum(EXTRACTED, INFERRED, AMBIGUOUS)?
+}
+edge DefinesEndpoint: Function -> Endpoint @derived(code)
+edge MethodDefinesEndpoint: Method -> Endpoint @derived(code)
+
+// ── Configuration and dependencies ─────────────────────────────────────────
+
+edge ConfigOf: Config -> File @derived(code) @card(1..1)
+edge DeclaresDependency: Config -> Package @derived(code) {
+    version: String?
+    scope: enum(runtime, dev, build, optional)
+}
+edge DependsOn: Repository -> Package @derived(code) {
+    version: String?
+    scope: enum(runtime, dev, build, optional)
+}
+edge DefinesService: Config -> Service @derived(code)
+edge ServiceDependsOn: Service -> Service @derived(code)
+edge UsesImage: Service -> Package @derived(code)
+edge BuildsFrom: File -> Package @derived(code)
+edge DefinesWorkflow: Config -> Workflow @derived(code)
+edge HasJob: Workflow -> Job @derived(code)
+edge JobNeeds: Job -> Job @derived(code)
+edge UsesAction: Job -> Package @derived(code)
+edge DefinesScript: Config -> Script @derived(code)
+edge ScriptCalls: Script -> Script @derived(code)
+edge DeclaresEnvVar: Config -> EnvVar @derived(code)
+edge ServiceUsesEnvVar: Service -> EnvVar @derived(code)
+
+// ── Work ↔ code (references found in text) ─────────────────────────────────
+
+edge IssueReferencesFile: Issue -> File @derived(refs)
+edge IssueReferencesSymbol: Issue -> Symbol @derived(refs)
+edge TaskReferencesFile: Task -> File @derived(refs)
+edge TaskReferencesSymbol: Task -> Symbol @derived(refs)
+edge CommentReferencesFile: Comment -> File @derived(refs)
+edge CommentReferencesSymbol: Comment -> Symbol @derived(refs)
+edge CommentLinksCommit: Comment -> Commit @derived(refs)
+edge ArtifactReferencesFile: Artifact -> File @derived(refs)
+
+// ── Analysis (graphify-style, NetworkX over the code graph after each index) ──
+// Ideas from graphify (Apache-2.0, github.com/Graphify-Labs/graphify): confidence on
+// resolved edges, hub-named communities with cohesion, god nodes, bridges (betweenness),
+// import cycles, surprising cross-community links, and questions worth asking.
+
+node Community implements Entity {
+    repo: String @index
+    cid: I64
+    name: String @index
+    size: I64
+    files: I64
+    cohesion: F64
+    hub: String?
+    @unique(repo, cid)
+}
+
+node ImportCycle implements Entity {
+    repo: String @index
+    files: [String]
+    length: I64
+}
+
+node Insight implements Entity {
+    repo: String @index
+    kind: enum(god_node, bridge, surprise, import_cycle, question, isolated) @index
+    title: String
+    why: String
+    score: F64
+}
+
+edge CommunityOf: Community -> Repository @derived(code) @card(1..1)
+edge FileInCommunity: File -> Community @derived(code)
+edge ClassInCommunity: Class -> Community @derived(code)
+edge InterfaceInCommunity: Interface -> Community @derived(code)
+edge FunctionInCommunity: Function -> Community @derived(code)
+edge MethodInCommunity: Method -> Community @derived(code)
+edge CommunityHub: Community -> Symbol @derived(code)
+edge CommunityDependsOn: Community -> Community @derived(code) {
+    weight: I64
+}
+edge ImportCycleOf: ImportCycle -> Repository @derived(code) @card(1..1)
+edge FileInImportCycle: File -> ImportCycle @derived(code)
+edge InsightOf: Insight -> Repository @derived(code) @card(1..1)
+edge InsightAboutFile: Insight -> File @derived(code)
+edge InsightAboutSymbol: Insight -> Symbol @derived(code)
+edge InsightAboutCommunity: Insight -> Community @derived(code)

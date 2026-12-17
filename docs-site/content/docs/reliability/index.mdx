@@ -1,0 +1,183 @@
+---
+title: Reliability targets (SLO)
+description: The 99.9 % availability target, the SLIs DoubleA would measure, error budgets, and what exists today to measure them.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/context-svc/app/main.py" />
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/work-svc/app/models/platform.py" />
+  <Src path="services/oce-svc/app/models/runs.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="k8s/apps/services.yaml" />
+  <Src path="specs/deploy.md" />
+</Sources>
+
+This page answers one question: what does "DoubleA is available 99.9 % of the time" mean, and how would we know?
+It defines the words (SLI, SLO, error budget), lists what DoubleA would measure, gives the budget in minutes,
+and says plainly what exists in the code today.
+
+<Callout type="warn" title="A target, not a result">
+99.9 % is a **design target**. DoubleA has no production deployment, no load tests and no metrics pipeline yet.
+Nothing on this page says the target is met. It says how it would be met and how it would be measured.
+</Callout>
+
+## Three words
+
+<Steps>
+<Step>
+### SLI: what you measure
+
+A **service level indicator** is a ratio of good events to valid events, for example "share of API requests that did
+not fail".
+
+$$
+\text{SLI} = \frac{N_\text{good}}{N_\text{valid}}
+$$
+
+where:
+- $N_\text{good}$ is the number of events that went well (a request answered without a server error, a frame delivered in time);
+- $N_\text{valid}$ is the number of events that count (requests that reached the service and were not the client's fault).
+</Step>
+<Step>
+### SLO: the target for the SLI
+
+A **service level objective** is the target value of an SLI over a window. DoubleA's target: **99.9 % over a
+rolling 30 days** for the REST availability SLI below.
+</Step>
+<Step>
+### Error budget: what may fail
+
+The **error budget** is the part that may fail without breaking the SLO.
+
+$$
+B = (1 - \text{SLO}) \cdot T
+$$
+
+where:
+- $B$ is the budget, in the unit of $T$ (minutes, or requests);
+- $\text{SLO}$ is the target as a fraction (99.9 % = 0.999);
+- $T$ is the window (30 days = 43 200 minutes), or the number of valid requests in that window.
+
+While budget is left, the team ships. When it runs out, reliability work comes first.
+The full math (burn rate, alerts, serial and parallel parts) is on [SLO math](/en/docs/math/slo).
+</Step>
+</Steps>
+
+## The budget in numbers
+
+Window 30 days = 43 200 minutes. Year = 365 days = 525 600 minutes.
+
+| SLO | Budget per 30 days | Budget per year |
+|---|---|---|
+| 99 % | 432 min (7.2 h) | 5 256 min (87.6 h) |
+| **99.9 %** | **43.2 min** | **525.6 min (8.76 h)** |
+| 99.95 % | 21.6 min | 262.8 min (4.38 h) |
+| 99.99 % | 4.32 min | 52.6 min |
+
+The same budget counted in requests. **Assume** an average of 50 requests per second (an assumption, not a measurement):
+
+$$
+N = 50 \cdot 86\,400 \cdot 30 = 129\,600\,000
+\qquad
+B_\text{req} = (1 - 0.999) \cdot N = 129\,600
+$$
+
+where:
+- $N$ is the number of valid requests in 30 days (50 per second × 86 400 seconds per day × 30 days);
+- $B_\text{req}$ is how many of them may fail in those 30 days at a 99.9 % SLO.
+
+## The SLIs DoubleA would measure <Status value="planned" />
+
+The browser talks only to work-svc, so the main SLIs sit at the ingress or at work-svc. One SLI carries the 99.9 %
+target; the others have their own, softer targets. All target values below are **proposals**.
+
+| SLI | Good event | Valid events | Proposed target | Where it would be measured |
+|---|---|---|---|---|
+| REST availability | response status below 500 | every `/api/v1/*` request, minus 4xx answers and minus the long streams (`/stream`, `/ws`, `/agentic/runs/{id}/stream`, `/agentic/chat`) | **99.9 % / 30 days** | ingress access log, or a timing middleware in work-svc |
+| REST latency | answered in ≤ 300 ms | the same set, minus agentic routes that wait for a run (`propose-tasks`) | 95 % of requests (p95 ≤ 300 ms); 99 % ≤ 1 s | same place, as a duration histogram |
+| Realtime delivery lag | `sync` frame reaches the browser ≤ 2 s after the write committed | every live `sync` frame | 99 % | browser, once frames carry a commit time |
+| Run start latency | run leaves `queued` within 30 s (chat) or 5 min (code) | every run that started | 95 % | `oce.runs`: `started_at - created_at` |
+| Graph freshness | context-svc is ≤ 60 s behind work-svc | samples every minute | 99 % | `sync.head` (work-svc) minus `last_sync_id` (context-svc `/healthz`) |
+
+Why 4xx answers are left out: a 401, 403, 404, 409 or 422 means the service worked and the request was wrong or not
+allowed. Counting them would let a buggy client burn the budget. A 5xx (500, 502, 503) is the service's fault and counts as bad.
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>frame receive time"] --> I["<b>Ingress</b><br/>status + duration per request"]
+  I --> W["<b>work-svc</b><br/>REST · SSE · WS"]
+  W --> PG[("Postgres<br/>activity_log.created_at")]
+  W --> R[("Redis<br/>pub/sub")]
+  W -. async .-> C["<b>context-svc</b><br/>/healthz last_sync_id"]
+  W --> O["<b>oce-svc</b><br/>runs.created_at / started_at"]
+  I --> S1["SLI: REST availability"]
+  I --> S2["SLI: REST latency"]
+  B --> S3["SLI: realtime lag"]
+  O --> S4["SLI: run start latency"]
+  C --> S5["SLI: graph freshness"]
+```
+
+## What exists today to measure them
+
+Be honest about the gap: the code has health endpoints and raw timestamps, but no metrics, traces, dashboards or alerts.
+
+| Thing | Status | What it gives |
+|---|---|---|
+| work-svc `GET /healthz` → `{"ok": true}` | <Status value="built" /> | "the process answers". It does **not** check Postgres or Redis. |
+| context-svc `GET /healthz` | <Status value="built" /> | `status`, `neo4j` (runs `RETURN 1`), `node_types`, `edge_types`, `last_sync_id`, `index_queue` |
+| oce-svc `GET /healthz` → `{"ok": true, "non_agentic": …}` | <Status value="built" /> | "the process answers". No Postgres or Redis check. |
+| Logs | <Status value="built" /> | Python `logging` at INFO; uvicorn's access log (method, path, status). No request duration. |
+| Timestamps in the data | <Status value="built" /> | `activity_log.created_at`, `oce.runs.created_at` / `started_at` / `finished_at`: enough to compute run start latency offline with SQL |
+| Graph lag inputs | <Status value="built" /> | work-svc RPC `sync.head` and context-svc `last_sync_id` |
+| Readiness probes | parked | old phase-1 manifests in `k8s/apps/` use `/healthz` with `replicas: 1`; Kubernetes is parked, dev runs locally |
+| Request metrics (count by route and status, duration histogram) | <Status value="planned" /> | nothing in the code: no Prometheus, no OpenTelemetry |
+| Tracing across work-svc → context-svc / oce-svc | <Status value="planned" /> | nothing in the code |
+| Commit time in realtime frames | <Status value="planned" /> | `sync` frames carry `sync_id`, not a time, so lag cannot be measured in the browser yet |
+| Dashboards, burn-rate alerts, load tests | <Status value="planned" /> | none |
+
+## How the target would be met <Status value="planned" />
+
+<Steps>
+<Step>
+### Measure first
+
+Add one timing middleware to work-svc that counts requests by route and status and records durations. Export
+them (Prometheus or OpenTelemetry). Without this, no SLO statement is possible.
+</Step>
+<Step>
+### Remove single points of failure
+
+Today every part runs once. The plan: at least two work-svc replicas behind the ingress, Redis with a replica and
+failover, Postgres with a high-availability standby (the deploy spec names Azure Postgres Flexible Server).
+[SLO math](/en/docs/math/slo) shows why one copy of each part cannot reach 99.9 %, and
+[capacity](/en/docs/reliability/capacity) shows how many copies the load needs.
+</Step>
+<Step>
+### Keep optional work off the request path
+
+This is already the design: the graph sync to context-svc is fire and forget, and search or repository overview
+answer `503` when context-svc is down instead of failing everything. See [resilience](/en/docs/reliability/resilience).
+</Step>
+<Step>
+### Decide what Redis means for login
+
+Today Redis is on the path of **every** authenticated request: the token middleware checks `revoked:<jti>` in Redis.
+If Redis is down, that call raises and the request fails with a 500. A highly available Redis, or a clear
+fail-open / fail-closed rule, is needed before 99.9 % is realistic.
+</Step>
+<Step>
+### Alert on burn rate, not on single errors
+
+Page someone when the budget burns fast in both a long and a short window. The thresholds are on [SLO math](/en/docs/math/slo).
+</Step>
+</Steps>
+
+<Cards>
+  <Card title="Avoiding bottlenecks" href="/en/docs/reliability/bottlenecks" description="Design choices that spread the load, and where it would pile up first." />
+  <Card title="Resilience" href="/en/docs/reliability/resilience" description="Retries, timeouts, idempotency, backpressure and degradation, from the code." />
+  <Card title="Capacity math" href="/en/docs/reliability/capacity" description="Sizing workers, pools and fan-out with explicit assumptions." />
+  <Card title="SLO math" href="/en/docs/math/slo" description="Error budgets, burn rates and serial vs parallel availability." />
+</Cards>

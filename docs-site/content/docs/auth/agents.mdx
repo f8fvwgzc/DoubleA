@@ -1,0 +1,209 @@
+---
+title: Agents in Cedar
+description: Agents are users with kind = agent. How they join workspaces, how authz.rules turns Cedar into tool lists, how run tokens prove who acts, and how NON_AGENTIC switches it all off.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/policies/agent.cedar" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/features/agent_rpc.py" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/utils/flags.py" />
+  <Src path="services/oce-svc/app/features/tools.py" />
+</Sources>
+
+This page answers: how does an AI agent get permissions in DoubleA? The short answer: an agent is a user (R23),
+Cedar answers for it like for a person, and every tool call is checked again in work-svc (R24).
+
+## Agents are users <Status value="built" />
+
+An agent is a row in `users` with `kind = agent`. There is no separate agents table in work-svc (migration
+`685873c5841d` dropped it).
+
+| Column | Value for an agent |
+|---|---|
+| `kind` | `agent` |
+| `agent_key` | the oce-svc agent key, unique |
+| `email` | `<key>@agents.doublea.local` |
+| `auth_provider` | `agent` |
+| `password_hash` | none, so the `local` provider refuses it. The `entra` provider refuses non-humans too |
+| `created_by` | the person who created it |
+
+Membership works like for people: a `workspace_members` row (role `member`), `team_members` rows, and
+`project_members` rows. No agent is built in (R89): a workspace starts with none, and listing agents writes nothing.
+The key `orchestrator` is reserved: creating, editing or disabling it answers 409.
+
+Creating an agent (`PUT /api/v1/agentic/agents`):
+
+1. The caller needs `agent.use` on the workspace.
+2. Then `agent.manage` on the workspace, or `agent.create` on every team the agent joins (team owners, R46). A team
+   owner may only change agents they created.
+3. `team.invite` on every team it joins.
+4. work-svc reserves the `users` row first (a taken key answers 409), then the home membership, the name and the
+   teams. None of it is committed yet.
+5. oce-svc `agents.upsert {agent, workspace_id, created_by, new}` is the **last** step. It writes the registry and
+   makes the agent's own Agent in OpenClaw Enterprise (R90). Then work-svc commits. `new: true` is sent when
+   work-svc has just made the `users` row, so oce-svc takes nothing over from a registry row that a failed create
+   left behind.
+6. If oce-svc says no, the request rolls back: the agent exists in work-svc, oce-svc and OpenClaw Enterprise, or
+   nowhere. When OpenClaw Enterprise did not take the agent (down, busy, refused), the answer is 503 with
+   oce-svc's own sentence, for example
+   `OpenClaw Enterprise is still working on this workspace: the agent was not created`. OpenAI not set up answers
+   400.
+
+The same `PUT` creates and edits. A caller that sends `create: true` in the body ("+ New agent") never edits: when
+an agent of this workspace already has the key, active or disabled, the answer is 409
+`'<key>' is taken: pick another key`. Accepting a proposal always creates. Without the field the route creates or
+edits, as before.
+
+<Callout type="warn" title="The app does not send create yet">
+The server part is built. The frontend still sends "+ New agent" without `create: true`, so a create from the
+browser can overwrite an agent with the same key until it does.
+</Callout>
+
+Only a workspace admin (`agent.manage`) may set "May design new agents" (`can_propose_agents`). The same field from
+anyone else answers 403 `Cedar denied 'agent.manage' (only workspace admins set 'May design new agents')`; when the
+field is not sent, the stored value stays. That agent gets the tool `agents_propose`, and
+`GET /api/v1/agentic/agent-proposals/designer` names it. It still cannot create an agent: a person accepts each
+proposal, and an accepted agent never gets the flag by itself.
+
+`DELETE /api/v1/agentic/agents/{key}` disables: `is_active = false`, then oce-svc `agents.disable {key,
+workspace_id}`, which also takes the Agent out of OpenClaw Enterprise, then the commit. History stays. A disable
+also succeeds when oce-svc is not reachable or has no row for the key: work-svc commits anyway, and oce-svc's
+reconcile disables the agent on its side later. A disable that oce-svc refuses for another reason (for example the
+agent belongs to another workspace) still fails.
+
+oce-svc checks the result against work-svc every 10 minutes with the RPC `agents.home` and repairs what differs
+([oce-svc JSON-RPC](/en/docs/api/rpc-oce#agentsupsert)).
+
+## The agent as a Cedar principal
+
+`for_agent()` builds a `Principal` for an agent in one workspace. It returns nothing unless the user has
+`kind = agent`, is active, and has a `workspace_members` row there. The Cedar principal then also sits in
+`Role::"agent"`, so `agent.cedar` applies on top of `member.cedar`.
+
+| Rule (`agent.cedar`) | Effect | Says |
+|---|---|---|
+| `agent-no-admin` | forbid | no `platform`, `manage` or `create` action |
+| `agent-artifacts` | permit | `artifact.create` on issues of teams the agent is in |
+| `agent-tools-read` | permit | `tools.read` anywhere in the active workspace |
+| `agent-tools-write` | permit | `tools.write` only on a `Project` the agent is a member of |
+| `agent-tools-run` | permit | `tools.run` only on a `Project` the agent is a member of |
+
+The guard `non-agentic-agents` (`guards.cedar`) forbids every action of an agent when `NON_AGENTIC=TRUE`.
+The `workspace_admin` and `team_owner` rules exclude `tools`, so people never get tool actions.
+
+## `authz.rules`: Cedar as tool lists <Status value="built" />
+
+oce-svc needs plain lists, not policies. `authz.rules(db, agent_principal, scope)` builds them:
+
+<Steps>
+<Step>
+### Pick the resource
+
+The `Project` entity when a project scope is given, else the agent's `Workspace`.
+</Step>
+<Step>
+### Ask Cedar once
+
+Actions asked: the 11 `tool.*` actions, plus the 4 project actions (`project.read`, `project.update`,
+`milestone.write`, `issue.create`) for a project, or the 11 workspace actions otherwise. One batch call.
+</Step>
+<Step>
+### Return the answer
+
+`principal` (user id), `scope` (the Cedar uid), `tools_allow` and `tools_deny` (tool names without `tool.`), and
+`actions` (allowed non-tool actions).
+</Step>
+</Steps>
+
+Where it is used:
+
+- JSON-RPC `authz.rules(agent_id, workspace_id, project_id?)` for services.
+- REST `GET /api/v1/agentic/agents/{key}/rules?project_id=` for the UI (caller needs `agent.use`).
+- Every run: `start_run()` computes the rules, adds the allowed issue actions (`issue.read`, `comment.create`,
+  `artifact.create`, `task.write`) when the run is on an issue, and sends them to oce-svc `runs.start`.
+  A code run also needs `exec` and `fs_write` in `tools_allow`, else 403.
+
+oce-svc uses the lists only as a **first filter**: a run sees only tools whose gate is in its rules
+(`tools.py`, `available()`). The real decision is made again in work-svc on each call.
+
+## Run tokens (R33) <Status value="built" />
+
+work-svc mints one JWT per run (`app/utils/run_tokens.py`). It proves **who** acts, never what is allowed.
+
+| Claim | Value |
+|---|---|
+| `typ` | `agent_run` |
+| `sub` | the agent's user id |
+| `ws` | the workspace id |
+| `run` | the run id |
+| `project`, `issue` | the run's project and issue, or null |
+
+- Signed like access tokens: HS256, `JWT_SECRET`, `JWT_ISSUER`, plus `iat`, `exp`, `jti`.
+- Lifetime: **60 min for `code` runs, 30 min for every other kind**.
+- `verify()` refuses everything with JSON-RPC `-32003` when `NON_AGENTIC=TRUE`, and an invalid or expired token with
+  `-32003` "invalid or expired run token".
+- oce-svc keeps it in memory and in the Redis hash `oce:run:<id>:secrets` (TTL `run_token_ttl_s` = 1800 s, deleted
+  when the run ends). It never goes into a prompt, an event or the Codex sandbox.
+
+Agent tool RPCs on work-svc take the token, never an `agent_id`: `issues.get`, `issues.list`,
+`issues.add_agent_comment`, `artifacts.create`, `secrets.run_credentials`. Each one verifies the token, rebuilds the
+agent principal with `for_agent()`, and asks Cedar for the action on the resource.
+
+```mermaid
+sequenceDiagram
+  participant X as Codex (sandbox)
+  participant O as oce-svc
+  participant R as Redis
+  participant W as work-svc /rpc
+  participant C as cedarpy
+  X->>O: /mcp tools/call issues_comment (per-run key)
+  O->>R: GET oce:mcp:key = run id
+  O->>O: comment.create in this run's actions?
+  O->>W: issues.add_agent_comment(run_token, issue_id, body)
+  W->>W: verify run token (typ agent_run, NON_AGENTIC off)
+  W->>W: for_agent: active agent, member of ws
+  W->>C: comment.create on Issue, agent as principal
+  alt deny
+    C-->>W: deny
+    W-->>O: error -32003 Cedar denied
+  else allow
+    C-->>W: allow
+    W->>W: insert comment, events.commit
+    W-->>O: comment id
+  end
+  O-->>X: tool result
+```
+
+## NON_AGENTIC guards <Status value="built" />
+
+`NON_AGENTIC` is read by `doublea_common.non_agentic()`. A missing value counts as `TRUE` (agentic off).
+
+| Where | What happens when `NON_AGENTIC=TRUE` |
+|---|---|
+| work-svc `/api/v1/agentic/*` routers and the 3 OpenAI settings routes | `agentic_enabled` dependency: 403 "agentic features are disabled (NON_AGENTIC=TRUE)" |
+| Cedar context | `agentic: false`, so `non-agentic-actions` and `non-agentic-agents` deny |
+| work-svc agent tool RPCs | `run_tokens.verify()` answers `-32003` |
+| `GET /api/v1/config` | `non_agentic: true`; the UI hides agentic buttons and the chat sidebar |
+| oce-svc | `/rpc` answers `-32003`, `/mcp` and run streams 403; no seeding, no scheduler workers |
+
+<Callout type="warn" title="Spec and code differ">
+`specs/feature-flags.md` says "no agent data in responses". Member lists (`GET /api/v1/workspaces/{ws_id}/members`)
+return agent users (`kind = agent`) without a filter.
+</Callout>
+
+<Callout type="info" title="Run token lifetime vs its Redis copy">
+A code-run token lives 60 min, but oce-svc's Redis copy expires after 1800 s. A code run that waits in the queue
+longer than that starts without a token.
+</Callout>
+
+<Cards>
+  <Card title="Cedar policies" href="/en/docs/auth/cedar" description="All action groups and policy files." />
+  <Card title="Agent tools" href="/en/docs/agents/tools" description="The tool registry on the oce-svc side." />
+  <Card title="Agent runs" href="/en/docs/agents/runs" description="Queue, lifecycle and events of a run." />
+  <Card title="Redis" href="/en/docs/data/redis" description="oce: keys for runs, leases and secrets." />
+</Cards>

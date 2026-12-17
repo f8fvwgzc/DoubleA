@@ -1,0 +1,37 @@
+/** Query keys in one place, so cache updates (optimistic + realtime) hit the same entries. */
+export const keys = {
+  config: ["config"] as const,
+  providers: ["auth", "providers"] as const,
+  me: (identity: string) => ["me", identity] as const,
+  ws: (ws: string) => ["ws", ws] as const,
+  issues: (ws: string) => ["ws", ws, "issues"] as const,
+  teams: (ws: string) => ["ws", ws, "teams"] as const,
+  projects: (ws: string) => ["ws", ws, "projects"] as const,
+  members: (ws: string) => ["ws", ws, "members"] as const,
+  labels: (ws: string) => ["ws", ws, "labels"] as const,
+  /** Saved views (R85): the caller's own and the shared ones. Persisted like other workspace data. */
+  views: (ws: string) => ["ws", ws, "views"] as const,
+  orgSettings: (ws: string) => ["ws", ws, "org-settings"] as const,
+  repos: (ws: string) => ["ws", ws, "repositories"] as const,
+  repoOverview: (repo: string) => ["repo", repo, "overview"] as const,
+  search: (ws: string, q: string) => ["ws", ws, "search", q] as const,
+  notifications: (ws: string) => ["ws", ws, "notifications"] as const,
+  tasks: (issue: string) => ["issue", issue, "tasks"] as const,
+  comments: (issue: string) => ["issue", issue, "comments"] as const,
+  attachments: (issue: string) => ["issue", issue, "attachments"] as const,
+  iterations: (team: string) => ["team", team, "iterations"] as const,
+  iterationSettings: (team: string) => ["team", team, "iteration-settings"] as const,
+  teamLabels: (team: string) => ["team", team, "labels"] as const,
+  teamMembers: (team: string) => ["team", team, "members"] as const,
+  console: ["console"] as const,
+  agents: (ws: string) => ["ws", ws, "agents"] as const,
+  agentProposals: (ws: string) => ["ws", ws, "agent-proposals"] as const,
+  agentRules: (ws: string, key: string) => ["ws", ws, "agent", key, "rules"] as const,
+  agentDetail: (key: string) => ["agent", key, "detail"] as const,
+  skills: (ws: string) => ["ws", ws, "skills"] as const,
+  /** Every run list of a workspace starts with this prefix (invalidate it when a run ends). */
+  runs: (ws: string, issue?: string) => ["ws", ws, "runs", ...(issue ? [issue] : [])] as const,
+  run: (id: string) => ["run", id] as const,
+  /** Run number → run id (R79): the drawer's `?run=12`. A number never moves to another run. */
+  runNumber: (ws: string, n: number) => ["ws", ws, "run-number", n] as const,
+};

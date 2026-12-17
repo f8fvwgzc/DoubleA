@@ -1,0 +1,126 @@
+---
+title: Migrations
+description: How DoubleA changes its Postgres schemas with Alembic, the list of work-svc migrations in order, and oce-svc's own migration history.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/migrations/env.py" />
+  <Src path="services/work-svc/migrations/versions/" />
+  <Src path="services/work-svc/alembic.ini" />
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/oce-svc/migrations/" />
+  <Src path="scripts/oce-db.sh" />
+  <Src path="Makefile" />
+</Sources>
+
+This page answers: how does a table get created or changed? Only through Alembic migrations. work-svc never calls
+`create_all`; its `app/db.py` says so in its first line. oce-svc has its own Alembic history for its own schema.
+
+## The workflow
+
+<Steps>
+<Step>
+### Start the infrastructure
+
+`make infra-up` starts Postgres (with pgvector), Redis, Neo4j and MinIO in Docker Compose.
+</Step>
+<Step>
+### Bring the schema to the newest revision
+
+`make migrate` runs `alembic upgrade head` in `services/work-svc`, with the root `.env`. The Alembic env:
+
+- creates schema `work` if it is missing;
+- keeps its version table in schema `work`;
+- compares only tables in schema `work` (`include_name`), with `compare_type=True`;
+- reads the target metadata from `app.models` (importing it registers all 24 tables).
+</Step>
+<Step>
+### Change a model
+
+Edit the model in `services/work-svc/app/models/`. Then run `make migrate-new m="add cycles"`. It runs
+`alembic revision --autogenerate -m "…"` and writes a new file under `migrations/versions/`.
+</Step>
+<Step>
+### Read the generated file
+
+Autogenerate does not see everything (data moves, enum value changes, renames). Fix the file by hand, then run
+`make migrate` again. File names follow `alembic.ini`: `YYYYMMDD_<revision>_<slug>.py`.
+</Step>
+<Step>
+### Keep the docs in step
+
+When the tables change, update `specs/data-model.md` in the same change (AGENTS.md rule).
+</Step>
+</Steps>
+
+```mermaid
+flowchart LR
+  M["Edit app/models/*.py"] --> N["make migrate-new m=..."]
+  N --> F["New file in<br/>migrations/versions/"]
+  F --> R["Read and fix by hand"]
+  R --> U["make migrate<br/>alembic upgrade head"]
+  U --> DB[("Postgres<br/>schema work")]
+  U --> V["work.alembic_version"]
+  R --> S["Update specs/data-model.md"]
+```
+
+## work-svc migrations, in order
+
+| # | File | Revision, down revision | Message |
+|---|---|---|---|
+| 1 | `20261216_c36899d8f803_initial_23_tables.py` | `c36899d8f803`, none | initial 23 tables |
+| 2 | `20261216_685873c5841d_agents_are_users.py` | `685873c5841d`, `c36899d8f803` | agents are users (R23): users.kind/agent_key/description/created_by; drop the agents table |
+| 3 | `20261216_bd23acbdca74_repositories_and_workspace_secrets.py` | `bd23acbdca74`, `685873c5841d` | repositories and workspace secrets (R28, R31): tables 23 and 24 |
+| 4 (head) | `20261217_3f1c2a9b7d10_attachment_content_hash.py` | `3f1c2a9b7d10`, `bd23acbdca74` | attachments: sha256 of the content, folder path, task (R77, R78) |
+
+What each one does:
+
+1. **Initial**: runs `CREATE EXTENSION IF NOT EXISTS vector` (pgvector), then creates 23 tables. One of them is an
+   `agents` table that no longer exists.
+2. **Agents are users**: adds `users.kind` (new enum `user_kind`, default `human`), `agent_key` (unique),
+   `description`, `created_by`. Points `tasks.agent_id` and `artifacts.agent_id` at `users`. Drops
+   `comments.agent_id`, `notifications.actor_agent_id`, `activity_log.actor_agent_id` and the `agents` table.
+   Its downgrade deletes every agent user.
+3. **Repositories and workspace secrets**: adds `repositories` and `workspace_secrets` with their enums. Now there
+   are 24 tables.
+4. **Attachment content hash** (2026-12-17): adds `attachments.sha256`, `path` and `task_id` (foreign key to
+   `tasks`, `SET NULL`) and the index `ix_attachments_issue_sha256 (issue_id, sha256)`. Older rows keep a NULL hash.
+
+There is no migration for the planned outbox or for the R49 index work
+(see [Outbox](/en/docs/data/outbox) and [Queries and indexes](/en/docs/data/queries)).
+
+## oce-svc migrations
+
+oce-svc owns schema `oce` in the same Postgres. It has its own role, its own Alembic env and its own version table.
+
+| Command | What it does |
+|---|---|
+| `make oce-db` | `scripts/oce-db.sh`: creates role `oce` and schema `oce` owned by it, sets `search_path = oce`, revokes `CREATE` on `public`. Idempotent. |
+| `make oce-migrate` | Runs `make oce-db` first, then `alembic upgrade head` in `services/oce-svc`. |
+| `make oce-migrate-new m="…"` | Autogenerates a new oce-svc revision. |
+
+The oce-svc env compares only schema `oce` and keeps its version table there.
+
+| # | File | Message |
+|---|---|---|
+| 1 | `20261216_7568f3335549_oce_schema_registry_runs_events_.py` | oce schema: registry, runs, events, approvals, proposals (8 tables) |
+| 2 | `20261216_9da941470e9c_runs_model_and_effort.py` | runs model and effort |
+| 3 | `20261217_879cf3a38b36_run_numbers.py` | run numbers (R79): `runs.number` per workspace, from `oce.run_counters` |
+| 4 | `20261217_c4e1a7b90d52_runner_oce.py` | runner `openclaw` → `oce` (R88) for harness profiles and unfinished runs; finished runs keep `openclaw` |
+| 5 | `20261217_63f29630ca85_occ_resources.py` | `occ_namespaces` and `occ_agents`: what oce-svc made in OpenClaw Enterprise (R88 step 3) |
+| 6 (head) | `20261217_a90c1e5d7b24_agents_in_oce.py` | agents in OCE (R90): `agents` gets `workspace_id`, `model`, `effort`; `occ_agents` is emptied and gets `agent_key`, unique per workspace. The first reconcile after it makes one Agent per active agent. Not applied to the local database yet |
+
+The two histories are independent. There are no foreign keys between `work` and `oce`; oce-svc stores work-svc ids as
+plain values.
+
+<Callout type="info" title="Rule">
+Schema changes go through Alembic only (`make migrate-new m="…"`). Never edit a table by hand in psql, and never
+delete Docker volumes to "reset" a schema.
+</Callout>
+
+<Cards>
+  <Card title="Data model" href="/en/docs/data" description="The 24 tables and their links." />
+  <Card title="Queries and indexes" href="/en/docs/data/queries" description="Which indexes exist and which are planned." />
+  <Card title="Local dev" href="/en/docs/config" description="Settings and how services start." />
+</Cards>

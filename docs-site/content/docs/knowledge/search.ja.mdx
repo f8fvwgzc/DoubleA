@@ -1,0 +1,169 @@
+---
+title: 検索（GraphRAG）
+description: 1 つのクエリがグラフ上で複数の検索レッグを実行し、RRF で統合し、リランクし、Cedar でフィルタされるまでを説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/search.py" />
+  <Src path="services/context-svc/app/features/rerank.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+  <Src path="services/work-svc/app/features/search.py" />
+  <Src path="specs/rag-and-impact.md" />
+</Sources>
+
+このページが答える問いは、検索ボックスに「login token」と入力したとき、どのアイテムがどの順で返ってくるか、です。
+短く言うと、複数の検索が走り、そのランキングを Reciprocal Rank Fusion で統合し、軽いリランクで順序を整え、
+最後に work-svc が呼び出し元に読む権限のないヒットをすべて取り除きます。
+
+ベクトルレッグは、埋め込みが有効なワークスペースでだけ実行されます。埋め込みはまだ実際の OpenAI API では動かしていません
+（[ベクトル](/ja/docs/knowledge/vectors)を参照）。このページのそれ以外の内容は、現在すべて動作しています。
+
+## GraphRAG と従来の RAG
+
+従来の RAG は、ドキュメントをチャンクに分割して埋め込み、クエリベクトルに最も近いチャンクを返します。
+各チャンクは独立しています。GraphRAG はグラフを検索します。ノードを見つけ、ノード間のエッジも利用します。
+タイトルだけが一致する Issue よりも、コメントや参照ファイルもクエリに一致する Issue のほうが強いヒットになります。
+
+| | 従来の RAG | DoubleA の検索 |
+|---|---|---|
+| 返すもの | テキストチャンク | ノード：Issue、タスク、コメント、ファイル、関数、… |
+| 見つけ方 | ベクトル類似度 | 全文レッグ 4 本、ベクトルレッグ（有効時）、グラフ近傍レッグ |
+| 関係 | なし | `CommentOn`、`IssueReferencesFile`、`ChunkOfFile` などのエッジ |
+| 埋め込みが必要か | 必要 | 不要。なければベクトルレッグを飛ばす |
+| ランキング | 類似度スコア | 順位に対する RRF、グループごとに正規化、その後リランク |
+| ヒットの理由 | スコア | `legs`：そのヒットを見つけたレッグの一覧 |
+
+## クエリからランキング結果まで
+
+```mermaid
+flowchart TD
+  Q["query text"] --> L["build Lucene query"]
+  Q --> V["vector leg, in the background<br/>only with embeddings on"]
+  L --> F["full-text legs one after another<br/>work, code, knowledge, chunk"]
+  F --> G["graph leg<br/>neighbours of the top 10 of each leg"]
+  V --> G
+  G --> R["RRF, k = 60"]
+  R --> N["normalise per group<br/>work, code, knowledge"]
+  N --> C["top 100 candidates"]
+  C --> RR["rerank: semantic score, closed-work penalty"]
+  RR --> M["MMR, same-file penalty, cut to limit"]
+  M --> W["work-svc: Cedar filter per hit"]
+  W --> U["results the caller may read"]
+```
+
+## レッグ
+
+クエリはまず Lucene 構文に変換されます。特殊文字をエスケープし、語を結合し（Lucene のデフォルトは OR）、
+最後の語は前方一致でもマッチさせます。`login bug` は `login (bug OR bug*)` になります。
+
+| レッグ | 検索対象 | 要求する行数 |
+|---|---|---|
+| `work` | 全文インデックス `dx_ft_work_text`：Issue、Task、Comment、Project、Milestone、Artifact、Label、View、Document | `limit × 3` |
+| `code` | `dx_ft_code_text`：File、Function、Method、Class、Interface、Module、Endpoint、Package、Service、Script、Config | `limit × 3` |
+| `knowledge` | `dx_ft_knowledge_text`：Decision、Problem、Solution、Learning、Concept（現在は空） | `limit × 3` |
+| `chunk` | `dx_ft_chunk_text` を引き、次にチャンクの持ち主を引く。ヒットは File（またはアップロードされた Document）で、`line` と 400 文字の `snippet` を持つ | `limit × 3` |
+| `vector` | `dx_vec_issue`、`dx_vec_task`、`dx_vec_comment`、`dx_vec_chunk` に対する HNSW 検索。ワークスペースによるフィルタはインデックス内で適用 | ラベルごとに `limit × 2` |
+| `graph` | 各レッグの上位 10 ヒットに `CommentOn`、`TaskOf`、`IssueReferencesFile`、`ChunkOfFile`、`DefinesFunction` でつながるノード。スコアは接するヒットの数 | `limit` |
+
+全文レッグのワークスペースフィルタは、Neo4j が行数の上限を適用したあとに実行されます。そのため、別のワークスペースのヒットが行数枠を使い切ることがあります。
+埋め込みが無効な場合や、クエリを 4 秒以内に埋め込めなかった場合、ベクトルレッグは失敗ではなくスキップ扱いになります。
+
+アナライザーを指定しているのは `dx_ft_work_text`（`standard-no-stop-words`）だけです。残りの 3 つは指定していませんが、Neo4j のデフォルトアナライザーも
+`standard-no-stop-words` です（[Neo4j full-text indexes](https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/full-text-indexes/)）。
+Neo4j のドキュメントでは、これらのインデックスは「a Lucene relevance score」を返すとされていますが、モデル名は書かれていません。DoubleA はこのスコアを使わず、順序だけを使います。
+Lucene 型の関連度スコアの仕組みは [BM25](/ja/docs/math/bm25) を参照してください。
+
+## Reciprocal Rank Fusion
+
+各レッグはランキングされたリストです。RRF は生のスコアを無視し、順位を足し合わせます。
+
+$$
+\text{rrf}(d) = \sum_{\ell \in L(d)} \frac{1}{k + r_\ell(d)}
+$$
+
+- $d$：1 つのヒット（ノード id）。
+- $L(d)$：$d$ を返したレッグの集合。各レッグは 1 回だけ数えます。複数のチャンク経由で見つかった File は、最良のチャンクの順位で数えます。
+- $r_\ell(d)$：レッグ $\ell$ の中で `kinds` フィルタを通過した異なるアイテムの間での、$d$ の 1 始まりの順位。
+- $k$：RRF 定数。`search.rrf_k = 60`。
+
+どのレッグも重みは 1.0 です。レッグごとの重みはありません。式の詳細は [RRF](/ja/docs/math/rrf) を参照してください。
+
+**グループ正規化。** コードのヒットは 3 つのレッグ（code、chunk、graph）に現れることが多く、合計が大きくなりがちです。
+そのままでは Issue が埋もれてしまいます。そこでヒットを 3 つのグループ（作業アイテム、ナレッジ、コード）に分け、各スコアをそのグループの最高スコアで割ります。
+これで各グループの最良ヒットが 1.0 になり、グループどうしが交互に並びます。
+
+```python title="services/context-svc/app/features/search.py"
+fused: dict[str, dict] = {}
+for leg, rows in legs.items():
+    rank = 0  # among distinct items: several chunks of one file or document count once, at the best
+    for r in rows:
+        item = {key: v for key, v in r["item"].items() if v is not None}
+        if kinds and r["kind"] not in kinds:
+            continue
+        hit = fused.setdefault(item["id"], {"kind": r["kind"], **item, "score": 0.0, "legs": []})
+        if leg in hit["legs"]:
+            continue
+        hit["score"] += 1.0 / (rrf + rank + 1)
+        hit["legs"].append(leg)
+        rank += 1
+        if r.get("snippet"):
+            hit.setdefault("snippet", r["snippet"])
+            hit.setdefault("line", r.get("line"))
+# Group-normalised RRF: code hits appear in several legs (code, chunk, graph) and would bury work
+# items; each group's best hit scores 1.0, so issues, code and knowledge interleave fairly.
+top: dict[str, float] = {}
+for h in fused.values():
+    top[_group(h["kind"])] = max(top.get(_group(h["kind"]), 0.0), h["score"])
+for h in fused.values():
+    h["score"] = h["score"] / top[_group(h["kind"])] if top[_group(h["kind"])] else 0.0
+```
+
+ここでの `rank` は 0 始まりなので、`rrf + rank + 1` は 1 始まりの $r$ を使った $k + r$ に等しくなります。
+
+## リランク
+
+リランクは実装されています（`features/rerank.py`）。対象は上位 100 候補だけです（`search.rerank.candidates`）。
+
+1. **意味スコア**（クエリベクトルがある場合のみ）：クエリと各候補の保存済みベクトルのコサイン類似度を Neo4j で計算します。
+   File やアップロードされた Document は最良のチャンクを使います。スコアは候補全体で min-max スケーリングします。ベクトルのない候補には平均値を与えます。
+2. **混合**：`(0.6 × fused + 0.4 × semantic) / (0.6 + 0.4)`。fused はグループ正規化済みの RRF スコアです。
+3. **完了済みの作業**：Done または Canceled の Issue とタスクは 0.1 減点します。
+4. **MMR**（λ = 0.75）：`0.75 × score − 0.25 × (its file was already picked)` が最大のものを、`limit` 件になるまで選びます。
+
+埋め込みがない場合は、ステップ 3 と 4 だけが適用されます。クロスエンコーダーや LLM によるリランクはありません。
+
+## Cedar がすべてのヒットをフィルタする
+
+ユーザーが context-svc を直接呼ぶことはありません。検索ページは work-svc の `GET /api/v1/workspaces/{ws_id}/search`（limit は 1〜50）を呼びます。
+work-svc は `workspace.read` をチェックし、context-svc に `min(limit × 2, 50)` 件のヒットを要求し、次の条件を満たすヒットだけを残します。
+
+| ヒットの種類 | 残る条件 |
+|---|---|
+| Issue、Task、Comment | 所属する Issue に対して Cedar が `issue.read` を許可する |
+| Project、Milestone | プロジェクトに対して Cedar が `project.read` を許可する |
+| Artifact | Cedar が `artifact.read` を許可する |
+| Document（アップロードされたファイル） | そのファイルの少なくとも 1 つのアップロードについて、呼び出し元がその Issue を読める。表示されるのはそのアップロードとその名前だけ |
+| View | 共有されているか、呼び出し元が所有している |
+| コード系の種類（File、Function、…、Community、Insight） | ワークスペースに対して Cedar が `repository.read` を許可する |
+| ナレッジ系の種類、Label、User、Team | Cedar が `workspace.read` を許可する |
+| その他 | 捨てる |
+
+最後にリストを `limit` 件に切り詰めます。[Cedar](/ja/docs/auth/cedar) を参照してください。
+
+<Callout type="warn" title="見落としやすい点">
+- `kinds` フィルタは統合の段階、つまりすべてのレッグが実行し終わったあとに適用されます。フィルタされた行も取得はされており、順位が付かないだけです。
+- ベクトルクエリそのもの（埋め込み呼び出しではなく）の中で起きたエラーは捕捉されないため、検索全体が失敗します。
+</Callout>
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/rag-and-impact.md` §1 には、ベクトルレッグが「k·4 candidates」を要求し、レッグは並列に実行されると書かれています。
+コードはラベルごとに `limit × 2` を要求し（同じ仕様のチューニングに関する注記には 2 × limit とあります）、並列に走るのはベクトルレッグだけです。全文レッグは順番に実行されます。
+</Callout>
+
+<Cards>
+  <Card title="RRF" href="/ja/docs/math/rrf" description="なぜ順位を使うのか、なぜ k = 60 なのか。" />
+  <Card title="BM25" href="/ja/docs/math/bm25" description="Lucene 型のキーワード関連度。" />
+  <Card title="ベクトル" href="/ja/docs/knowledge/vectors" description="埋め込みと HNSW インデックス。" />
+  <Card title="コンテキストパック" href="/ja/docs/knowledge/context-packs" description="エージェントが検索をどう使うか。" />
+</Cards>

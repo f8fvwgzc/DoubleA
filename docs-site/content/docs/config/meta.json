@@ -1,0 +1,11 @@
+{
+  "title": "Configuration",
+  "icon": "SlidersHorizontal",
+  "pages": [
+    "index",
+    "flags",
+    "integrations",
+    "aks",
+    "oce"
+  ]
+}

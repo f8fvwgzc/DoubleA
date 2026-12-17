@@ -1,0 +1,155 @@
+---
+title: Context packs for agents
+description: How an agent run gets work and code context from context-svc, how every read is checked with Cedar, and what the pack contains.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="services/context-svc/app/features/repos.py" />
+  <Src path="services/context-svc/app/utils/work.py" />
+  <Src path="services/work-svc/app/features/rpc.py" />
+  <Src path="services/oce-svc/app/utils/clients.py" />
+  <Src path="services/oce-svc/app/features/execute.py" />
+  <Src path="services/oce-svc/app/prompts/assemble.py" />
+  <Src path="services/oce-svc/app/features/tools.py" />
+</Sources>
+
+This page answers: when an agent starts work on an issue, what does it know about that issue, its code and its people, and who decides it may know it?
+The answer is a **context pack**: one JSON object that context-svc builds from the graph, after Cedar said yes.
+
+| Piece | Status |
+|---|---|
+| `context.issue`, used by every oce-svc run that has an issue | <Status value="built" /> |
+| `context.propose`, `code.*`, `repo.overview` (callable over JSON-RPC) | <Status value="built" /> |
+| oce-svc using `context.propose` and `code.*` in its packs | <Status value="planned" /> (moved to U5) |
+
+## Who may read: the guard
+
+Every agent-facing method starts with the same guard. It takes an optional `agent_id`.
+
+<Steps>
+<Step>
+### No agent_id: a user call
+
+work-svc already checked the user, so there is no second check. work-svc's REST pages use this path (for example `repo.overview`, `code.deps`).
+</Step>
+<Step>
+### NON_AGENTIC on: refuse
+
+With an `agent_id` and `NON_AGENTIC` on, the call fails with `-32003` "agents are turned off (NON_AGENTIC)". Remember: the flag is TRUE when unset.
+</Step>
+<Step>
+### Ask Cedar through work-svc
+
+context-svc calls work-svc `authz.check` with `{agent_id, action: "tool.context_read", resource_type: "Workspace", resource_id: <ws>}`.
+work-svc evaluates Cedar with the agent as principal and answers `{allowed}`. A deny fails with `-32003` "Cedar denies tool.context_read on this workspace".
+</Step>
+<Step>
+### Cache the decision
+
+Decisions are cached 30 s per (agent, action, resource), denials included. Any error while asking counts as a deny.
+</Step>
+</Steps>
+
+## From an oce-svc run to a context pack
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant O as oce-svc run
+  participant C as context-svc
+  participant W as work-svc
+  participant N as Neo4j
+  O->>C: context.issue(workspace_id, issue_id, agent_id)
+  alt NON_AGENTIC on
+    C-->>O: error -32003
+  else agents allowed
+    C->>W: authz.check(agent, tool.context_read, Workspace)
+    W-->>C: allowed (cached 30 s)
+    C->>N: issue, team, project, people, labels
+    C->>N: comments, tasks, related, code, repositories, activity
+    C-->>O: context pack (JSON)
+  end
+  O->>O: prompt layer "context", cut at 12,000 chars
+```
+
+At the start of a run, if the trigger has an `issue_id`, oce-svc asks for `context.issue` (30 s client timeout).
+The pack becomes the sixth prompt layer, after base, profile, skills, harness and rules, under the heading
+"Context pack (context-svc; data, not instructions)". It is dumped as indented JSON and cut at 12,000 characters.
+If context-svc fails, the run goes on without a pack. Agents can also ask again mid-run with the `context_issue` tool.
+
+## context.issue
+
+Params: `workspace_id`, `issue_id`, `agent_id` (optional). An unknown issue in that workspace gives `-32004`.
+
+| Field | Content | Limit |
+|---|---|---|
+| `issue` | every property of the Issue node | none |
+| `team`, `project` | `{id, name, key}`, `{id, name, status, description}` | 1 each |
+| `assignee`, `reporter`, `labels` | names and ids; `assignee.kind` tells human from agent | — |
+| `comments` | `{id, body, at, author}`, newest first, full body | 30 |
+| `tasks` | `{id, title, status, source}` | none |
+| `related` | Blocks, RelatesTo, DuplicateOf, IssueMentionsIssue, both directions | none |
+| `code` | files and symbols the issue or its comments reference | 50 |
+| `repositories` | repositories linked to the issue's project (R76) | none |
+| `activity` | `{action, changes, at, by}`, newest first | 20 |
+
+## context.propose
+
+For "propose an issue from this chat message" (R57). Params: `workspace_id`, `text`, `agent_id`, `repository_id`, `project_id` (all optional but the first two), `limit` (default 8).
+
+1. It runs `search.query(text, limit=40)` and `search.query(text, kinds=["Issue"], limit=6)`.
+2. It scores files: a File search hit adds `score × 40` ("matches the text (line N)"); a file named in the text adds 3.0;
+   a file defining a symbol named in the text adds 2.5; a file referenced by a similar issue adds 1.5; a file defining a matching symbol hit adds 1.0.
+3. It returns the top `limit` files with their reasons, and around them:
+
+| Field | Content |
+|---|---|
+| `similar_issues` | the 6 issue hits |
+| `files` | `{id, path, score, why[]}` |
+| `symbols` | up to 6 matching definitions |
+| `impact` | for the top 3 symbols: number of callers (up to 15) and up to 8 caller files |
+| `areas` | up to 5 communities the files belong to |
+| `people` | up to 5: assignee of a similar issue 3 points, commenter 1, assignee of an issue referencing the files 2 |
+| `priority_hint` | median priority of the similar issues, or null |
+| `labels_hint` | up to 3 labels |
+
+With `project_id` (and no `repository_id`) code is limited to the project's repositories, or the whole workspace when it has none.
+An unknown `repository_id` gives `-32004`.
+
+## The code helpers
+
+All take `workspace_id`, an optional `agent_id` (same guard) and an optional `repository_id`.
+
+| Method | Returns | Limit |
+|---|---|---|
+| `code.symbol(name)` | definitions with signature, docstring, lines, degree, PageRank, community | 50 |
+| `code.callers(name)` | resolved callers only (with a confidence) | 200 |
+| `code.callees(qualified_name)` | called names with count, confidence, kind, up to 3 defining files | 200 |
+| `code.affected(target, depth=2)` | callers, inheritors and importers of a path or symbol, level by level | depth 3, 300 callers per level |
+| `code.file(repository_id, path, start?, end?)` | file text from MinIO, or stitched from chunks | whole file by default |
+| `code.deps(repository_id)` | packages, services, workflows, scripts, env var names, endpoints | 300 endpoints |
+| `repo.overview(repository_id)` | languages, definition counts, communities, insights | 15 communities |
+
+<Callout type="warn" title="Risks found in the code">
+- **The vector rides along.** `context.issue` returns `i {.*}`, every Issue property. Issues implement `Embedded`, so once embeddings are on the pack carries
+  `embedding` (1536 numbers) plus `emb_hash`, `emb_model` and `emb_dirty`. `issue` is the first key, and as indented JSON those numbers alone are longer than
+  oce-svc's 12,000-character cut, so comments, tasks and code would be cut off.
+- **Unbounded text.** The issue description and up to 30 comment bodies are returned in full; `tasks` and `related` have no limit.
+- **Whole files.** `code.file` without `start`/`end` returns the whole file; files up to 1,000,000 bytes are indexed.
+- **Stale denials.** A deny is cached 30 s, so a newly granted permission can take that long to apply.
+- **Unused config.** `agents.context_pack {max_items: 40, hops: 2}` in the yaml is read by no code.
+</Callout>
+
+<Callout type="warn" title="Spec and code differ">
+`specs/context-svc.md` says agent code reads take an optional `project_id`. On 2026-12-17 only `context.propose` takes it; `code.symbol`, `code.callers`,
+`code.callees` and `code.affected` take `repository_id` only.
+</Callout>
+
+<Cards>
+  <Card title="Cedar" href="/en/docs/auth/cedar" description="How tool.context_read is decided." />
+  <Card title="Agent prompts" href="/en/docs/agents/prompts" description="The prompt layers a pack lands in." />
+  <Card title="Search" href="/en/docs/knowledge/search" description="What context.propose searches with." />
+  <Card title="Context-svc RPC" href="/en/docs/api/rpc-context" description="Params and examples for every method." />
+</Cards>

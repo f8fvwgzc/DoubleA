@@ -1,0 +1,178 @@
+---
+title: Cedar policies
+description: The PARC model of DoubleA, the entity hierarchy, action groups, the policy files, single and batch checks, and the policy tests.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/policies/schema.cedarschema" />
+  <Src path="services/work-svc/policies/" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/middleware/cedar.py" />
+  <Src path="services/work-svc/tests/test_cedar.py" />
+  <Src path="specs/auth.md" />
+</Sources>
+
+This page answers: how does work-svc decide "allow" or "deny"? Every rule is a Cedar policy in
+`services/work-svc/policies/`. Python builds the request (who, what, on which thing, in which context) and the
+`cedarpy` engine answers (R22).
+
+## PARC: the four parts of a request
+
+| Part | In DoubleA | Built in |
+|---|---|---|
+| **P**rincipal | `User::<user_id>`, a person or an agent. Parents: the `Role` entities it holds, the active `Workspace`, every `Team` and `Project` it is a member of. Attributes `owner_of` (teams it owns) and `lead_of` (projects it leads). | `authz.principal_entity()` |
+| **A**ction | `DoubleA::Action::"issue.update"` and so on, placed in groups so policies can name a group. | `schema.cedarschema` |
+| **R**esource | `Platform::"doublea"`, `Workspace`, `Team`, `Project`, `Issue`, `Artifact`. Each lists its whole parent chain. | `authz.workspace()`, `team()`, `project()`, `issue()`, `artifact()` |
+| **C**ontext | `workspace` (from the token, when there is one) and `agentic` (true when `NON_AGENTIC` is off). | `authz.context()` |
+
+The Role entities the principal is `in`:
+
+1. its login role from the token: `platform_admin`, `workspace_admin`, `member` or `guest`;
+2. `agent` when `users.kind = agent`;
+3. `team_owner` when it owns at least one team in the active workspace;
+4. `project_lead` when it leads at least one project there.
+
+The principal entity is built once per request and cached on `Principal.cedar`.
+
+## Entity hierarchy
+
+An arrow means "is in". Because every resource lists its whole chain, a policy can say
+`resource in context.workspace` without extra lookups.
+
+```mermaid
+flowchart BT
+  U["User<br/>owner_of · lead_of"] --> RO["Role"]
+  U --> W["Workspace"]
+  U --> T["Team"]
+  U --> P["Project<br/>team"]
+  T --> W
+  P --> T
+  P --> W
+  I["Issue<br/>team · project?"] --> P
+  I --> T
+  I --> W
+  A["Artifact<br/>team · project? · visibility"] --> P
+  A --> T
+  A --> W
+  PL["Platform"]
+```
+
+## Action groups
+
+The schema has **42 actions** and **10 group actions**. `tools` is itself in `agentic`, and
+`tools.read`, `tools.write`, `tools.run` are in `tools`. Two actions are in two groups:
+`agent.manage` and `agent.create` (both `manage` and `agentic`).
+
+| Group | Actions | Count |
+|---|---|---|
+| `platform` | `platform.manage`, `workspace.create`, `workspace.list` | 3 |
+| `read` | `workspace.read`, `repository.read`, `team.read`, `project.read`, `issue.read` | 5 |
+| `create` | `team.create`, `label.create`, `view.create` | 3 |
+| `work` | `issue.create`, `issue.update`, `issue.delete`, `task.write` | 4 |
+| `manage` | `workspace.update`, `member.manage`, `settings.manage`, `repository.manage`, `team.update`, `team.invite`, `project.create`, `project.update`, `project.assign_lead`, `milestone.write`, `agent.manage`, `agent.create` | 12 |
+| `agentic` | `artifact.read`, `artifact.create`, `agent.use`, `agent.manage`, `agent.create`, and every tool through `tools` | 5 direct |
+| `tools.read` | `tool.fs_read`, `tool.web_search`, `tool.web_fetch`, `tool.context_read` | 4 |
+| `tools.write` | `tool.fs_write`, `tool.fs_move`, `tool.fs_delete`, `tool.apply_patch` | 4 |
+| `tools.run` | `tool.exec`, `tool.shell`, `tool.spawn` | 3 |
+| no group | `comment.create` | 1 |
+
+## The policy files
+
+One file per role, plus the guards. There are **22 rules** (`@id`): 5 forbid, 17 permit. A forbid always wins.
+
+| File | Rules | What it says |
+|---|---|---|
+| `guards.cedar` | 3 forbid | Tenant boundary: nothing outside the active workspace (except `Platform`). With `NON_AGENTIC=TRUE`: no `agentic` action for anyone, and agents can do nothing. |
+| `platform_admin.cedar` | 1 permit | `platform` actions on `Platform` only. |
+| `workspace_admin.cedar` | 1 permit | Any action in the active workspace, except agent tools. |
+| `member.cedar` | 5 permit | Everyone reads the workspace; members create; team members work on their team's issues; anyone comments; anyone uses agents. |
+| `team_owner.cedar` | 2 permit | Any action on owned teams and on anything whose `team` is owned, except tools. |
+| `project_lead.cedar` | 2 permit | `project.update`, `milestone.write`, `issue.create` on led projects; `work` on their issues. |
+| `guest.cedar` | 1 forbid | Guests: no `create`, `work`, `manage` or `agentic`. |
+| `artifact.cedar` | 2 permit | `artifact.read` by team (visibility `team`) or by project (visibility `project`). |
+| `agent.cedar` | 1 forbid, 4 permit | See [Agents in Cedar](/en/docs/auth/agents). |
+
+Two real rules:
+
+```cedar title="services/work-svc/policies/guards.cedar"
+@id("tenant-boundary")
+forbid (principal, action, resource)
+unless {
+  resource is DoubleA::Platform ||
+  (context has workspace && principal in context.workspace && resource in context.workspace)
+};
+```
+
+```cedar title="services/work-svc/policies/member.cedar"
+// Team members work on their team's issues and tasks.
+@id("team-member-work")
+permit (principal, action in DoubleA::Action::"work", resource)
+when { resource has team && principal in resource.team };
+```
+
+<Callout type="warn" title="Spec and code differ">
+`specs/auth.md` says `agent.cedar` denies exec/shell/spawn. The code permits `tools.run` inside projects the agent is
+a member of (`agent-tools-run`). The spec's action list also leaves out `agent.create`.
+</Callout>
+
+## One check or many
+
+| Call | Pairs sent | Result | Used for |
+|---|---|---|---|
+| `authz.check(db, p, action, resource)` | 1 | nothing, or 403 `Cedar denied '<action>'` | most routes |
+| `authz.allowed(...)` | 1 | `bool` | branches without an error |
+| `authz.keep(db, p, action, rows, to_entity)` | 1 per row | the allowed rows, in order | artifact lists, search hits, agent `issues.list` |
+| `authz.allowed_actions(...)` | 1 per action | allowed action names | `authz.rules`, run rules |
+| `authz.permissions(db, p)` | 3 + 11 | allowed platform and workspace actions | `GET /api/v1/auth/me` |
+
+All of them end in `cedar.decide()`: one `cedarpy.is_authorized_batch` call with the same principal and context.
+Entities are de-duplicated before the call. Cedar diagnostics are only logged.
+
+The schema and the policy set are parsed once (`lru_cache`). At startup `cedar.validate()` checks the policies
+against the schema, and work-svc refuses to start when they do not match.
+
+`specs/auth.md` gives "~0.1 ms per check" as a design figure. The repo has no benchmark that measures it.
+
+## A Cedar-checked PATCH of an issue
+
+```mermaid
+sequenceDiagram
+  participant UI as Browser
+  participant MW as TokenMiddleware
+  participant R as PATCH /api/v1/issues/:id
+  participant DB as Postgres
+  participant C as cedarpy
+  UI->>MW: PATCH with Bearer token
+  MW->>MW: JWT, revoked:jti, user and role checks
+  MW->>R: state.principal
+  R->>DB: access.issue: issue + team (404 if missing)
+  R->>DB: memberships in the workspace (once per request)
+  R->>C: is_authorized_batch: issue.update on Issue
+  C-->>R: allow or deny
+  alt deny
+    R-->>UI: 403 Cedar denied 'issue.update'
+  else allow
+    R->>DB: set fields, flush, events.commit
+    R-->>UI: 200 IssueOut
+  end
+```
+
+## Tests
+
+`make test` runs `pytest -q tests` in work-svc (and the context-svc and oce-svc unit tests). The Cedar tests need no
+database and no server.
+
+- `tests/test_cedar.py`: **84 tests**. 80 parametrized cases (principal, action, resource, expected) for every role,
+  agents and other workspaces; one test that `NON_AGENTIC` turns off agents and agentic actions; one test that the
+  policies validate against the schema; two tests for the `authz.rules` report (R86).
+- The whole work-svc suite: 253 tests in 19 files, all passing on 2026-12-17 (other sessions are adding tests).
+
+To change a rule: edit a `.cedar` file and add a case to `CASES`. The schema and policies are also served read-only
+to oce-svc (`authz.policies` RPC) and to the UI (`GET /api/v1/agentic/policies`).
+
+<Cards>
+  <Card title="Agents in Cedar" href="/en/docs/auth/agents" description="agent.cedar, run tokens and authz.rules." />
+  <Card title="Auth overview" href="/en/docs/auth" description="The token middleware in front of Cedar." />
+  <Card title="Queries" href="/en/docs/data/queries" description="How authz.keep filters lists in one call." />
+</Cards>

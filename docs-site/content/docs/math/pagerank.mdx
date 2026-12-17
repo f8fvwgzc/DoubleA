@@ -1,0 +1,130 @@
+---
+title: PageRank
+description: The random-surfer score, damping, dangling nodes and power iteration, and the exact hand-written version in DoubleA's code analysis.
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/code/analysis.py" line={233} />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="specs/context-svc.md" />
+</Sources>
+
+This page explains the `pagerank` number that DoubleA stores on every file, class, interface, function and
+method after it indexes a repository. It says how central a piece of code is: how much of the code base
+leads to it through calls, imports, inheritance and containment.
+
+## The idea in plain words
+
+Picture a reader who wanders through the code graph. At each step they follow one outgoing edge (a call, an
+import, a "contains" link) with probability $d$, or get bored and jump to a random node with probability
+$1-d$. After many steps, the share of time spent on each node is its PageRank. A node scores high when many
+nodes point to it, and higher still when those nodes are themselves high.
+
+## The formula
+
+$$
+PR(v) = \frac{1-d}{N} + d\sum_{u \to v}\frac{PR(u)}{\deg^+(u)}
+$$
+
+Where:
+
+- $v$ is a node; the sum runs over every node $u$ with an edge $u \to v$.
+- $N$ is the number of nodes.
+- $d$ is the damping factor, the chance of following an edge instead of jumping (0.85 here).
+- $\deg^+(u)$ is the number of edges leaving $u$.
+- All $PR$ values are positive and add up to 1.
+
+DoubleA uses edge weights, so $\deg^+(u)$ becomes the sum of outgoing weights $W_u$, and an edge passes on
+the share $w_{uv}/W_u$.
+
+## Dangling nodes
+
+A node with no outgoing edges (a "sink", such as a function that calls nothing) would swallow rank every
+round, and the total would leak below 1. The usual fix, and DoubleA's, is to spread the sinks' rank evenly
+over all nodes:
+
+$$
+PR_{t+1}(v) = \frac{1-d}{N} + \frac{d}{N}\sum_{s \in S} PR_t(s) + d\sum_{u \to v} PR_t(u)\,\frac{w_{uv}}{W_u}
+$$
+
+Where $S$ is the set of nodes with $W_s = 0$, and $t$ counts rounds.
+
+## Power iteration and convergence
+
+Start with $PR_0(v) = 1/N$ for every node and apply the update again and again. The update moves any two
+rank vectors closer: the jump part is the same for both, and following edges never increases their total
+($L_1$) difference, so the difference shrinks by at least the factor $d$ per round:
+
+$$
+\lVert PR_t - PR^{*} \rVert_1 \le d^{\,t}\,\lVert PR_0 - PR^{*} \rVert_1 \le 2\,d^{\,t}
+$$
+
+With $d = 0.85$ and 40 rounds, $2 \cdot 0.85^{40} \approx 0.003$. This is a worst-case bound on the total
+error over all nodes; real graphs usually converge faster.
+
+## Worked example: 4 nodes
+
+Edges A→B, A→C, B→C, B→D, C→D, all weight 1. D calls nothing, so it is the sink. $N = 4$, $d = 0.85$.
+
+Round 1, from 0.25 each: the base is $\frac{0.15}{4} + \frac{0.85 \cdot 0.25}{4} = 0.090625$ (jump + D's spread
+rank). Then B gets $0.85 \cdot \frac{0.25}{2}$ from A, C gets half of A and half of B, and D gets half of B
+and all of C.
+
+| Round | A | B | C | D | Sum |
+|---|---|---|---|---|---|
+| 0 | 0.2500 | 0.2500 | 0.2500 | 0.2500 | 1 |
+| 1 | 0.0906 | 0.1969 | 0.3031 | 0.4094 | 1 |
+| 2 | 0.1245 | 0.1630 | 0.2467 | 0.4658 | 1 |
+| 3 | 0.1365 | 0.1894 | 0.2587 | 0.4154 | 1 |
+| 40 | 0.1284 | 0.1830 | 0.2608 | 0.4278 | 1 |
+
+D, which everything ends up calling, ranks first. A, which nothing points to, ranks last but not at zero,
+thanks to the jump term. The 40-round values match NetworkX's own `pagerank` on this graph to 4 decimals.
+
+## In DoubleA
+
+`analysis.py` does **not** call `nx.pagerank`. It runs its own power iteration on the NetworkX graph:
+
+```python title="services/context-svc/app/code/analysis.py"
+def _pagerank(G: nx.DiGraph, d: float = 0.85, rounds: int = 40) -> dict[str, float]:
+    """Plain power iteration (no scipy needed)."""
+    n = G.number_of_nodes()
+    if not n:
+        return {}
+    rank = dict.fromkeys(G, 1.0 / n)
+    out_w = {u: sum(w for _, _, w in G.out_edges(u, data="weight", default=1.0)) for u in G}
+    for _ in range(rounds):
+        sink = sum(rank[u] for u in G if not out_w[u])
+        new = dict.fromkeys(G, (1 - d) / n + d * sink / n)
+        for u, v, w in G.edges(data="weight", default=1.0):
+            new[v] += d * rank[u] * w / out_w[u]
+        rank = new
+    return rank
+```
+
+- <Status value="built" /> Damping $d = 0.85$, exactly 40 rounds, no tolerance check, uniform start, sinks
+  spread evenly. <Src path="services/context-svc/app/code/analysis.py" line={233} />
+- <Status value="built" /> The graph is directed and holds one repository: files, classes, interfaces,
+  functions and methods. Edges: `contains` (file or class to its definitions), `imports` (file to file),
+  `inherits` (class to base) with weight 1, and `calls` with weight = call count ÷ number of resolved targets.
+  So rank flows from callers to callees and from importers to imported files.
+- <Status value="built" /> The result is stored as `pagerank` (6 decimals) on each node and returned by
+  `code.symbol`. It does not drive search ranking, and "god nodes" are picked by degree, not PageRank.
+  <Src path="services/context-svc/app/features/agent.py" />
+- For comparison, NetworkX's
+  [`pagerank`](https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.link_analysis.pagerank_alg.pagerank.html)
+  defaults to `alpha=0.85`, `max_iter=100` and stops once the change is below `len(G) * tol` with
+  `tol=1e-06`; it also spreads dangling nodes uniformly by default. In NetworkX 3.7 it needs SciPy, which
+  context-svc does not install; that is why the code has its own loop.
+
+<Callout type="warn" title="Spec and code differ">
+  specs/context-svc.md lists PageRank under "Analysis (NetworkX)". Communities, betweenness and cycles do use
+  NetworkX; PageRank is a hand-written power iteration over the NetworkX graph.
+</Callout>
+
+<Cards>
+  <Card title="Communities and modularity" href="/en/docs/math/louvain" description="The other graph measure from the same analysis." />
+  <Card title="Code graph" href="/en/docs/knowledge/code" description="How repositories become this graph." />
+  <Card title="The math behind DoubleA" href="/en/docs/math" description="Map of all math pages." />
+</Cards>

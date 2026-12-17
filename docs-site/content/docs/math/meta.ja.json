@@ -1,0 +1,17 @@
+{
+  "title": "数学",
+  "icon": "Sigma",
+  "pages": [
+    "index",
+    "rrf",
+    "bm25",
+    "cosine",
+    "hnsw",
+    "pagerank",
+    "louvain",
+    "fractional-indexing",
+    "slo",
+    "littles-law",
+    "estimates"
+  ]
+}

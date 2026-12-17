@@ -1,0 +1,198 @@
+---
+title: Integrations and secrets
+description: How a workspace connects its GitHub App and OpenAI key, how secrets are stored, and how services prove who they are.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/settings.py" />
+  <Src path="services/work-svc/app/utils/secrets.py" />
+  <Src path="services/work-svc/app/utils/github.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="services/work-svc/app/utils/openai_models.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="frontend/src/components/custom/org/" />
+  <Src path="specs/github-app.md" />
+</Sources>
+
+This page answers four questions. How does a workspace connect GitHub? How does it connect OpenAI and pick
+models? Where do the secrets live? How do the services trust each other? The short answer: workspace admins
+enter secrets once in **Organization settings**, work-svc keeps them encrypted, and every other service only
+ever gets short-lived tokens or the result of a check.
+
+## Organization settings
+
+The sidebar entry **Organization** is for workspace admins (Cedar `settings.manage`, R58). It holds the GitHub App
+card, the OpenAI card and the repository list (components in <Src path="frontend/src/components/custom/org/" />).
+
+| Route (prefix `/api/v1/workspaces/{ws_id}`) | Does | Agentic only |
+|---|---|---|
+| `GET /settings` | State of each secret: `set`, a hint, `updated_at`; GitHub app id and installation id; the OpenAI block | no |
+| `PUT /settings/github-app` | Save App ID, optional Installation ID, private key | no |
+| `PUT /settings/openai` | Save base URL + key, only if listing models works | yes |
+| `POST /settings/openai/refresh` | List the models again | yes |
+| `PUT /settings/openai/models` | Enabled models, their efforts, the default model | yes |
+| `DELETE /settings/{kind}` | Remove `github_app` or `openai_api_key` | no |
+
+Every save writes an activity row (who changed which setting) **without** the secret. No route ever returns a key.
+
+## SECRETS_KEY: encryption at rest
+
+<Status value="built" />
+
+- Secrets go into table `workspace_secrets`, one row per workspace and kind, as Fernet ciphertext.
+- The Fernet key is `SECRETS_KEY` from the root `.env`. `make env` does not create it; `.env.example` shows the
+  command that does.
+- Missing key → saving returns `503 "SECRETS_KEY is not set: workspace secrets cannot be stored"`.
+- Changed key → old rows cannot be opened ("secret cannot be decrypted (SECRETS_KEY changed?)").
+- Hints show the first 3 and last 4 characters of a key (or just `set` for a short one), and `app <id>` for the
+  GitHub App.
+- Later: Azure Key Vault instead of an env value. <Status value="planned" />
+
+## GitHub App per workspace
+
+<Status value="built">no real App run yet</Status>
+
+<Steps>
+<Step>
+
+### Save the App
+
+An admin enters the App ID (digits), the private key (PEM) and, optionally, the Installation ID. work-svc
+loads the PEM to prove it is a private key (else `422 "private_key is not a PEM private key"`), seals it and
+stores it. Nothing is sent to GitHub at save time.
+
+</Step>
+<Step>
+
+### Mint a token per job
+
+Other services never see the key. They call work-svc RPC `secrets.github_token(workspace_id, full_name, access)`.
+work-svc signs an app JWT (RS256, valid for 9 minutes), finds the installation, and asks GitHub for an installation token
+for **that one repository**:
+
+| `access` | Permissions | Used by |
+|---|---|---|
+| `read` | `contents: read`, `metadata: read` | context-svc snapshots |
+| `write` | `contents: write`, `pull_requests: write`, `metadata: read` | oce-svc code runs (branch + pull request) |
+
+Tokens are cached in work-svc memory until 5 minutes before they expire. Errors: `-32010` (no App configured),
+`-32011` (GitHub answered with an error).
+
+</Step>
+<Step>
+
+### Code runs ask with their run token
+
+oce-svc does not call `secrets.github_token` directly for code. It calls `secrets.run_credentials(run_token,
+repository_id)`. work-svc checks that the repository is in the run's workspace, that it belongs to the team of the
+run's project, and that Cedar allows `tool.fs_write` on that project. Then it returns a `write` token.
+oce-svc clones, commits, pushes and opens the pull request **on the host**. The token never enters the sandbox.
+
+</Step>
+</Steps>
+
+```mermaid
+sequenceDiagram
+  participant C as context-svc
+  participant W as work-svc
+  participant DB as Postgres
+  participant G as GitHub API
+  C->>W: secrets.github_token(ws, owner/name, read)
+  W->>DB: workspace_secrets row github_app
+  DB-->>W: ciphertext
+  W->>W: Fernet open, sign app JWT RS256
+  alt installation id unknown
+    W->>G: GET /repos/owner/name/installation
+    G-->>W: installation id
+  end
+  W->>G: POST /app/installations/ID/access_tokens (one repo, read)
+  G-->>W: token + expires_at
+  W-->>C: token, expires_at
+  C->>G: download snapshot with the token
+```
+
+**Installation id, in order:** the `repositories` row for that repo, then the saved (or env) value, then
+`GET /repos/{full_name}/installation`.
+
+**Dev fallback:** when a workspace has no saved App, work-svc reads `GITHUB_APP_ID`,
+`GITHUB_APP_PRIVATE_KEY_PATH` (a PEM file outside git) and `GITHUB_APP_INSTALLATION_ID` from `.env`.
+`GITHUB_API_URL` points at another API (for example a fake GitHub in tests).
+
+<Callout type="info" title="R76 changes this (in progress)">
+R76 makes all three fields required, checks the connection with GitHub on save (without refusing the save when
+GitHub is unreachable), and moves "connect a repository" into a project settings dialog. context-svc already links
+a repository to its projects (edge `RepositoryOfProject`). The work-svc and frontend parts are not in the code yet;
+the plan is `aidlc-docs/construction/plans/u4-github-repos.md`.
+</Callout>
+
+## OpenAI: key, models and the model router
+
+<Status value="built">tested with a fake key only</Status>
+
+1. **Save.** `PUT /settings/openai` takes `base_url` (default `https://api.openai.com/v1`) and `api_key`. The URL
+   must be `https`, or `http` for localhost only. work-svc calls `GET {base_url}/models` with the key. If that
+   fails, the answer is `422 "OpenAI check failed: …"` and **nothing is saved**.
+2. **Choose models.** The page lists models from the last 90 days. The admin enables models, picks the reasoning
+   efforts each may use (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) and a default model.
+   Models differ: `gpt-6-luna` has no `minimal`. On save, work-svc sends one tiny request per new
+   model + effort; an effort the model refuses gives `422 "<model> does not take the effort '<effort>'. It
+   takes: …"` and **nothing is saved**. An outage or a server without `/responses` never blocks the save.
+3. **Refresh.** `POST /settings/openai/refresh` lists again; enabled models that disappeared are dropped.
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant W as work-svc
+  participant CE as Cedar
+  participant OA as OpenAI API
+  participant DB as Postgres
+  B->>W: PUT /settings/openai (base_url, api_key)
+  W->>W: NON_AGENTIC check (403 when TRUE)
+  W->>CE: settings.manage on the workspace
+  CE-->>W: allow
+  W->>OA: GET base_url/models (Bearer key)
+  alt key rejected or unreachable
+    OA-->>W: 401 or error
+    W-->>B: 422 OpenAI check failed
+  else models listed
+    OA-->>W: model list
+    W->>W: Fernet seal (SECRETS_KEY)
+    W->>DB: upsert workspace_secrets + activity row
+    W-->>B: 200 settings with hint only
+  end
+```
+
+**The model router (R59)** lives in oce-svc, <Src path="services/oce-svc/app/utils/models.py" />:
+
+- It reads `secrets.openai_key(workspace_id)` from work-svc and caches it 60 s.
+- With no workspace key it falls back to `OPENAI_API_KEY`, `OPENAI_BASE_URL` and `OPENAI_MODELS` in `.env`.
+  With neither, the run is refused: `-32012 "OpenAI is not configured…"`.
+- A requested model is used only if it is enabled; otherwise the default model. The effort must be one the
+  model allows; otherwise its default effort.
+- After an OpenAI settings change, work-svc calls `models.sync`. It bumps the settings generation in Redis
+  (`oce:settings-gen:<ws>`), so every oce-svc process reads the settings again, and pushes the key and enabled
+  models to OpenClaw Enterprise (one Credential Source per workspace, and the Configuration of every agent's own
+  Agent, R90; the sync deploys nothing by itself).
+- For Codex, the key goes in through `account/login/start` and the effort through `turn/start`.
+- Chat and plan runs go to OpenClaw Enterprise (R88), on the Agent for their model and effort. A deploy without
+  OpenAI credits fails at OCE's startup check, and the run says the account has no credits left.
+
+context-svc uses the same workspace key for embeddings, through the same RPC.
+
+## SERVICE_RPC_TOKEN: services trusting each other
+
+<Status value="built" />
+
+- Empty (local dev default): `/rpc` has no service check. The fence is that the ingress never routes `/rpc`.
+- Set: every `POST /rpc` must carry `x-service-token` with the same value, else
+  `-32003 "service token required"`. oce-svc's run event stream checks it too.
+- The shared `JsonRpcClient` sends the header on its own, so all services must get the same value. Locally they
+  all read the root `.env`.
+
+<Cards>
+  <Card title="Feature flags" href="/en/docs/config/flags" description="OpenAI settings exist only with NON_AGENTIC=FALSE." />
+  <Card title="Repository knowledge" href="/en/docs/knowledge/code" description="What context-svc does with a snapshot." />
+  <Card title="Agent runs" href="/en/docs/agents/runs" description="Run tokens, the sandbox, pull requests." />
+  <Card title="Run it locally" href="/en/docs/config" description="Where .env comes from." />
+</Cards>

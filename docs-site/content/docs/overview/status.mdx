@@ -1,0 +1,128 @@
+---
+title: What is built
+description: An honest map of what is built, in progress and planned across DoubleA, by unit and by requirement.
+status: mixed
+---
+
+<Sources>
+  <Src path="aidlc-docs/aidlc-state.md" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+  <Src path="aidlc-docs/construction/plans/" />
+  <Src path="Makefile" />
+  <Src path="services/work-svc/tests/" />
+  <Src path="services/context-svc/tests/" />
+  <Src path="services/oce-svc/tests/" />
+</Sources>
+
+This page answers "how far along is DoubleA?". It lists every unit of work (U1–U6 and deploy), then the
+requirements by number, then the things nobody has run end to end yet. Labels follow one rule: **Built** means
+the code is there and wired, **In progress** means part of it is in the code, **Planned** means it lives only in
+specs, requirements or plans.
+
+<StatusLegend />
+
+<Callout type="warn" title="spec.md is behind">
+The "Phases" list in `spec.md` still shows the frontend as in progress and context-svc and oce-svc as future
+phases. `aidlc-docs/aidlc-state.md` is the current source: U1–U5 are built and U6 has started.
+</Callout>
+
+## Units of work
+
+| Unit | What | Status | Open points |
+|---|---|---|---|
+| U1 | Infra in Docker Compose | <Status value="built" /> | k8s parked |
+| U2 | work-svc + auth: token middleware, Cedar PARC, agents as users | <Status value="built" /> | Refresh tokens (R64) not built |
+| U3 | Frontend + tables: all pages, role picker, console, optimistic + realtime | <Status value="built" /> | Run UI (live view, controls, approvals, proposals) built; signed-in click-through with a real run open |
+| U4 | context-svc: ontology, sync, code graph + analysis, search, agent context, Organization settings | <Status value="built" /> | No real GitHub App run, no real embeddings run |
+| U4 add-on | GitHub repositories per project (R76) | <Status value="in-progress" /> | context-svc side built; work-svc and frontend open |
+| U5 | oce-svc: Codex sandbox, scheduler, run streams, tool bridge, model router | <Status value="built" /> | End to end not run; chat and plan runs on OpenClaw Enterprise not run live yet (R88, R90); work-svc run routes are unit-tested with oce-svc faked |
+| U6 | RAG, similar work, context impact, plan reviews (R68–R75) | <Status value="in-progress" /> | Step 1 (RAG) done, steps 2–6 open |
+| Ops | Deploy: k8s manifests, F5 ingress, Terraform on Azure | <Status value="planned" /> | Parked |
+
+```mermaid
+flowchart LR
+  U1["U1 infra<br/>built"] --> U2["U2 work-svc + auth<br/>built"]
+  U2 --> U3["U3 frontend<br/>built"]
+  U2 --> U4["U4 context-svc<br/>built"]
+  U2 --> U5["U5 oce-svc<br/>built, E2E open"]
+  U4 --> U6["U6 RAG + impact<br/>in progress"]
+  U5 --> U6
+  U3 --> OPS["Deploy<br/>planned"]
+  U6 --> OPS
+```
+
+## Requirements
+
+Numbers are from <Src path="aidlc-docs/inception/requirements.md" />.
+
+| Req | Topic | Status | Evidence or gap |
+|---|---|---|---|
+| R1–R6 | Code rules: file sizes, lazy imports, Black/Ruff, Prettier/oxlint | <Status value="built" /> | `make lint`, `make lines` |
+| R7–R8 | Local dev, `frontend/` folder | <Status value="built" /> | Docker Compose infra, services on the host |
+| R9–R12 | Token middleware, Cedar, roles, role picker | <Status value="built" /> | `app/middleware/`, `policies/` |
+| R13 | Artifacts never public | <Status value="built" /> | Cedar `artifact.read` by visibility |
+| R14 | Linear-like tables | <Status value="built" /> | 24 tables in schema `work` |
+| R15–R18 | shadcn layers, TanStack + IndexedDB, tab title, SSE/WS | <Status value="built" /> | U3 |
+| R19–R21 | Per-service manifests, k8s local/azure, Terraform | <Status value="planned" /> | [AKS](/en/docs/config/aks) |
+| R22–R24 | Cedar decides, agents are users, agent rules from Cedar | <Status value="built" /> | `authz.rules`, run tokens |
+| R25–R30 | Typed ontology, Neo4j indexes, async sync, repo knowledge, agent context, search | <Status value="built" /> | Stored queries and `graph.write` are planned |
+| R31–R39 | Agent runtime, orchestrator, tool bridge, GitHub App, runs, prompts, oce data, `NON_AGENTIC` | <Status value="built" /> | No end-to-end run; the chat runtime is now R88; R32 has no built-in orchestrator (R89): an admin marks any agent as "May design new agents" (R90) |
+| R40 | OpenClaw pinned to a stable tag | superseded by R88 | OpenClaw removed in R88 step 1 |
+| R41 | Local ingress on one port, same host names as the cloud | <Status value="in-progress" /> | Local ingress built (`infra/local/ingress/`, `make ingress-up`); no console host since R88; F5 planned |
+| R42 | OpenClaw console login for workspace admins | superseded by R88 | Console gate removed in R88 step 1 |
+| R43–R46 | Keys from settings, GitHub App from the UI, chat, team owners create agents | <Status value="built" /> | Agent setup in `components/custom/agents/`: ask box (any agent), agent list, proposal list (R32: fills when an agent marked "May design new agents" proposes one, R90); no real run yet |
+| R47 | Linear-level API | <Status value="built" /> | More than 100 HTTP routes in `app/features/` |
+| R48 | No N+1, DataLoader, Redis caching | <Status value="planned" /> | In work-svc, Redis holds only token ids and pub/sub (context-svc caches embeddings in Redis, R69) |
+| R49 | AKS-scale indexes, keyset pagination | <Status value="planned" /> | Keyset only in `sync.export`; no partial, covering or BRIN indexes |
+| R50 | Transactional outbox | <Status value="planned" /> | `activity_log` + best-effort publish today |
+| R51 | Notifications, observer pattern | <Status value="in-progress" /> | Issue subscribers are notified; no observer registry found |
+| R52 | One fast first request for board and list | <Status value="planned" /> | No board endpoint in work-svc |
+| R53–R55 | Agent runtime (now R88), code sandbox, live run control | <Status value="built" /> | Resumable SSE, stop/pause/resume/message/approve; run drawer in `components/custom/runs/` |
+| R56 | Graphify-style code analysis | <Status value="built" /> | Louvain, PageRank, cycles, bridges |
+| R57 | Agents propose issues from code knowledge | <Status value="in-progress" /> | `context.propose` exists; not wired as an agent tool |
+| R58–R59 | Organization settings, OpenAI models + model router | <Status value="built" /> | Router tested with a fake key only |
+| R60 | Sign in / sign up screen, Entra ID | <Status value="in-progress" /> | Entra sign-in code + tests; no email-only sign-up route |
+| R61–R63 | Login chrome, EN + JA UI, zustand + zod | <Status value="in-progress" /> | Not checked route by route here |
+| R64 | Refresh token in an HttpOnly cookie | <Status value="planned" /> | `TokenOut` has no refresh token |
+| R65 | WebSocket first, SSE fallback | <Status value="in-progress" /> | Client transport exists; production nginx not built |
+| R66 | Production frontend build + nginx | <Status value="in-progress" /> | `frontend/Dockerfile` + a minimal `nginx.conf` (no compression or security headers) |
+| R67 | This docs site | <Status value="in-progress" /> | Pages being written |
+| R68–R69 | RAG on 1536-d embeddings, Redis embedding cache | <Status value="in-progress" /> | Step 1 done (task vectors, HNSW, Redis embedding + query cache, rerank); tested with a fake provider |
+| R70 | Similar issues and tasks | <Status value="planned" /> | U6 step 2 |
+| R71–R75 | Impact engine, Review plan, Extended Plan, agent memory | <Status value="planned" /> | U6 steps 3–6 |
+| R76 | GitHub repositories per project | <Status value="in-progress" /> | context-svc: `RepositoryOfProject` edge from `project_ids`; work-svc (`repository.connect`, `project_repositories`) and the project settings dialog not in the code yet |
+| R88 | OpenClaw Enterprise replaces OpenClaw | <Status value="in-progress" /> | Step 1: OpenClaw removed. Step 2: OCE runs locally on k3d. Step 3: oce-svc syncs workspaces into OCE and runs chat and plan there (unit-tested; the live deploy stopped at OCE's model check: no OpenAI credits) |
+| R89 | No built-in agents | <Status value="in-progress" /> | oce-svc and work-svc seed no agent; a route with no `agent_key` picks the first agent that fits or answers 409 (unit-tested). The UI pickers read `GET /agents` and show "No agents yet" when there are none (`components/custom/agents/NoAgents.tsx`); not checked in a browser here |
+| R90 | Every DoubleA agent is its own OpenClaw Enterprise Agent | <Status value="in-progress" /> | One OCE Agent per agent, named by its key, with its own model and effort; made at save, deployed at the first run, at most `OCE_MAX_RUNNING_AGENTS` running; "May design new agents"; the knowledge tools; the status page's OCE section. Unit-tested against a fake OCC. Open: the migration `a90c1e5d7b24` applied, the check in the OCE Console, a real chat turn (no OpenAI credits) |
+
+## Not tested end to end
+
+These parts have code and unit tests, but nobody has run them against the real outside system yet.
+
+1. **A full agent flow.** A person creates agents → one proposes tasks → a code agent opens
+   a pull request on a test repo. Needs `NON_AGENTIC=FALSE`, an OpenAI key with credits, a GitHub App and OpenClaw
+   Enterprise running (`make oce-up`, R88).
+2. **A real GitHub App.** Token minting, context-svc snapshots and the push + pull request path are tested only
+   with fakes.
+3. **Real embeddings.** The vector search leg and the embedder ran against a fake provider in tests.
+4. **The Codex sandbox** with a live model. The app-server client is tested with a fake app-server
+   (`tests/fake_appserver.py`). Chat and plan runs on OpenClaw Enterprise are tested against a fake OCC only (R88).
+5. **work-svc agent run routes** (`/api/v1/agentic/runs…`, `agent_runs.py`): mounted, no tests in `services/work-svc/tests/`.
+6. **The run UI** against a live run: the drawer was checked with a scripted stream, not a real agent.
+
+## Where the tests are
+
+| Service | Tests | What they cover |
+|---|---|---|
+| work-svc | <Src path="services/work-svc/tests/" /> | Cedar policies, run tokens, GitHub tokens, OpenAI models, Entra, uploads |
+| context-svc | <Src path="services/context-svc/tests/" /> | Ontology, mapping, ingest, code, repos, embeddings, RAG; Neo4j scenarios with `make test-graph` |
+| oce-svc | <Src path="services/oce-svc/tests/" /> | `NON_AGENTIC`, tools, MCP, prompts, model router, redaction, app-server client |
+
+`make test` runs the unit tests of all three. `make test-graph` needs `make infra-up` first.
+
+<Cards>
+  <Card title="System map" href="/en/docs/overview" description="What the parts are and how they connect." />
+  <Card title="Feature flags" href="/en/docs/config/flags" description="NON_AGENTIC and what it turns off." />
+  <Card title="Deploy on AKS" href="/en/docs/config/aks" description="What exists in k8s/ and what is planned." />
+  <Card title="Reliability" href="/en/docs/reliability" description="Targets, bottlenecks and how they would be measured." />
+</Cards>

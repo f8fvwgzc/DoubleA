@@ -1,0 +1,14 @@
+{
+  "pages": [
+    "index",
+    "overview",
+    "api",
+    "auth",
+    "data",
+    "config",
+    "agents",
+    "knowledge",
+    "reliability",
+    "math"
+  ]
+}

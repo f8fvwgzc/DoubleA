@@ -1,0 +1,359 @@
+---
+title: Realtime
+description: Live updates from work-svc over SSE or WebSocket, catch-up by sync_id, and the relayed agent run streams.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/schemas/inbox.py" />
+  <Src path="services/work-svc/app/utils/redis.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/oce-svc/app/features/stream.py" />
+  <Src path="frontend/src/lib/realtime/" />
+  <Src path="specs/api.md" />
+</Sources>
+
+A browser keeps one stream open per workspace. Every change in that workspace arrives as a frame. When the
+connection drops, the browser reconnects with the last `sync_id` it saw and gets what it missed. This page shows
+how events are made, the three endpoints, the frames, and the separate stream for agent runs.
+
+## How an event is made
+
+Writes end with `events.commit()`. It does these steps in order:
+
+<Steps>
+<Step>
+
+### Add the activity row
+
+Insert one `activity_log` row (workspace, actor, entity, id, action, changes) and flush. The row's id is the
+**sync_id**. It comes from one `BIGINT` identity column, so it grows across all workspaces.
+
+</Step>
+<Step>
+
+### Commit
+
+`db.commit()`. The entity change and its activity row commit in the same transaction.
+
+</Step>
+<Step>
+
+### Publish
+
+`PUBLISH ws:<workspace_id>` with a `sync` frame that carries the entity's new state in `data`. Then hand the
+same event to the context-svc queue. Then `PUBLISH user:<user_id>` once per queued notification.
+
+</Step>
+</Steps>
+
+Publishing is best effort. A Redis error is logged and swallowed: the client catches up from `activity_log`.
+
+| Redis channel | Frames on it | Who subscribes |
+|---|---|---|
+| `ws:<workspace_id>` | `{"type": "sync", …}` | every open stream of that workspace |
+| `user:<user_id>` | `{"type": "notification", "data": NotificationOut}` | every open stream of that user |
+
+<Callout type="info" title="Not every write makes a frame">
+Views (create, update, delete), the inbox (notifications, favorites) and two admin user routes call
+`db.commit()` directly. They write no `activity_log` row and send no frame. `specs/api.md` says every write
+appends one row.
+</Callout>
+
+## The three endpoints
+
+| Transport | Endpoint | Auth | Cedar |
+|---|---|---|---|
+| SSE | `GET /api/v1/stream?ws=<id>&since=<sync_id>` | `Authorization: Bearer` header | `workspace.read` |
+| WebSocket | `/api/v1/ws` | first frame | `workspace.read` |
+| Catch-up | `GET /api/v1/workspaces/{ws_id}/sync?since=N` | `Authorization: Bearer` header | `workspace.read` |
+
+### SSE
+
+1. The client opens `GET /api/v1/stream?ws=<workspace id>&since=<last sync_id>` with `fetch` streaming, because
+   `EventSource` cannot send the `Authorization` header.
+2. work-svc checks the token (middleware) and Cedar `workspace.read` with a short database session, so the open
+   stream holds no connection.
+3. The answer is `text/event-stream` with `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+4. Each frame is `event: <type>` + `data: <the whole frame as JSON>`. Quiet streams get a `: ping` comment.
+5. There is no `id:` line. Resume with the `since` query, not with `Last-Event-ID`.
+
+```bash
+curl -N "http://127.0.0.1:8100/api/v1/stream?ws=$WS&since=-1" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```text
+event: ready
+data: {"type": "ready", "sync_id": 4205}
+
+: ping
+
+event: sync
+data: {"type": "sync", "sync_id": 4206, "entity": "issue", "id": "0193d4…", "action": "updated", "changes": {"status": "Done"}, "data": {"id": "0193d4…", "identifier": "ENG-12", "status": "Done"}}
+```
+
+The live `data` above is trimmed: the real frame carries the whole `IssueOut`.
+
+### WebSocket
+
+1. The client opens `/api/v1/ws`. work-svc accepts at once.
+2. Within **10 s** the client sends the first frame:
+   `{"type": "auth", "token": "<access JWT>", "ws": "<workspace id>", "since": 4205}`.
+3. work-svc checks the token like the middleware does, then Cedar `workspace.read`. `since` defaults to 0.
+4. On timeout, a bad token, a denied workspace or a bad UUID it closes with code **4401** and the reason
+   (at most 120 characters).
+5. Then it sends the same frames as SSE, as JSON text. A quiet socket gets `{"type": "ping"}`.
+
+work-svc never reads frames after the first one.
+
+<Callout type="info" title="Spec and code differ: the public list">
+`specs/auth.md` lists `/api/v1/ws` as a public path. It is not in `PUBLIC` in `token.py`. It passes the
+middleware because the middleware skips every non-HTTP scope, and every WebSocket is one.
+</Callout>
+
+### Catch-up endpoint
+
+`GET /api/v1/workspaces/{ws_id}/sync?since=N` returns one `SyncPage`:
+
+```json
+{
+  "events": [
+    {"type": "sync", "sync_id": 4206, "entity": "issue", "id": "0193d4…", "action": "updated",
+     "changes": {"status": "Done"}, "data": null}
+  ],
+  "last_sync_id": 4206,
+  "reset": false
+}
+```
+
+## Catch-up rules
+
+The streams and the catch-up endpoint share one function, `catch_up()`.
+
+| `since` | What comes back |
+|---|---|
+| less than 0 | "From now". No events. `last_sync_id` = the newest id of the workspace (0 if none). |
+| 0 or more | Rows of this workspace with `id > since`, in order, at most 1000 (`MAX_GAP`). |
+| 0 or more, and more than 1000 rows | No events. `reset: true`. `last_sync_id` = the newest id of the workspace. |
+
+- `since` defaults to **0**, which means the whole history. A workspace with more than 1000 events then gets a
+  reset at once. A new client should send `-1`; the frontend does when it has nothing stored.
+- `sync_id` is global, so the ids of one workspace have gaps. Gaps are normal.
+
+<Callout type="warn" title="Spec and code differ: catch-up frames have no data">
+`specs/api.md` says the client applies `data` straight into its cache. Only **live** frames carry `data`.
+Frames replayed from `activity_log` (stream catch-up and the `/sync` endpoint) have `changes` and
+`"data": null`. The frontend falls back to refetching for those (`apply.ts`).
+</Callout>
+
+## The frame sequence
+
+On SSE and WebSocket, `frames()` does this:
+
+1. Subscribe to `ws:<workspace_id>` and `user:<user_id>` **first**, so nothing is lost while catching up.
+2. Read the catch-up page. If it says reset, send `reset`.
+3. Send each missed event (`data: null`).
+4. Send `ready` with the last `sync_id`. The client now shows "Live" and stores that id.
+5. Send live frames from Redis. A `sync` frame with `sync_id` at or below the last one sent is dropped
+   (it was already in the catch-up). `notification` frames always pass.
+6. After **15 s** with no frame, send a ping (`: ping` on SSE, `{"type": "ping"}` on WebSocket).
+
+```mermaid
+sequenceDiagram
+  participant C as Browser
+  participant W as work-svc
+  participant R as Redis
+  participant P as Postgres
+  C->>W: GET /api/v1/stream?ws=W1&since=4200 (Bearer)
+  W->>P: Cedar workspace.read (short session)
+  W->>R: SUBSCRIBE ws:W1 and user:U1
+  W->>P: activity_log rows after 4200 (at most 1001)
+  alt more than 1000 rows
+    W-->>C: reset (sync_id = newest)
+  else
+    W-->>C: sync frames, data null
+  end
+  W-->>C: ready (sync_id = 4205)
+  R-->>W: live sync 4206
+  W-->>C: sync 4206 with data
+  Note over C,W: 15 s quiet, ping
+  C--xW: connection drops
+  Note over C: stores last sync_id 4206
+  C->>W: GET /api/v1/stream?ws=W1&since=4206
+  W-->>C: missed frames, then ready, then live
+```
+
+### Example frames
+
+<Tabs items={['sync (live)', 'sync (catch-up)', 'notification', 'ready', 'reset', 'ping (WS)']}>
+<Tab value="sync (live)">
+
+```json
+{
+  "type": "sync",
+  "sync_id": 4207,
+  "entity": "comment",
+  "id": "0193f6…",
+  "action": "created",
+  "changes": {},
+  "data": {
+    "id": "0193f6…",
+    "issue_id": "0193d4…",
+    "parent_id": null,
+    "author_id": "0193a1…",
+    "body": "Root cause: the callback URL drops the next= param.",
+    "created_at": "2026-12-16T14:30:02.498000Z"
+  }
+}
+```
+
+</Tab>
+<Tab value="sync (catch-up)">
+
+```json
+{
+  "type": "sync",
+  "sync_id": 4207,
+  "entity": "comment",
+  "id": "0193f6…",
+  "action": "created",
+  "changes": {},
+  "data": null
+}
+```
+
+</Tab>
+<Tab value="notification">
+
+```json
+{
+  "type": "notification",
+  "data": {
+    "id": "0193ac…",
+    "workspace_id": "0193b2…",
+    "type": "assigned",
+    "actor_user_id": "0193a9…",
+    "issue_id": "0193d4…",
+    "project_id": "0193c3…",
+    "title": "ENG-12 assigned to you",
+    "body": null,
+    "read_at": null,
+    "created_at": "2026-12-16T14:31:10.120000Z"
+  }
+}
+```
+
+</Tab>
+<Tab value="ready">
+
+```json
+{"type": "ready", "sync_id": 4205}
+```
+
+</Tab>
+<Tab value="reset">
+
+```json
+{"type": "reset", "sync_id": 6342}
+```
+
+</Tab>
+<Tab value="ping (WS)">
+
+```json
+{"type": "ping"}
+```
+
+</Tab>
+</Tabs>
+
+On `reset` the frontend invalidates every query of the workspace (so it refetches), then continues from the
+new `sync_id`.
+A `ready` with the same id always follows a `reset`.
+
+### What to know
+
+<Callout type="warn" title="Frames are not filtered per event">
+Any stream that passed `workspace.read` gets every frame of `ws:<workspace_id>`, with its `data`. That includes
+`artifact` frames with `ArtifactOut`, also for guests. `specs/auth.md` (R13) says guests never see artifacts.
+</Callout>
+
+<Callout type="warn" title="Out-of-order commits can hide a live frame">
+The sync_id is assigned at flush, before commit. Two writes can commit in the other order: id 11 is published
+before id 10. The stream then drops 10 (it is not above the last id sent), and a reconnect with `since=11`
+skips it too. The client sees it again only after a refetch or a reset.
+</Callout>
+
+- Notification frames follow the **user**, not the workspace. A stream for workspace A also carries the user's
+  notifications from other workspaces. Each one has its `workspace_id`.
+- The frontend keeps one connection per workspace (SSE by default, WebSocket if chosen in Settings). It reconnects
+  with backoff from 1 s up to 30 s, and stores the last `sync_id` in `localStorage`.
+
+## Agent run streams
+
+Agent runs have their own resumable stream. oce-svc produces it; work-svc relays it after its own checks.
+It is off when `NON_AGENTIC=TRUE`.
+
+| Stream | Endpoint | Status |
+|---|---|---|
+| Run events (relay) | `GET /api/v1/agentic/runs/{run_id}/stream?since=<seq>` | <Status value="built" /> |
+| Run events (source, service only) | oce-svc `GET /v1/runs/{run_id}/events?since=<seq>` | <Status value="built" /> |
+| Chat sidebar | `POST /api/v1/agentic/chat` → SSE `started`, `delta`, `approval`, `done`, `error`. Chat runs run on OpenClaw Enterprise (R88); a failure (for example no OpenAI credits) ends with `error` | <Status value="built" /> |
+
+<Steps>
+<Step>
+
+### work-svc checks
+
+`agentic_enabled` (403 when `NON_AGENTIC=TRUE`), Cedar `agent.use` in the workspace, the run must be in the
+caller's workspace (else 404), and `issue.read` when the run is on an issue.
+
+</Step>
+<Step>
+
+### work-svc relays
+
+It opens oce-svc's stream with `Last-Event-ID` set to the client's `Last-Event-ID` header, else `since`, else
+`0`. It sends `x-service-token` when set, and passes the bytes through unchanged.
+
+</Step>
+<Step>
+
+### oce-svc streams
+
+First `retry: 2000`. Then each event as `id: <seq>`, `event: <type>`, `data: <json>`, from after the given
+`seq`, then live. A `: ping` comment every 15 s. The stream ends after `run.finished`.
+
+</Step>
+<Step>
+
+### Errors and resume
+
+If oce-svc answers non-200, the relay sends `event: error` with `"oce-svc answered <code>"`. If oce-svc is
+unreachable: `event: error` with `"oce-svc unreachable; reconnect to resume"`. Reconnect with the last `id:`
+seen. oce-svc replays from Redis (or Postgres once Redis expired, without the live-only `delta` events).
+
+</Step>
+</Steps>
+
+Run statuses: `queued → running ⇄ waiting (approval) ⇄ paused → succeeded | failed | canceled`. Event types
+(`run.started`, `delta`, `tool.call`, `approval.needed`, `run.finished`, …): [Agent runs](/en/docs/agents/runs).
+
+| | Workspace stream | Run stream |
+|---|---|---|
+| Cursor | `sync_id` (activity_log id) | `seq` (per run) |
+| Resume with | `since` query | `Last-Event-ID` header or `since` query |
+| `id:` lines | no | yes |
+| Replay limit | 1000 events, then `reset` | the whole run |
+| Ping | 15 s | 15 s |
+
+<Cards>
+  <Card title="Three doors" href="/en/docs/api" description="REST, JSON-RPC and realtime side by side." />
+  <Card title="work-svc JSON-RPC" href="/en/docs/api/rpc-work" description="sync.events: the same activity_log, for context-svc." />
+  <Card title="Agent runs" href="/en/docs/agents/runs" description="Run lifecycle and event types." />
+  <Card title="Live control" href="/en/docs/agents/live-control" description="Stop, pause, messages and approvals." />
+  <Card title="Redis" href="/en/docs/data/redis" description="Channels and keys work-svc keeps in Redis." />
+</Cards>

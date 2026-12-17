@@ -1,0 +1,12 @@
+{
+  "title": "Knowledge",
+  "icon": "Waypoints",
+  "pages": [
+    "index",
+    "sync",
+    "code",
+    "search",
+    "vectors",
+    "context-packs"
+  ]
+}

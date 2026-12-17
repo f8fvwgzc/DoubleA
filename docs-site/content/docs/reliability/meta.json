@@ -1,0 +1,10 @@
+{
+  "title": "Reliability",
+  "icon": "Activity",
+  "pages": [
+    "index",
+    "bottlenecks",
+    "resilience",
+    "capacity"
+  ]
+}

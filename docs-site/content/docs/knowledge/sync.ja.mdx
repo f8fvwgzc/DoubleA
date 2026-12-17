@@ -1,0 +1,184 @@
+---
+title: work-svc からの同期
+description: Postgres でコミットされた変更が Neo4j の型付きノードとエッジになるまでの流れと、取りこぼしたイベントをどう追いつくかを説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="services/context-svc/app/graph/ingest.py" />
+  <Src path="services/context-svc/app/graph/mapping.py" />
+  <Src path="services/context-svc/app/graph/writer.py" />
+  <Src path="services/context-svc/app/graph/refs.py" />
+</Sources>
+
+このページでは、1 つの変更（たとえば「Ada が ENG-12 を In Progress に移す」）を、Postgres のコミットからグラフまで追います。
+context-svc が停止していてイベントを取りこぼした場合に何が起きるかも説明します。
+
+## 1 つのイベントの経路
+
+<Steps>
+<Step>
+### work-svc がコミットし、イベントに番号を振る
+
+`events.commit` は、変更と同じトランザクションで `activity_log` 行を追加してコミットします。
+この行の id がイベントの `sync_id` です。work-svc は、コミットが完了してから Redis に publish し、イベントを `context_sync.push` に渡します。
+</Step>
+<Step>
+### イベントをエンベロープで包む
+
+```json
+{"sync_id": 1042, "ws": "ws-1", "actor": "u-2", "at": "2026-12-16T10:00:00+00:00",
+ "entity": "issue", "id": "iss-1", "action": "updated",
+ "changes": {"status": "InProgress"},
+ "data": {"id": "iss-1", "team_id": "team-1", "identifier": "ENG-12", "title": "Fix login", "status": "InProgress"}}
+```
+
+一括で書き込まれ、自分の activity 行を持たない行は、`action: "upsert"`、`sync_id: 0` として送られます。
+</Step>
+<Step>
+### バックグラウンドワーカーがまとめて送る
+
+リクエストは context-svc を待ちません。ワーカーが `graph.ingest` をバッチで送ります。
+
+| 設定 | 値 |
+|---|---|
+| バッチサイズ | 最大 200 イベント |
+| バッチウィンドウ | 最初のイベントから 0.2 秒 |
+| キュー上限 | 10,000 イベント。満杯になると最も古いものを捨てる |
+| 試行回数 | 3 回。失敗ごとに 0.5 秒、1 秒、2 秒待つ |
+| 3 回目の失敗後 | 警告をログに出し、バッチを捨てる |
+| オン／オフ | `CONTEXT_SYNC`（デフォルトはオン） |
+
+捨てても問題ありません。context-svc が取りこぼしたイベントを自分で取りに行くからです（後述のキャッチアップ）。
+</Step>
+<Step>
+### context-svc が欠番をチェックする
+
+`graph.ingest` は、ウォーターマーク `last` と、新しいイベントの最初の `sync_id` を読みます。その間に欠けているイベントがあれば、
+何も適用せずに `{events: 0, deferred: n, gap: [a, b]}` を返し、キャッチアップを開始します。
+</Step>
+<Step>
+### context-svc がバッチを適用する
+
+1 つのロックの下で処理します（イベント、キャッチアップ、リビルドが混ざることはありません）。
+1. `sync_id ≤ last` のイベントと重複を捨てる（結果の `skipped`）
+2. 各イベントを型付きオペレーションに変換し、テキスト参照のジョブを集める
+3. 書き込む Issue、Task、Comment、Chunk ノードに、埋め込み処理用の `emb_dirty` を付ける
+4. これらすべてを **1 つの** Neo4j トランザクションで書き込む
+5. リポジトリのジョブを開始する。`created` のリポジトリ、または `changes.sync_requested` を持つリポジトリはインデックスを開始する（拒否されたイベントは何も開始しない）
+6. エンベッダーを起こし、アップロードイベントならドキュメントワーカーを起こし、ウォーターマークを進める
+
+不正なイベントは `sync_id` とともに `errors` で報告されます。バッチの残りはそのまま適用されます。
+</Step>
+</Steps>
+
+## シーケンス
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as work-svc
+  participant PG as Postgres
+  participant Q as sync worker
+  participant C as context-svc
+  participant N as Neo4j
+  W->>PG: change + activity_log row, commit
+  W->>Q: push(envelope)
+  Q->>C: graph.ingest(up to 200 events)
+  C->>N: read DxSync.last
+  alt a gap before this batch
+    C-->>Q: deferred, gap
+    C->>W: sync.events(since = last)
+    W-->>C: missing events, in order
+  end
+  C->>N: one transaction - nodes, edges, activity, refs
+  C->>N: DxSync.last = highest sync_id
+  C-->>Q: events, skipped, ops, errors
+```
+
+## イベントから型付きオペレーションへ
+
+`mapping.py` はオントロジーの注釈を一度だけ読み、プランテーブルを作ります。各イベントはオペレーションに変換されます。
+
+| オペレーション | 条件 | Cypher での効果 |
+|---|---|---|
+| `Node` | エンティティ（または `issue.labels[]` のようなネストされた項目）が `data` にある | ノードを MERGE し、型付きプロパティを設定 |
+| `Via` | `@via` / `@via_dst` のパスが `data` にある | このソースの同じ型のエッジを置き換える。`null` なら削除 |
+| `Link` / `Unlink` | `@link` イベント（チームメンバー、Issue 間のリレーション） | リンクごとに 1 つの `link_id` を持つエッジ |
+| `UnlinkId` | 端点が不明な、削除済みのリンクイベント | `link_id` でエッジを削除 |
+| `Append` | `@activity` エッジ | `sync_id` をキーに `MERGE` するので、再生しても何も増えない |
+| `Next` | 番号付きのすべてのイベント | エンティティのアクティビティを `NEXT_ACTIVITY` でつなぐ |
+| `Delete` | `action: "deleted"` | ノードを削除 |
+
+ライターはオペレーションを次のフェーズ順で実行します：Node、Via、Unlink、UnlinkId、Link、Append、Next、Delete。
+フェーズと型ごとに `UNWIND` 文を 1 つ送ります。ラベルとリレーションシップ型はオントロジーからしか取りません。
+まだ存在しないノードへのエッジは `stub` ノードを作ります。そのノード自身のイベントが届くと、このフラグは外れます。
+
+upsert 以外の番号付きイベントは、すべて `Activity` ノード（`act:<sync_id>`）にもなります。このノードはアクション、
+変更されたフィールド、そしてアクター、ワークスペース、エンティティへのエッジを持ちます。
+更新の場合は、書き込み前に変更された各フィールドの旧値を Neo4j から読みます。これによりアクティビティのエッジが `from` と `to` を持ちます。
+
+## テキスト参照
+
+Issue と Task のタイトルと説明、Comment の本文、Artifact のタイトルは、書き込みのたびにスキャンされます。
+使われるパターンは次のとおりです（原文のまま）。
+
+```python title="services/context-svc/app/graph/refs.py"
+ISSUE = re.compile(r"\b([A-Z][A-Z0-9]{0,9}-\d+)\b")
+MENTION = re.compile(r"(?<![\w.])@([A-Za-z][\w.-]{1,40})")
+PATH = re.compile(
+    r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|mjs|go|rs|java|kt|md|ya?ml|toml|json|sql|sh"
+    r"|cedar|cedarschema|pg|css|html|proto))\b"
+)
+SYMBOL = re.compile(r"`([A-Za-z_][\w.]{1,80})(?:\(\))?`|\b([A-Za-z_]\w{2,80})\(\)")
+SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
+```
+
+| 見つかったもの | 照合先（同じワークスペース内のみ） |
+|---|---|
+| `ENG-12` のような Issue キー | `Issue.identifier`（その Issue 自身は除く） |
+| `@name` | ワークスペースメンバーの `agent_key`、またはスペースを除いた名前（大文字小文字を区別しない） |
+| ファイルパス | それと等しい、または `/` ＋それで終わる `File.path`。1 つのパスにつき最大 3 ファイル |
+| `` `name` `` または `name()` | `Symbol.name`（ドット区切りの最後の部分。パスは除外） |
+| 7〜40 文字の 16 進数（すべて数字のものは除く） | それで始まる `Commit.sha` |
+| 任意のテキスト | 名前（3 文字以上）がテキスト中に現れるプロジェクト |
+
+どの組み合わせが存在するかは、オントロジーの `@derived(refs)` エッジで決まります。全部で 15 本です。プロジェクトとコミットへのリンクはコメントからのみ作られます。
+書き込みのたびに、ソースの古い参照エッジをすべて削除して探し直します。そのため、編集されたコメントからは、もう含まれていないリンクが消えます。
+
+## ウォーターマーク
+
+同期位置は 1 つのノードで表されます：`(:DxSync {id: 'work-svc', last})`。
+この値は増える方向にしか動きません。欠番のあるバッチは決して適用されないので、`sync_id ≤ last` のイベントはすべて適用済みです。
+リトライされた push や再生されたイベントはスキップされます。スナップショット行（`sync_id 0`）は常に適用されます。
+
+## sync.events によるキャッチアップ
+
+キャッチアップは work-svc に `sync.events {since: last, limit: 500}` を問い合わせてページを適用し、ページが上限に満たなくなるまで繰り返します。
+work-svc は `limit` を 1000 で打ち切ります。キャッチアップは起動時、30 秒ごと、そして欠番を検出した直後に実行されます。
+
+<Callout type="info" title="キャッチアップが送るのは当時の行ではなく現在の行">
+`sync.events` は、イベント発生時点ではなく、現在の Postgres の行から `data` を組み立てます。
+アクティビティ履歴（`changes`）は正確ですが、ノードのプロパティは最新の状態になります。
+</Callout>
+
+## sync.export によるリビルド
+
+`graph.rebuild`（同時に 1 つだけ）は `sync.head` を読み、次の順序で各 kind について `sync.export {kind, after, limit: 500}` をページングします：
+workspace、member、team、team_member、project、project_member、milestone、cycle、label、
+issue、relation、task、comment、view、attachment、artifact、repository。
+work-svc は UUID の id でページングします。すべての行は `upsert` です。最後にウォーターマークを head に設定し、キャッチアップを実行します。
+
+<Callout type="warn" title="仕様の文言について">
+`specs/context-svc.md` には「`@card(..1)` edges replaced」とあります。実際の置き換えは、`@card` の有無にかかわらず、すべての `@via` エッジに対して `Via` オペレーションが行います
+（たとえば `HasLabel`）。[ナレッジグラフ](/ja/docs/knowledge)を参照してください。
+</Callout>
+
+<Cards>
+  <Card title="コードのインデックス" href="/ja/docs/knowledge/code" description="リポジトリのイベントが何を開始するか。" />
+  <Card title="Outbox" href="/ja/docs/data/outbox" description="永続的なイベントストリームが push を置き換える場所。" />
+  <Card title="context-svc RPC" href="/ja/docs/api/rpc-context" description="graph.ingest、graph.rebuild、graph.status。" />
+</Cards>

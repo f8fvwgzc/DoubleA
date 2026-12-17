@@ -1,0 +1,151 @@
+---
+title: Auth and Cedar
+description: How work-svc checks the token on every request, builds the Principal, and lets Cedar make every allow/deny decision.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/middleware/principal.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/middleware/cedar.py" />
+  <Src path="services/work-svc/policies/" />
+  <Src path="specs/auth.md" />
+</Sources>
+
+This page answers one question: what happens between an HTTP request reaching work-svc and a route running?
+Two layers do the work. The **token middleware** finds out who is calling. **Cedar** decides what the caller may do.
+
+## The two layers
+
+| Layer | File | Answers | Fails with |
+|---|---|---|---|
+| Token middleware | `app/middleware/token.py` | Who is calling? Is the token still good? | 401 |
+| Cedar (PARC) | `app/middleware/authz.py`, `cedar.py`, `policies/` | May this caller do this action on this resource? | 403 |
+
+Python never holds a rule. `authz.py` only turns database rows into Cedar entities and asks the engine (R22).
+
+## A request, step by step
+
+<Steps>
+<Step>
+### The middleware decides whether to look at the request
+
+`TokenMiddleware` is a plain ASGI class, added once in `app/main.py`. It lets three kinds of requests through
+untouched: any non-HTTP scope (so every WebSocket), any path in the `PUBLIC` set, and any `OPTIONS` request.
+</Step>
+<Step>
+### It reads the bearer token
+
+It reads the `Authorization` header and strips the `Bearer ` prefix. An empty token is a 401 "not authenticated".
+</Step>
+<Step>
+### `authenticate()` checks the token in a fixed order
+
+1. The JWT must decode: HS256, right issuer, not expired, `typ = "access"`. Else 401 "invalid token: …".
+2. Redis must not hold `revoked:<jti>`. Else 401 "token revoked".
+3. The user must exist and be active. Else 401 "user disabled".
+4. If the token role is `platform_admin`, `users.is_platform_admin` must still be true.
+5. If the token names a workspace (`ws`), the user's `workspace_members.role` there must still equal the token role.
+
+Steps 4 and 5 fail with 401 "role no longer granted". So removing a role ends access at the next request.
+</Step>
+<Step>
+### It stores the Principal
+
+On success the middleware sets `scope["state"]["principal"]`. Routes get it with the dependency `current(request)`.
+On failure it answers with `{"detail": …}` before any route runs.
+</Step>
+<Step>
+### The route loads rows, then asks Cedar
+
+Routes load rows through `app/utils/access.py` (404 when a row is missing). Then they call
+`authz.check(db, p, "issue.update", authz.issue(i, t))`. A deny is a 403 `Cedar denied 'issue.update'`.
+</Step>
+</Steps>
+
+Each authenticated request costs one Redis `EXISTS` and one or two Postgres reads (the user, and the membership row
+when the token has a workspace).
+
+```mermaid
+flowchart TD
+  A["HTTP request"] --> B{"WebSocket, OPTIONS<br/>or public path?"}
+  B -- yes --> P["Route runs<br/>without a principal"]
+  B -- no --> C["Read Authorization: Bearer"]
+  C --> D{"JWT valid?<br/>HS256 · iss · exp · typ=access"}
+  D -- no --> E["401"]
+  D -- yes --> F{"Redis has revoked:jti?"}
+  F -- yes --> E
+  F -- no --> G{"Postgres: user active,<br/>role still granted?"}
+  G -- no --> E
+  G -- yes --> H["state.principal = Principal"]
+  H --> I["Route loads rows<br/>utils/access.py"]
+  I --> J{"Cedar decides"}
+  J -- deny --> K["403 Cedar denied"]
+  J -- allow --> L["Handler runs"]
+```
+
+## Public paths
+
+These paths skip the middleware. The list is the `PUBLIC` set in `token.py`, copied as it is today.
+
+| Path | Why it is public |
+|---|---|
+| `/healthz` | Liveness check |
+| `/docs`, `/docs/oauth2-redirect`, `/openapi.json` | Swagger UI and the OpenAPI file |
+| `/api/v1/config` | The UI reads `non_agentic` and the login providers before anyone logs in |
+| `/api/v1/auth/login`, `/api/v1/auth/select-role`, `/api/v1/auth/providers` | Login steps, before a token exists |
+| `/api/v1/auth/entra/start`, `/api/v1/auth/entra/callback` | Microsoft sign-in redirects (R60) |
+| `/api/v1/auth/entra/redeem` | Trades the one-time sign-in ticket for a login, once, in the browser that started it |
+| `/rpc`, `/rpc/methods` | Service-to-service JSON-RPC. Needs `x-service-token` when `SERVICE_RPC_TOKEN` is set. The ingress never routes it |
+
+WebSockets are not in the list. `/api/v1/ws` passes because the middleware skips non-HTTP scopes. The WebSocket
+handler then calls the same `authenticate()` with the token from the first frame.
+
+<Callout type="warn" title="Spec and code differ">
+`specs/auth.md` lists `/api/v1/ws` as public and leaves out `/docs/oauth2-redirect`, `/rpc/methods` and
+`/api/v1/auth/entra/redeem`. The code above is what runs.
+</Callout>
+
+## The Principal
+
+`Principal` is a dataclass in `app/middleware/principal.py`. It is the caller for the rest of the request.
+
+<TypeTable
+  type={{
+    user_id: { type: 'UUID', description: 'The users row (a person or an agent).', required: true },
+    role: { type: 'Role', description: 'Login role from the token: platform_admin, workspace_admin, member or guest.', required: true },
+    workspace_id: { type: 'UUID | None', description: 'Active workspace from the token claim ws.', required: true },
+    jti: { type: 'str', description: 'Token id, used to revoke the token.', required: true },
+    exp: { type: 'int', description: 'Token expiry (Unix seconds).', required: true },
+    kind: { type: 'UserKind', description: 'human or agent.' },
+    cedar: { type: 'dict | None', description: 'The Cedar User entity, built once per request.' },
+  }}
+/>
+
+It also carries `email`, `name` and `is_platform_admin`. Team and project memberships load lazily, once per
+request, inside the active workspace (`Principal.memberships()`).
+
+## Cedar decides
+
+Routes ask Cedar in two shapes:
+
+- `authz.check(db, p, action, resource)`: one decision; 403 on deny.
+- `authz.keep(db, p, action, rows, to_entity)`: filters a list with one batch call.
+
+Both go through `cedar.decide()`, which is one `cedarpy.is_authorized_batch` call. The details are on
+[Cedar policies](/en/docs/auth/cedar).
+
+<Callout type="warn" title="Python-side decisions still exist">
+R22 says "no role checks in Python". A few remain in the code today: a team owner may only edit agents they created
+(`agents.py`, `may_create`); only the starter of a run (or `agent.manage`) may control it (`agent_runs.py`,
+`owned_run`); private views are hidden by owner (`views.py`); `secrets.run_credentials` checks that the repository
+belongs to the run's team (`agent_rpc.py`).
+</Callout>
+
+<Cards>
+  <Card title="Login and tokens" href="/en/docs/auth/login" description="Role picker, JWT claims, TTLs, revocation." />
+  <Card title="Cedar policies" href="/en/docs/auth/cedar" description="PARC, entities, action groups, policy files, tests." />
+  <Card title="Agents in Cedar" href="/en/docs/auth/agents" description="Agents as users, run tokens, authz.rules." />
+  <Card title="Redis" href="/en/docs/data/redis" description="revoked: and used: keys and every other Redis use." />
+</Cards>

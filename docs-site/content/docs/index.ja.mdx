@@ -1,0 +1,104 @@
+---
+title: はじめに
+description: DoubleA とは何か、このドキュメントの作り方、次に読む場所。
+status: mixed
+---
+
+<Sources>
+  <Src path="spec.md" />
+  <Src path="specs/architecture.md" />
+  <Src path="specs/local-dev.md" />
+  <Src path="aidlc-docs/aidlc-state.md" />
+</Sources>
+
+DoubleA は Linear のようなプランナーに、任意で使える AI エージェント層を加えたものです。仕事の形は一つだけです:
+`Workspace → Team → Project → Issue → Task`。エージェントもユーザーの一人です。ロールを持ち、すべての操作は人と同じ
+Cedar ルールを通ります。
+
+このドキュメントは、仕組みをコードから順を追って説明します。各ページは元にしたファイルへのリンクを持ち、
+各機能には次のラベルが付いています:
+
+<StatusLegend />
+
+<Callout type="info" title="目標は事実ではありません">
+可用性 99.9% や「単一のボトルネックなし」といった数値は **設計上の目標** です。信頼性の章では、その裏にある計算と、
+いま実測できているもの(まだ何もありません。本番環境がないためです)を示します。
+</Callout>
+
+## システムを一枚で
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>SolidJS · :5173"] -- "REST + SSE /api/v1" --> W["<b>work-svc</b><br/>:8100 · auth · Cedar"]
+  W -- "JSON-RPC /rpc" --> C["<b>context-svc</b><br/>:8101 · graph · search"]
+  W -- "JSON-RPC /rpc" --> O["<b>oce-svc</b><br/>:8102 · agents"]
+  W --> PG[("Postgres")]
+  W --> R[("Redis")]
+  C --> N[("Neo4j")]
+  O --> G["Codex サンドボックス"]
+  O -.-> OE["OpenClaw Enterprise<br/>R88 · OCC 経由"]
+```
+
+ブラウザが話す相手は work-svc だけです。work-svc が ID と権限を持ち、ほかの二つのサービスを呼びます。
+
+## 読む順番
+
+<Cards>
+  <Card title="1 · 概要" href="/ja/docs/overview">サービス、ポート、一つのリクエストの流れ。</Card>
+  <Card title="2 · API リファレンス" href="/ja/docs/api">OpenAPI からの REST、JSON-RPC メソッド、リアルタイムのフレーム。</Card>
+  <Card title="3 · 認証と Cedar" href="/ja/docs/auth">トークン、ロール、PARC ルール、ユーザーとしてのエージェント。</Card>
+  <Card title="4 · データ" href="/ja/docs/data">ER 図、マイグレーション、クエリ、Redis。</Card>
+  <Card title="5 · 設定" href="/ja/docs/config">`.env`、Docker Compose、make ターゲット、フラグ。</Card>
+  <Card title="6 · エージェント" href="/ja/docs/agents">oce-svc、Codex、ランとツール。チャットのランは OpenClaw Enterprise（R88）待ちです。</Card>
+  <Card title="7 · ナレッジ" href="/ja/docs/knowledge">context-svc:オントロジー、同期、ハイブリッド検索。</Card>
+  <Card title="8 · 信頼性" href="/ja/docs/reliability">SLO の目標、エラーバジェット、キャパシティ。</Card>
+  <Card title="9 · 数学" href="/ja/docs/math">RRF、BM25、HNSW、PageRank、リトルの法則。</Card>
+</Cards>
+
+## ローカルで動かす
+
+開発は手元のマシンで行います。インフラは Docker Compose、各サービスは `uv` か `npm` で動かします。
+Kubernetes は後回しです。
+
+<Steps>
+<Step>
+
+### インフラを起動する
+
+```bash title="terminal"
+make infra-up   # Postgres + pgvector, Redis, Neo4j, MinIO
+```
+
+</Step>
+<Step>
+
+### インストール、マイグレーション、シード
+
+```bash title="terminal"
+make setup      # uv venvs + npm install, copies .env.example to .env once
+make migrate    # alembic upgrade head (work-svc)
+make seed       # dev users + demo workspace
+```
+
+</Step>
+<Step>
+
+### サービスを動かす
+
+```bash title="one terminal each"
+make work       # work-svc on :8100
+make frontend   # Vite on :5173, proxies /api to :8100
+make docs       # this site on :4000
+```
+
+</Step>
+</Steps>
+
+エージェント層は有効にするまでオフのままです(`NON_AGENTIC=TRUE` はエージェント関連のボタン、ルート、
+チャットのサイドバーをすべて隠します)。[設定](/ja/docs/config) を参照してください。
+
+## ドキュメントを正しく保つ仕組み
+
+- REST リファレンスは work-svc の OpenAPI ドキュメントから生成します。
+- JSON-RPC の表は、各サービスの `@rpc.method(...)` デコレーターから抽出します。
+- どちらかがコードとずれたとき、またはソースへのリンクが存在しないファイルを指すとき、`pnpm docs:check` は失敗します。

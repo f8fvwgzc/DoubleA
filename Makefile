@@ -1,60 +1,167 @@
-# Always target the local Docker Desktop cluster, never the current kubectl context.
-KCTX ?= docker-desktop
-K := kubectl --context $(KCTX) -n doublea
-TAG ?= dev
+# DoubleA — local dev. No Kubernetes (k8s/ is parked, see specs/deploy.md), except OpenClaw Enterprise on k3d (R88).
+# Python lives in .tools/python (repo-local, made by uv); one .venv for all services.
+export UV_PYTHON_INSTALL_DIR := $(CURDIR)/.tools/python
+COMPOSE := docker compose --env-file .env -f infra/local/compose.yaml
+SVC_RUN := uv run --env-file ../../.env   # run from a service folder
+WORK := cd services/work-svc &&
 
+.PHONY: env infra-up infra-down infra-ps setup migrate migrate-new seed test test-graph work context oce frontend \
+        agentic-on agentic-off oce-db oce-migrate oce-migrate-new sandbox-image ingress-up \
+        oce-tools oce-src oce-up oce-key oce-down oce-destroy oce-console oce-pods oce-check \
+        openapi fmt lint check lines docs docs-build docs-check
 
-.PHONY: load infra secrets build deploy up status admin agentic-on agentic-off openai-key openapi logs ingress
+env:
+	./scripts/dev-env.sh
 
-secrets:
-	KCTX=$(KCTX) ./scripts/secrets.sh
+infra-up: env
+	$(COMPOSE) up -d
 
-infra:
-	kubectl --context $(KCTX) apply -f k8s/namespace.yaml
-	KCTX=$(KCTX) ./scripts/secrets.sh
-	$(K) apply -f k8s/flags.yaml -f k8s/infra/
+# Stops containers. Volumes are kept (never add -v).
+infra-down:
+	$(COMPOSE) stop
 
-build:
-	docker build -t doublea/work-svc:$(TAG) -f services/Dockerfile.python --build-arg SVC=work-svc .
-	docker build -t doublea/context-svc:$(TAG) -f services/Dockerfile.python --build-arg SVC=context-svc .
-	docker build -t doublea/oce-svc:$(TAG) -f services/Dockerfile.python --build-arg SVC=oce-svc .
-	docker build -t doublea/web:$(TAG) -f web/Dockerfile web
-	$(MAKE) load
+infra-ps:
+	$(COMPOSE) ps
 
-# Docker Desktop (kind) cannot see local images: copy them into the node's containerd.
-load:
-	for i in work-svc context-svc oce-svc web; do docker save doublea/$$i:$(TAG) | docker exec -i desktop-control-plane ctr -n k8s.io images import --digests - ; done
+setup: env
+	uv python install 3.15.2
+	uv sync --all-packages --python 3.15.2
+	cd frontend && npm install --no-fund --no-audit
 
-deploy:
-	$(K) create configmap openclaw-config --from-file=openclaw.json=k8s/apps/openclaw.json5 --dry-run=client -o yaml | $(K) apply -f -
-	$(K) apply -f k8s/apps/
-	$(K) rollout restart deploy/work-svc deploy/context-svc deploy/oce-svc deploy/web
+migrate:
+	$(WORK) $(SVC_RUN) alembic upgrade head
 
-up: infra build deploy
+# make migrate-new m="add cycles"
+migrate-new:
+	$(WORK) $(SVC_RUN) alembic revision --autogenerate -m "$(m)"
 
-status:
-	$(K) get pods,svc,ingress
+seed:
+	$(WORK) $(SVC_RUN) python -m app.seed
 
-# Show the seeded admin login (platform_admin + workspace_owner)
-admin:
-	@echo "email:    $$($(K) get secret doublea-admin -o jsonpath='{.data.email}' | base64 -d)"
-	@echo "password: $$($(K) get secret doublea-admin -o jsonpath='{.data.password}' | base64 -d)"
+work:
+	$(WORK) $(SVC_RUN) uvicorn app.main:app --reload --port 8100 --timeout-graceful-shutdown 2
 
-agentic-on:
-	$(K) patch configmap doublea-flags -p '{"data":{"NON_AGENTIC":"false"}}'
-	$(K) rollout restart deploy/work-svc deploy/oce-svc
+context:
+	cd services/context-svc && $(SVC_RUN) uvicorn app.main:app --reload --port 8101
 
-agentic-off:
-	$(K) patch configmap doublea-flags -p '{"data":{"NON_AGENTIC":"true"}}'
-	$(K) rollout restart deploy/work-svc deploy/oce-svc
+oce:
+	cd services/oce-svc && $(SVC_RUN) uvicorn app.main:app --reload --port 8102
 
-openai-key:
-	KCTX=$(KCTX) ./scripts/set-openai-key.sh
+# --host 127.0.0.1: the ingress container reaches host ports over IPv4 only (Vite's default is [::1] on macOS).
+frontend:
+	cd frontend && npm run dev -- --host 127.0.0.1
 
-# Regenerate the TypeScript API types from work-svc's OpenAPI schema
+# Regenerate the TS client types from work-svc's OpenAPI.
+# Refresh frontend/openapi/work-svc.json from work-svc's app, then regenerate frontend/src/api/gen (Hey API).
 openapi:
-	docker run --rm doublea/work-svc:$(TAG) python -c "import json,app.main as m; print(json.dumps(m.app.openapi()))" > web/openapi/work-svc.json
-	cd web && npm run gen:api
+	cd frontend && npm run api:sync
 
-logs:
-	$(K) logs -f deploy/$(svc)
+# ---------- agentic: oce-svc (services/oce-svc/docs/); chat runs: OpenClaw Enterprise (R88) ----------
+OCE := cd services/oce-svc &&
+
+oce-db: env
+	./scripts/oce-db.sh
+
+oce-migrate: oce-db
+	$(OCE) $(SVC_RUN) alembic upgrade head
+
+# make oce-migrate-new m="add schedules"
+oce-migrate-new:
+	$(OCE) $(SVC_RUN) alembic revision --autogenerate -m "$(m)"
+
+# Code sandbox image: one container per Codex run (R54). Codex comes from npm @openai/codex@CODEX_VERSION (R88).
+sandbox-image: env
+	$(COMPOSE) --profile sandbox build sandbox
+
+# Local ingress (R41), also started by infra-up: the app on one port.
+ingress-up: env
+	$(COMPOSE) up -d ingress
+	@echo "App: http://doublea.localhost:8080"
+
+# OpenClaw Enterprise on a local k3d cluster (R88; services/oce-svc/docs/oce.md). Tools and source stay in the
+# git-ignored .tools/bin and .data/oce: nothing is installed globally, ~/.kube/config is untouched.
+OCE_STATE := $(CURDIR)/.data/oce/state
+OCE_PATH := PATH=$(CURDIR)/.tools/bin:$$PATH
+
+oce-tools:
+	./scripts/oce-tools.sh
+
+oce-src:
+	./scripts/oce-src.sh
+
+oce-up: env
+	./scripts/oce-up.sh
+
+oce-key: env
+	./scripts/oce-key.sh
+
+# Pause the cluster; data is kept. `make oce-up` starts it again.
+oce-down:
+	./scripts/oce-down.sh
+
+# Permanent: OCE's own cleanup. Deletes only the OCE k3d cluster, its image volume and .data/oce/state.
+oce-destroy:
+	@test "$(CONFIRM)" = 1 || { echo "deletes the OCE cluster and its data: make oce-destroy CONFIRM=1"; exit 1; }
+	cd .data/oce/src && $(OCE_PATH) OCC_DEVELOPMENT_COMPUTE_DRIVER=kubernetes OCC_DEVELOPMENT_SANDBOX_DRIVER=none \
+	  OCC_DEVELOPMENT_STATE_DIRECTORY=$(OCE_STATE) ./bin/occ dev down
+
+oce-console:
+	@python3 -I -c 'import json,sys; print("Console:", json.load(open(sys.argv[1]))["browserOrigin"] + "/console/")' \
+	  $(OCE_STATE)/state.json 2>/dev/null || echo "Console: not set up yet, run make oce-up"
+	@echo "Trust the CA first: $(OCE_STATE)/browser-ca.crt"
+	@echo "Sign in: admin@development.openclaw.invalid, password in $(OCE_STATE)/initial-admin-password"
+
+oce-pods:
+	.tools/bin/kubectl --kubeconfig $(OCE_STATE)/kubeconfig get pods -A
+
+# Console over HTTPS, admin password sign-in (then sign-out), OCC API with OCC_API_KEY. Prints no secrets.
+oce-check:
+	./scripts/oce-check.sh
+
+# The one switch (R39). Restart work-svc, oce-svc and context-svc after changing it (.env is read at start).
+# agentic-off also pauses OpenClaw Enterprise if its cluster exists (R88); agentic-on leaves it to `make oce-up`.
+agentic-on: env
+	sed -i '' 's/^NON_AGENTIC=.*/NON_AGENTIC=FALSE/' .env && grep ^NON_AGENTIC .env
+
+agentic-off: env
+	sed -i '' 's/^NON_AGENTIC=.*/NON_AGENTIC=TRUE/' .env && grep ^NON_AGENTIC .env
+	@if [ -f $(OCE_STATE)/state.json ]; then $(MAKE) --no-print-directory oce-down; fi
+
+fmt:
+	uv run black services libs
+	uv run ruff check --fix services libs
+	cd frontend && npm run fmt
+
+lint:
+	uv run black --check services libs
+	uv run ruff check services libs
+	cd frontend && npm run lint
+
+lines:
+	uv run python scripts/check_lines.py
+
+test: ## Cedar policy + context-svc unit tests (no db needed)
+	cd services/work-svc && $(SVC_RUN) pytest -q tests
+	cd services/context-svc && $(SVC_RUN) pytest -q tests --ignore tests/test_neo4j.py --ignore tests/test_live_rag.py
+	cd services/oce-svc && $(SVC_RUN) pytest -q tests
+
+test-graph: ## context-svc against the local Neo4j and Redis, incl. HNSW recall (make infra-up first)
+	cd services/context-svc && $(SVC_RUN) pytest -q tests/test_neo4j.py tests/test_live_rag.py
+
+check: lint lines test
+	cd frontend && npm run typecheck
+
+# ---------- docs site (docs-site/, R67, specs/docs-site.md) ----------
+# Fumadocs + Next.js on :4000, pnpm. Needs Node >= 22.18: uses nvm's Node from docs-site/.nvmrc when installed.
+DOCS_NODE_BIN := $(firstword $(wildcard $(HOME)/.nvm/versions/node/v$(shell cat docs-site/.nvmrc 2>/dev/null)/bin))
+PNPM := $(firstword $(shell command -v pnpm) $(wildcard $(HOME)/.nvm/versions/node/*/bin/pnpm))
+DOCS := cd docs-site && export PATH="$(DOCS_NODE_BIN):$$PATH" && $(PNPM) install --frozen-lockfile --prefer-offline &&
+
+docs:
+	$(DOCS) $(PNPM) dev
+
+docs-build: ## static site → docs-site/out (nginx later)
+	$(DOCS) $(PNPM) build
+
+docs-check: ## docs:check (OpenAPI + RPC drift, file links) + typecheck + lint
+	$(DOCS) $(PNPM) check

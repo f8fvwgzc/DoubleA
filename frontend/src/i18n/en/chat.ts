@@ -1,0 +1,56 @@
+/** The Agent chat page and the chat side panel (R82): shared chat store, list, thread. */
+export default {
+  errors: {
+    save: "Could not save the chat",
+    load: "Could not load chats",
+    failed: (status: number) => `The agent could not answer (HTTP ${status}).`,
+    stopped: "The reply stopped early. Try again.",
+  },
+  stoppedByYou: "Stopped.",
+  untitled: "New chat",
+  guest: "Guests can read agent work but cannot chat with agents.",
+  back: "Back to chats",
+  notFound: "This chat is not here. It may have been deleted.",
+  loading: "Loading chat…",
+  loadFailed: "Could not load this chat.",
+  notFoundLink: "Start a new chat",
+  home: {
+    heading: "What would you like to work on?",
+  },
+  list: {
+    loadFailed: "Could not load your chats.",
+    label: "Chats",
+    title: "Chats",
+    newChat: "New chat",
+    pinned: "Pinned",
+    recent: "Recent",
+    empty: "No chats yet.",
+    dropHere: "Drop here to pin",
+    /** `key`: "Option" on Apple devices, else "Alt". */
+    dragHint: (key: string) => `Drag to reorder, or press ${key}+Up or ${key}+Down`,
+    moveHint: (key: string) => `Press ${key}+Up or ${key}+Down to reorder`,
+    atFirst: "Already first",
+    atLast: "Already last",
+    moved: (pos: number, total: number) => `Moved to position ${pos} of ${total}`,
+    resize: "Resize chat list",
+  },
+  /** The floating pill of a live voice call whose chat is not on screen. */
+  live: {
+    region: "Live voice call",
+    label: "Live voice",
+    openShort: "Open",
+    open: (title: string) => `Open the chat "${title}"`,
+  },
+  row: {
+    menu: (title: string) => `Chat actions: ${title}`,
+    busy: "The agent is replying",
+    live: "Live voice is on",
+    pin: "Pin",
+    unpin: "Unpin",
+    rename: "Rename",
+    renameLabel: "Chat name",
+    delete: "Delete",
+    deleteTitle: "Delete this chat?",
+    deleteBody: (title: string) => `"${title}" and its messages will be removed. This cannot be undone.`,
+  },
+};

@@ -1,0 +1,104 @@
+---
+title: Start here
+description: What DoubleA is, how these docs are built, and where to go next.
+status: mixed
+---
+
+<Sources>
+  <Src path="spec.md" />
+  <Src path="specs/architecture.md" />
+  <Src path="specs/local-dev.md" />
+  <Src path="aidlc-docs/aidlc-state.md" />
+</Sources>
+
+DoubleA is a Linear-like planner with an optional AI agent layer. Work has one shape:
+`Workspace → Team → Project → Issue → Task`. Agents are users too: they get roles, and every action they take
+goes through the same Cedar rules as a person.
+
+These docs explain how it works, step by step, from the code. Every page links the files it was written from,
+and every feature carries a label:
+
+<StatusLegend />
+
+<Callout type="info" title="Targets are not facts">
+Numbers like 99.9% availability or "no single bottleneck" are **design targets**. The reliability chapter shows
+the math behind them and says what is measured today (nothing yet: there is no production deployment).
+</Callout>
+
+## The system in one picture
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>SolidJS · :5173"] -- "REST + SSE /api/v1" --> W["<b>work-svc</b><br/>:8100 · auth · Cedar"]
+  W -- "JSON-RPC /rpc" --> C["<b>context-svc</b><br/>:8101 · graph · search"]
+  W -- "JSON-RPC /rpc" --> O["<b>oce-svc</b><br/>:8102 · agents"]
+  W --> PG[("Postgres")]
+  W --> R[("Redis")]
+  C --> N[("Neo4j")]
+  O --> G["Codex sandbox"]
+  O -.-> OE["OpenClaw Enterprise<br/>R88 · via OCC"]
+```
+
+The browser only talks to work-svc. work-svc owns identity and permissions and calls the other two services.
+
+## Read in this order
+
+<Cards>
+  <Card title="1 · Overview" href="/en/docs/overview">Services, ports, one request end to end.</Card>
+  <Card title="2 · API reference" href="/en/docs/api">REST from OpenAPI, JSON-RPC methods, realtime frames.</Card>
+  <Card title="3 · Auth and Cedar" href="/en/docs/auth">Tokens, roles, PARC rules, agents as users.</Card>
+  <Card title="4 · Data" href="/en/docs/data">ER diagram, migrations, queries, Redis.</Card>
+  <Card title="5 · Configuration" href="/en/docs/config">`.env`, Docker Compose, make targets, flags.</Card>
+  <Card title="6 · Agents" href="/en/docs/agents">oce-svc, Codex, runs and tools. Chat runs wait for OpenClaw Enterprise (R88).</Card>
+  <Card title="7 · Knowledge" href="/en/docs/knowledge">context-svc: ontology, sync, hybrid search.</Card>
+  <Card title="8 · Reliability" href="/en/docs/reliability">SLO targets, error budgets, capacity.</Card>
+  <Card title="9 · The math" href="/en/docs/math">RRF, BM25, HNSW, PageRank, Little's law.</Card>
+</Cards>
+
+## Run it locally
+
+Dev runs on your machine: infrastructure in Docker Compose, each service with `uv` or `npm`. Kubernetes is
+parked for later.
+
+<Steps>
+<Step>
+
+### Start the infrastructure
+
+```bash title="terminal"
+make infra-up   # Postgres + pgvector, Redis, Neo4j, MinIO
+```
+
+</Step>
+<Step>
+
+### Install, migrate, seed
+
+```bash title="terminal"
+make setup      # uv venvs + npm install, copies .env.example to .env once
+make migrate    # alembic upgrade head (work-svc)
+make seed       # dev users + demo workspace
+```
+
+</Step>
+<Step>
+
+### Run the services
+
+```bash title="one terminal each"
+make work       # work-svc on :8100
+make frontend   # Vite on :5173, proxies /api to :8100
+make docs       # this site on :4000
+```
+
+</Step>
+</Steps>
+
+The agent layer stays off until you turn it on (`NON_AGENTIC=TRUE` hides every agentic button, route and the
+chat sidebar). See [Configuration](/en/docs/config).
+
+## How these docs stay true
+
+- The REST reference is generated from work-svc's OpenAPI document.
+- The JSON-RPC tables are extracted from the `@rpc.method(...)` decorators in each service.
+- `pnpm docs:check` fails when either drifts from the code, or when a source link points at a missing file.

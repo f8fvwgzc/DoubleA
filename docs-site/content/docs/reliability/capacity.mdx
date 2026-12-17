@@ -1,0 +1,268 @@
+---
+title: Capacity math
+description: How to size work-svc processes, Postgres pools, realtime streams, Redis fan-out and the oce-svc run queue, with every assumption labelled.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/oce-svc/app/db.py" />
+  <Src path="services/oce-svc/app/config.py" />
+  <Src path="services/oce-svc/app/seeds.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/runners/codex.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="frontend/src/lib/persist.ts" />
+  <Src path="Makefile" />
+</Sources>
+
+This page turns "how many users can DoubleA serve?" into arithmetic you can check. It mixes two kinds of numbers:
+**limits from the code** (exact) and **assumptions** (labelled A1, A2 …, invented to show the method, never measured).
+Swap the assumptions for measurements and the same steps give real answers. The main tool is
+[Little's law](/en/docs/math/littles-law).
+
+<Callout type="warn" title="No number here is a measurement">
+DoubleA has not been load tested. Every value marked "A…" is an assumption. Built limits are quoted from the code.
+</Callout>
+
+## The inputs
+
+**Limits from the code** <Status value="built" />
+
+| Limit | Value |
+|---|---|
+| Postgres pool per work-svc process | `pool_size=5`, `max_overflow=10` → at most 15 connections |
+| Postgres pool per oce-svc process | `pool_size=5`, `max_overflow=10` → at most 15 |
+| Realtime heartbeat | one ping per stream after 15 s of quiet |
+| Realtime catch-up | at most 1 000 events, else `reset` |
+| Graph sync | batches of 200 events or 200 ms; queue of 10 000 per process |
+| oce-svc workers | 5 per instance: `OCE_WORKERS` = 4, but at least `MAX_RUNS_PER_WORKSPACE` + 1 |
+| Runs per workspace | `MAX_RUNS_PER_WORKSPACE` = 4 |
+| Runs per agent per workspace | `chat-safe` 4, `plan-safe` 2, `code-sandboxed` 1 |
+| Sandbox per code run | `--cpus 2`, `--memory 4g` |
+| Run token kept in Redis | 1 800 s from `runs.start` |
+| Browser query cache | `staleTime` 30 s, refetch on window focus |
+
+**Assumptions** (labelled, not measured)
+
+| Id | Assumption | Value |
+|---|---|---|
+| A1 | Active users at peak | 2 000 |
+| A2 | Requests per active user | 0.1 per second (6 per minute: page loads, focus refetches, writes) |
+| A3 | Mean time a REST request spends in work-svc | 40 ms |
+| A4 | CPU time per REST request | 4 ms |
+| A5 | Highest safe utilisation | 0.6 |
+| A6 | Time a request holds a Postgres connection | 20 ms |
+| A7 | `propose-tasks` calls | one every 20 s, each waiting up to 180 s |
+| A8 | Browser tabs opened at peak | 1 200 per hour |
+| A9 | Time a tab stays open | 2 h |
+| A10 | Largest workspace | 300 open streams, 2 writes per second |
+| A11 | Size of one `sync` frame with `data` | 1.5 KB |
+| A12 | Duration of one `graph.ingest` call | 100 ms |
+| A13 | Chat runs | 3 per minute, 60 s each |
+| A14 | Code runs | 6 per hour, 15 min each |
+
+```mermaid
+flowchart TD
+  A["Assumptions A1–A14<br/>and limits from the code"] --> R["request rate<br/>λ = N · r"]
+  R --> L["in flight<br/>L = λ · W"]
+  L --> P["work-svc processes"]
+  L --> D["Postgres connections"]
+  L --> S["open streams and Redis"]
+  L --> O["oce-svc workers and slots"]
+  P --> M["measure under load"]
+  D --> M
+  S --> M
+  O --> M
+  M -->|"replace assumptions"| A
+```
+
+<Steps>
+<Step>
+### Request rate
+
+$$
+\lambda = N \cdot r = 2\,000 \cdot 0.1 = 200\ \text{req/s}
+$$
+
+where:
+- $\lambda$ is the REST request rate arriving at work-svc;
+- $N$ is the number of active users at peak (A1);
+- $r$ is the requests per second of one active user (A2).
+</Step>
+<Step>
+### work-svc processes
+
+First, how many requests are in flight at once (Little's law):
+
+$$
+L = \lambda \cdot W = 200 \cdot 0.040 = 8
+$$
+
+where $L$ is the mean number of requests inside work-svc and $W$ is the mean time each spends there (A3).
+Eight concurrent requests is easy for asyncio. The limit is CPU: one Python process runs Python code on about one core.
+
+$$
+\mu = \frac{1}{s_\text{cpu}} = \frac{1}{0.004} = 250\ \text{req/s}
+\qquad
+n = \left\lceil \frac{\lambda}{\rho_\text{max} \cdot \mu} \right\rceil + 1
+= \left\lceil \frac{200}{0.6 \cdot 250} \right\rceil + 1 = 2 + 1 = 3
+$$
+
+where:
+- $\mu$ is the most requests per second one process can serve;
+- $s_\text{cpu}$ is the CPU time per request (A4);
+- $\rho_\text{max}$ is the highest utilisation we accept (A5), because waiting time explodes near 1;
+- $n$ is the number of processes (pods); the $+1$ keeps the target when one pod is down or being deployed.
+</Step>
+<Step>
+### Postgres connections
+
+Connections in use follow the same law, with the time a request **holds** a connection:
+
+$$
+L_\text{db} = \lambda \cdot W_\text{db} = 200 \cdot 0.020 = 4
+$$
+
+where $W_\text{db}$ is the hold time per request (A6). Four busy connections across three pods is about 1.3 per pod,
+far under `pool_size` 5.
+
+Long holds change the picture. `propose-tasks` keeps its session while it waits for oce-svc:
+
+$$
+L_\text{hold} = \lambda_p \cdot W_p = 0.05 \cdot 180 = 9
+$$
+
+where $\lambda_p$ is the rate of those calls and $W_p$ the time each holds its connection (A7). Nine connections pinned
+by one rare route is more than all normal traffic together. Releasing the session before a long wait is cheaper than
+a bigger pool.
+
+The database has its own ceiling. Postgres defaults to `max_connections = 100` (a managed server sets its own per tier):
+
+$$
+15\,(n_w + n_o) \le C_\text{max} - C_\text{res}
+\quad\Rightarrow\quad
+15\,(3 + 2) = 75 \le 100 - 10 = 90
+$$
+
+where:
+- $15$ is the most connections one process may open (5 + 10 overflow);
+- $n_w$ and $n_o$ are the numbers of work-svc and oce-svc processes (both use the same Postgres; context-svc does not);
+- $C_\text{max}$ is the server's `max_connections`;
+- $C_\text{res}$ is a reserve for migrations, admin and monitoring (an assumption: 10).
+
+With 2 oce-svc processes, at most 4 work-svc processes fit. Past that, put a pooler (PgBouncer) in front or lower
+`max_overflow`: a design option, not built.
+</Step>
+<Step>
+### Open realtime streams
+
+$$
+L_\text{streams} = \lambda_\text{open} \cdot W_\text{open} = \frac{1\,200}{3\,600} \cdot 7\,200 = 2\,400
+$$
+
+where $\lambda_\text{open}$ is the rate of tab opens per second (A8) and $W_\text{open}$ is how long a tab stays open in
+seconds (A9).
+
+What each open stream costs today: one long HTTP connection through the ingress, one asyncio task in a work-svc pod,
+and **one Redis connection** (each stream holds its own subscription). So 2 400 streams ≈ 2 400 Redis connections,
+800 per pod with 3 pods. Redis allows 10 000 clients by default (`maxclients`). Heartbeats are cheap:
+at most $2\,400 / 15 = 160$ pings per second when everything is quiet.
+</Step>
+<Step>
+### Redis fan-out per event
+
+One write publishes one message; Redis delivers one copy per subscribed stream.
+
+$$
+D = \sum_{w} \lambda_w \cdot S_w
+$$
+
+where:
+- $D$ is the number of frames per second Redis sends to work-svc (and work-svc sends on to browsers);
+- $\lambda_w$ is the write rate in workspace $w$;
+- $S_w$ is the number of open streams on workspace $w$.
+
+Worked example. The largest workspace (A10): $2 \cdot 300 = 600$ frames per second, about
+$600 \cdot 1.5\ \text{KB} = 0.9\ \text{MB/s}$ (A11). Add 30 smaller workspaces with 70 streams and 0.3 writes per second
+each (also assumed): $30 \cdot 0.3 \cdot 70 = 630$. Total $D \approx 1\,230$ frames per second, and each one is
+parsed as JSON once per stream.
+
+A design option (not built, not in the requirements): subscribe **once per pod per workspace** and fan out in memory.
+Redis then sends one copy per pod, so the big workspace costs $2 \cdot 3 = 6$ messages per second instead of 600.
+</Step>
+<Step>
+### Graph sync throughput
+
+Total write rate from the example: $\lambda_\text{writes} = 2 + 30 \cdot 0.3 = 11$ per second, about 3.7 per pod.
+
+$$
+\mu_\text{sync} \le \frac{B}{t_\text{call}} = \frac{200}{0.1} = 2\,000\ \text{events/s per pod}
+\qquad
+t_\text{buffer} = \frac{Q_\text{max}}{\lambda_\text{pod}} = \frac{10\,000}{3.7} \approx 2\,700\ \text{s}
+$$
+
+where:
+- $\mu_\text{sync}$ is the most events per second one pod can push when batches are full;
+- $B = 200$ is the batch size and $t_\text{call}$ the time of one `graph.ingest` call (A12);
+- $t_\text{buffer}$ is how long the queue can absorb writes if context-svc is down and nothing drains;
+- $Q_\text{max} = 10\,000$ is the queue cap and $\lambda_\text{pod}$ the write rate per pod.
+
+So about 45 minutes before the oldest events are dropped, and even those come back through catch-up.
+</Step>
+<Step>
+### oce-svc run queue
+
+Runs in progress, per kind:
+
+$$
+L_\text{chat} = 0.05 \cdot 60 = 3
+\qquad
+L_\text{code} = \frac{6}{3\,600} \cdot 900 = 1.5
+$$
+
+where each $L$ is the arrival rate in runs per second (A13, A14) times the mean run time in seconds.
+
+Now compare with the limits, assuming all of it happens in **one workspace**:
+
+$$
+\rho_\text{ws} = \frac{L_\text{chat} + L_\text{code}}{4} = \frac{4.5}{4} = 1.125
+\qquad
+\rho_\text{coder} = \frac{L_\text{code}}{1} = 1.5
+$$
+
+where $\rho_\text{ws}$ uses the 4 runs per workspace and $\rho_\text{coder}$ uses `code-sandboxed`'s 1 run per agent per
+workspace. Both are above 1: the queue grows without end. Worse, a run that waits more than 1 800 s fails, because its
+run token has expired in Redis.
+
+A fix in numbers: raise `max_concurrent` of the code harness to 3 ($\rho = 0.5$), raise `MAX_RUNS_PER_WORKSPACE` to 8
+($\rho = 0.56$), and give the fleet $c \ge 4.5 / 0.7 \approx 6.4$, so 7 or more workers. One oce-svc instance then
+already has 9: it runs `MAX_RUNS_PER_WORKSPACE` + 1 workers when that is more than `OCE_WORKERS`.
+Sandbox budget: $1.5 \cdot (2\ \text{CPU}, 4\ \text{GB}) = 3\ \text{CPU}, 6\ \text{GB}$ on average, up to 6 CPU and 12 GB
+with 3 code runs at once.
+</Step>
+</Steps>
+
+## How to re-measure <Status value="planned" />
+
+The method stays; the inputs change. In order:
+
+1. **Load a realistic workspace**: `make seed`, then add issues until the list is near its real size.
+2. **Drive load** with a script (k6 or Locust; neither is in the repo yet) that replays a user: load the app, open
+   pages, refetch on focus, make a write each minute, keep one stream open per tab.
+3. **Measure $\lambda$ and $W$** per route. This needs the timing middleware from [reliability targets](/en/docs/reliability);
+   today's uvicorn access log has no durations.
+4. **Measure $L$ directly** and check $L = \lambda W$. If they disagree, one measurement is wrong.
+   - Postgres: `SELECT state, count(*) FROM pg_stat_activity GROUP BY state;`
+   - Redis: `INFO clients`, `PUBSUB NUMSUB ws:<id>`, `LLEN oce:queue`
+   - runs: `started_at - created_at` in `oce.runs`
+5. **Ramp until p95 latency bends.** The knee shows the real $\mu$; keep peak load at about 60–70 % of it.
+6. **Write the measured values over A1–A14** on this page.
+
+<Cards>
+  <Card title="Little's law" href="/en/docs/math/littles-law" description="L = λW, utilisation and why queues explode near 100 %." />
+  <Card title="Avoiding bottlenecks" href="/en/docs/reliability/bottlenecks" description="Where load piles up first, and the commands to see it." />
+  <Card title="Resilience" href="/en/docs/reliability/resilience" description="Limits, retries and what happens at each limit." />
+  <Card title="SLO math" href="/en/docs/math/slo" description="How many copies of each part a 99.9 % target needs." />
+</Cards>

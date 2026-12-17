@@ -1,0 +1,26 @@
+# uv workspace: one .venv for every Python service (dev). Tool config for Black and Ruff.
+[tool.uv.workspace]
+members = ["libs/common", "services/work-svc", "services/context-svc", "services/oce-svc"]
+
+[tool.uv.sources]
+doublea-common = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "black>=26.12",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.black]
+line-length = 110
+target-version = ["py315"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py315"
+extend-exclude = ["**/migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC"]
+ignore = ["E501", "B008"]  # Black owns line length; FastAPI Depends() in defaults is fine

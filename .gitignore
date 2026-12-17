@@ -6,3 +6,33 @@ __pycache__/
 .env
 *.env
 .DS_Store
+.tools/
+.ruff_cache/
+*.tsbuildinfo
+.data/
+.cache/
+
+# Secrets and local env copies (keep .env.example tracked)
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+# Machine-local tool settings
+.claude/settings.local.json
+.claude/launch.json
+.codex/
+.kube/
+*kubeconfig*
+# Test, build and log output
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+coverage/
+playwright-report/
+test-results/
+*.log
+.next/
+docs-site/out/

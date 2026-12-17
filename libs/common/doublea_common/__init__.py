@@ -1,4 +1,5 @@
 """Shared code for DoubleA services."""
+
 import os
 
 

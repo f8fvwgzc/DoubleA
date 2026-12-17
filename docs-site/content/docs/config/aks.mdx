@@ -1,0 +1,159 @@
+---
+title: Deploy on AKS
+description: The planned Kubernetes and Azure deployment, and what already exists in k8s/ today.
+status: planned
+---
+
+<Sources>
+  <Src path="specs/deploy.md" />
+  <Src path="k8s/" />
+  <Src path="k8s/flags.yaml" />
+  <Src path="k8s/apps/services.yaml" />
+  <Src path="frontend/Dockerfile" />
+  <Src path="frontend/nginx.conf" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+  <Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />
+</Sources>
+
+This page answers "how will DoubleA run in the cloud?". The short answer: **not yet**. Deploy is the
+Operations phase of AI-DLC and is parked. Dev runs locally (see [Run it locally](/en/docs/config)). This page
+lists what the specs plan (R19–R21, R41, R66), what already sits in `k8s/`, and what is still open.
+
+<Callout type="info" title="Everything here is planned">
+Nothing on this page runs today. The files in `k8s/` are parked phase-1 manifests: they are kept for reference and
+will be split into the new layout when the deploy phase starts.
+</Callout>
+
+## The planned layout
+
+From <Src path="specs/deploy.md" />:
+
+| Folder | Holds | Today |
+|---|---|---|
+| `services/<svc>/manifests/` | Each service owns its Deployment, Service, HPA (R19) | not created |
+| `frontend/manifests/` | Same for the frontend | not created |
+| `k8s/local/` | Docker Desktop: ConfigMaps (`doublea-flags`), nginx ingress, infra pods (R20) | not created |
+| `k8s/azure/` | AKS: ConfigMaps, F5 ingress (BIG-IP / NGINX Plus), secret references (R20) | not created |
+| `infra/local/` | Docker Compose for dev | exists: `compose.yaml`, ingress, sandbox image |
+| `infra/azure/` | Terraform: VNet + subnets, AKS, Postgres Flexible Server (+ pgvector), Redis, storage (MinIO → Blob), WAF (Front Door / App Gateway) + rule exclusions (R21) | not created |
+
+## How traffic would flow
+
+1. The browser reaches the **F5 ingress** (nginx stands in for it locally).
+2. The ingress serves the **frontend** (static files) and sends `/api` to **work-svc**.
+3. `/rpc` is never exposed. work-svc, context-svc and oce-svc call each other inside the cluster.
+4. `NON_AGENTIC` comes from ConfigMap `doublea-flags`, shared by work-svc and oce-svc.
+5. Secrets come from Kubernetes Secrets or Key Vault: for example Secret `doublea-github-app` (or the Key Vault CSI
+   driver) with the same names as the dev fallback, and `SECRETS_KEY` from Key Vault.
+
+R41 uses the same host name locally and in the cloud: `doublea.localhost` (app + `/api`). work-svc's default
+`PUBLIC_URL` already uses it. There is no console host: R88 step 1 removed OpenClaw and its console.
+<Status value="built">local ingress</Status>
+
+```mermaid
+flowchart TB
+  U["Browser"] --> WAF["WAF<br/>Front Door / App Gateway"]
+  WAF --> F5
+  subgraph AKS["AKS cluster · namespace doublea"]
+    F5["<b>F5 ingress</b><br/>BIG-IP / NGINX Plus"]
+    FE["<b>frontend</b><br/>nginx, static"]
+    DOCS["<b>docs site</b><br/>nginx, static"]
+    W["<b>work-svc</b>"]
+    C["<b>context-svc</b>"]
+    O["<b>oce-svc</b>"]
+    CM["ConfigMap<br/>doublea-flags"]
+  end
+  subgraph AZ["Azure managed services"]
+    PG[("Postgres Flexible Server<br/>+ pgvector")]
+    RD[("Azure Redis")]
+    BL[("Blob storage<br/>replaces MinIO")]
+    KV["Key Vault"]
+  end
+  F5 -->|"/"| FE
+  F5 -->|"/api"| W
+  F5 -.->|"docs host, later"| DOCS
+  W -->|/rpc| C
+  W -->|/rpc| O
+  W --> PG
+  O --> PG
+  W --> RD
+  W --> BL
+  CM -.-> W
+  CM -.-> O
+  KV -.-> W
+```
+
+The diagram leaves out Neo4j, the Codex sandbox and OpenClaw Enterprise on purpose: the specs do not place them yet
+(see open questions).
+
+## What exists in `k8s/` today
+
+<Files>
+  <Folder name="k8s" defaultOpen>
+    <File name="namespace.yaml" />
+    <File name="flags.yaml" />
+    <Folder name="apps" defaultOpen>
+      <File name="services.yaml" />
+    </Folder>
+    <Folder name="infra" defaultOpen>
+      <File name="postgres.yaml" />
+      <File name="redis.yaml" />
+      <File name="neo4j.yaml" />
+      <File name="minio.yaml" />
+    </Folder>
+  </Folder>
+</Files>
+
+| File | Contents |
+|---|---|
+| `namespace.yaml` | Namespace `doublea` |
+| `flags.yaml` | ConfigMap `doublea-flags` with `NON_AGENTIC: "true"` |
+| `apps/services.yaml` | Service + Deployment for work-svc, context-svc, oce-svc; images `doublea/<svc>:dev`; port 8000; `envFrom` the flags ConfigMap |
+| `infra/postgres.yaml` | Service + StatefulSet, `pgvector/pgvector:pg17` |
+| `infra/redis.yaml` | Service + Deployment, `redis:8-alpine` |
+| `infra/neo4j.yaml` | Service + StatefulSet, `neo4j:2026-community` |
+| `infra/minio.yaml` | Service + StatefulSet, `cgr.dev/chainguard/minio:latest` |
+
+There is no Ingress, no frontend manifest and no HPA in `k8s/`.
+
+<Callout type="warn" title="The parked manifests have drifted from the code">
+- Comments mention `make build` and `make deploy`. Neither target exists in today's Makefile.
+- `flags.yaml` says `make agentic-on` restarts the pods; today it only edits `.env`.
+- Postgres is `pg17` here and `pg18` in Compose.
+- work-svc env lists `ADMIN_EMAIL` / `ADMIN_PASSWORD`, which today's settings do not read, and lacks newer
+  values such as `SECRETS_KEY` and `SERVICE_RPC_TOKEN`.
+- The Python services have no Dockerfile yet, so the `doublea/<svc>:dev` images cannot be built.
+</Callout>
+
+## Container images
+
+| Image | Today | Status |
+|---|---|---|
+| frontend | <Src path="frontend/Dockerfile" />: Node 24 build, then `nginx-unprivileged` on port 8080 with a short SPA config | <Status value="in-progress" /> |
+| work-svc, context-svc, oce-svc | no Dockerfile | <Status value="planned" /> |
+| docs site | `make docs-build` writes a static export to `docs-site/out`; served by nginx later | <Status value="planned" /> |
+| OpenClaw Enterprise | R88: chat and plan runs go here. Runs locally on k3d and oce-svc is wired to it; no AKS install yet | <Status value="planned" /> |
+| Codex sandbox | `doublea-sandbox`, built by `make sandbox-image`; Codex from npm `@openai/codex` | <Status value="built">Compose only</Status> |
+
+R66 asks the production frontend nginx for compression, caching and security headers, and for WebSocket and SSE
+proxying (R65). The current `frontend/nginx.conf` only caches `/assets/` and falls back to `index.html`.
+
+## Open questions
+
+These are not decided in `specs/deploy.md`. They are listed so nobody assumes an answer.
+
+1. **Neo4j on Azure.** The parked manifest runs it as a StatefulSet; the Terraform list does not mention it.
+2. **The Codex sandbox.** oce-svc starts one container per run with `docker run`. A cluster has no Docker socket
+   by default, so this needs a design.
+3. **WAF exclusions.** Rich text (issue descriptions, comments) and JWT headers may need rule exclusions. To be
+   decided when the WAF is built.
+4. **Scaling.** HPAs are planned per service. See [Reliability](/en/docs/reliability) for targets and how they
+   would be measured.
+5. **OpenClaw Enterprise.** Where it runs and how oce-svc reaches it come with R88 steps 2 and 3.
+
+<Cards>
+  <Card title="Feature flags" href="/en/docs/config/flags" description="NON_AGENTIC and the doublea-flags ConfigMap." />
+  <Card title="Integrations" href="/en/docs/config/integrations" description="Secrets that move to Key Vault later." />
+  <Card title="Services" href="/en/docs/overview/services" description="What each container would run." />
+  <Card title="Reliability" href="/en/docs/reliability" description="Targets and capacity." />
+</Cards>

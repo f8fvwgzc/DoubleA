@@ -1,0 +1,165 @@
+---
+title: 見積もり
+description: DoubleA の見積もりスケール（exponential、fibonacci、linear、t-shirt、not used）、各スケールが保存する数値、サイクルごとの合計とベロシティ、そして増えていくスケールが不確実性を表す理由。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/models/base.py" />
+  <Src path="services/work-svc/app/models/org.py" />
+  <Src path="services/work-svc/app/utils/access.py" />
+  <Src path="services/work-svc/app/main.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="services/work-svc/app/features/projects.py" />
+  <Src path="frontend/src/api/types.ts" />
+  <Src path="frontend/src/components/custom/issue/IssueMenus.tsx" />
+  <Src path="specs/data-model.md" />
+</Sources>
+
+見積もりとは、チームが Issue やタスクに付けて「これはどのくらいの大きさか」を表す数値です。このページが答えるのは、DoubleA のチームが
+どの数値を選べるか、それを足すと何になるか、そして役に立つスケールはなぜどんどん速く増えていくのか、です。スケールとそのチェックは
+<Status value="built" />、サイクルごとの合計とベロシティは <Status value="planned" /> です。
+
+## スケール
+
+各チームはスケールを 1 つ選びます（`teams.estimate_type`、デフォルトは `fibonacci`）。どのスケールも、t-shirt サイズでさえ、
+`issues.estimate` と `tasks.estimate` に**整数として保存**されます。
+
+| スケール | 保存される数値 | 表示 |
+|---|---|---|
+| `exponential` | 1, 2, 4, 8, 16, 32, 64 | 数値 |
+| `fibonacci`（デフォルト） | 1, 2, 3, 5, 8, 13, 21 | 数値 |
+| `linear` | 1, 2, 3, 4, 5, 6, 7 | 数値 |
+| `tshirt` | 1, 2, 3, 5, 8, 13, 21 | XS, S, M, L, XL, XXL, XXXL（0 は「0」と表示） |
+| `not_used` | なし | 見積もりのピッカーを隠す |
+
+チームの 2 つのスイッチで、ユーザーが選べるリストが決まります。
+
+$$
+\text{options} = \underbrace{[\,0\,]}_{\text{if allow\_zero}} \ +\ \text{scale}[\,0 : m\,],
+\qquad
+m = \begin{cases} 7 & \text{if extended} \\ 5 & \text{otherwise} \end{cases}
+$$
+
+ここで:
+- $\text{options}$ は、各チームとともに返されるリスト `estimate_options` です。
+- $\text{allow\_zero}$ は `teams.estimate_allow_zero` です（先頭に 0 を加えます）。
+- $\text{scale}[0:m]$ はチームのスケールの最初の $m$ 個の数値です。
+- $\text{extended}$ は `teams.estimate_extended` です（5 個ではなく 7 個の値）。
+
+したがって、デフォルトのチームは 1、2、3、5、8 を提示します。0 を許可した拡張 exponential のチームは 0、1、2、4、8、16、32、64 を提示します。
+
+**チェック.** 選択肢にない値で Issue やタスクを作成・更新すると、
+`422 estimate X is not allowed for team KEY; allowed: [...]` が返ります。エージェントが提案したタスクは、見積もりが選択肢のどれかであるときだけ
+それを保持し、そうでなければ破棄されます。`GET /api/v1/config` は `estimate_scales` の下にすべてのスケールを列挙します。
+チームのスケールを変えても既存の見積もりは書き換えません。新しい選択肢にない古い値は、誰かが編集するまでそのまま残ります。
+
+## 合計とベロシティ <Status value="planned" />
+
+どのスケールも数値を保存するので、t-shirt サイズも含めて見積もりを足し合わせられます（L は 5、XL は 8）。コードではまだ合計を計算していません。
+現在のプロジェクトの進捗は Issue の件数で数えています: 完了 / (すべて − キャンセル)。
+
+$$
+S_c = \sum_{i \in I_c} e_i
+\qquad
+V_c = \sum_{i \in D_c} e_i
+\qquad
+\bar{V} = \frac{1}{k} \sum_{j=1}^{k} V_{c-j}
+\qquad
+n = \left\lceil \frac{R}{\bar{V}} \right\rceil
+$$
+
+ここで:
+- $S_c$ はサイクル $c$ のスコープで、そのサイクルに計画されたすべての Issue $I_c$ の見積もり $e_i$ の合計です。
+- $V_c$ はサイクル $c$ のベロシティで、そのサイクルで完了した Issue $D_c$ についての合計です。
+- $\bar{V}$ は直近 $k$ サイクルの平均ベロシティです。
+- $R$ はバックログまたはプロジェクトの残りの見積もりです。
+- $n$ は、それを終えるまでに予測されるサイクル数です。
+
+見積もりのない Issue はここでは 0 として加わります。実際の実装では、それが何件あるかを表示し、合計が小さいことを
+バックログが小さいことと取り違えないようにすべきです。
+
+## ステップが増えていく理由
+
+隣り合うステップの比を見てみます。
+
+$$
+r_k = \frac{s_{k+1}}{s_k}
+$$
+
+ここで $s_k$ はスケールの $k$ 番目の値、$r_k$ は次の値への倍率です。
+
+| スケール | 隣り合う値の比 | 長期的な比 |
+|---|---|---|
+| exponential | 2, 2, 2, 2, 2, 2 | 2 |
+| fibonacci | 2, 1.5, 1.67, 1.6, 1.625, 1.615 | $\varphi \approx 1.618$ |
+| linear | 2, 1.5, 1.33, 1.25, 1.2, 1.17 | 1 |
+
+人は重さや音の大きさを判断するのと同じように、大きさを比で判断します。「2 倍の大きさか」は簡単ですが、「6 か 7 か」は簡単ではありません。
+比が一定のスケールは**どの大きさでも同じ相対精度**を与え、それは私たちが実際に知っている程度と一致します。本当の大きさを最も近いステップ
+（比の意味で最も近いもの）に丸めたときの誤差は、最大で次のとおりです。
+
+$$
+\varepsilon_\text{max} = \sqrt{r} - 1
+$$
+
+ここで $\varepsilon_\text{max}$ は選んだステップに対する最大の相対誤差で、本当の大きさが 2 つのステップの幾何的な中間
+$\sqrt{s_k \, s_{k+1}}$ にあるときに達します。
+
+| スケールとステップ | $r$ | $\varepsilon_\text{max}$ |
+|---|---|---|
+| exponential、どのステップでも | 2 | $\sqrt{2} - 1 \approx 41\ \%$ |
+| fibonacci、大きなステップ | 1.618 | $\sqrt{1.618} - 1 \approx 27\ \%$ |
+| linear、6 → 7 | 1.17 | $\sqrt{7/6} - 1 \approx 8\ \%$ |
+| linear、1 → 2 | 2 | $\sqrt{2} - 1 \approx 41\ \%$ |
+
+linear のスケールは、誰も持っていない 8 % の精度を大きなアイテムについて主張し、「はるかに大きい」を表す余地がありません。
+増えていくスケールは、大きな仕事が不確実であることを認めています。選ぶのは 8 と 13 のどちらかだけで、8、9、10、11、12、13 の中から選ぶのではありません。
+
+### 合計では誤差が部分的に打ち消し合う
+
+見積もりが独立に外れるなら、合計の外れ方は合計そのものよりゆっくり増えます。
+
+$$
+\sigma_S = \sqrt{\sum_{i=1}^{n} \sigma_i^{2}}
+$$
+
+ここで $\sigma_S$ は合計のばらつき（標準偏差）、$\sigma_i$ は見積もり $i$ のばらつきです。相対誤差 $\varepsilon$ の等しいアイテムが $n$ 個なら、
+合計の相対誤差は $\varepsilon / \sqrt{n}$ です。これが成り立つのは外れが独立な場合だけです。すべての Issue で楽観的なチームの誤差は打ち消し合いません。
+完了した仕事から計測するベロシティが、その種の偏りを補正します。
+
+## 計算例
+
+チーム ENG はデフォルトの fibonacci スケール（選択肢 1、2、3、5、8）と 2 週間のサイクル（`cycle_weeks` = 2）を使っています。
+
+<Steps>
+<Step>
+### 1 サイクルのベロシティ
+
+サイクル 12 で完了したもの: 見積もり 1、2、3、5、8 の Issue。$V_{12} = 1 + 2 + 3 + 5 + 8 = 19$。
+</Step>
+<Step>
+### 3 サイクルの平均
+
+サイクル 10、11、12 の実績は 24、17、19 でした。$\bar{V} = (24 + 17 + 19) / 3 = 20$。
+</Step>
+<Step>
+### 予測
+
+プロジェクトには $R = 100$ ポイントが残っています。$n = \lceil 100 / 20 \rceil = 5$ サイクル、約 10 週間です。
+</Step>
+<Step>
+### どのくらい確かか
+
+残りの仕事が約 5 ポイントの Issue 20 件で、それぞれ ±40 %（2 ポイント）外れるとします。すると
+$\sigma_S = 2 \sqrt{20} \approx 8.9$ ポイントで、100 の約 ±9 % です。外れが独立なら、おおよそ 4.5〜5.5 サイクルです。
+一定の偏りがあれば範囲全体がずれます。だからこそ予測には計測したベロシティを使います。
+</Step>
+</Steps>
+
+<Cards>
+  <Card title="フラクショナルインデックス" href="/ja/docs/math/fractional-indexing" description="番号を振り直さずにリストとボードの列を並べる。" />
+  <Card title="リトルの法則" href="/ja/docs/math/littles-law" description="仕掛かり中の仕事、スループット、時間。" />
+  <Card title="SLO の数学" href="/ja/docs/math/slo" description="エラーバジェットと可用性。" />
+  <Card title="キャパシティの計算" href="/ja/docs/reliability/capacity" description="前提を明示した DoubleA の見積もり。" />
+</Cards>

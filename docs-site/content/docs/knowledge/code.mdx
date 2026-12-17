@@ -1,0 +1,153 @@
+---
+title: Code indexing
+description: How context-svc snapshots a repository, parses it with tree-sitter, stores chunks and blobs, and analyses the code graph.
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/repos/" />
+  <Src path="services/context-svc/app/code/indexer.py" />
+  <Src path="services/context-svc/app/code/languages.py" />
+  <Src path="services/context-svc/app/code/extract.py" />
+  <Src path="services/context-svc/app/code/configs.py" />
+  <Src path="services/context-svc/app/code/build.py" />
+  <Src path="services/context-svc/app/code/analysis.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+</Sources>
+
+This page answers: what happens between "connect a repository" and "agents can ask who calls this function"?
+The indexer reads one snapshot of the code, writes a code graph into Neo4j, keeps file contents in MinIO,
+and runs a graph analysis on top.
+
+<Callout type="info" title="Status">
+The indexer, the analysis and the local-folder source run today and are tested.
+The GitHub App source is <Status value="in-progress" />: it is covered by unit tests, but a run against a real App installation is still open in the U4 plan.
+</Callout>
+
+## Pipeline
+
+```mermaid
+flowchart TD
+  T["trigger<br/>repos.index, repository event, restart"] --> Q["job queue<br/>one repository at a time"]
+  Q --> P{"provider"}
+  P -- github --> G["read token from work-svc<br/>head commit, tarball, safe extract"]
+  P -- local --> L["folder under REPO_LOCAL_ROOTS"]
+  G --> W["walk and skip rules"]
+  L --> W
+  W --> H["sha256 per file<br/>unchanged: skip"]
+  H --> X["tree-sitter and config parsers"]
+  X --> B[("MinIO<br/>blobs/sha256")]
+  X --> N["Neo4j: File, definitions, Chunks<br/>40 files per write"]
+  N --> R["repo-wide links<br/>imports, DependsOn, orphans"]
+  R --> A["NetworkX analysis"]
+  A --> E["status to work-svc<br/>wake the embedder"]
+```
+
+## 1. What starts a job
+
+- the `repos.index` RPC from work-svc;
+- a `repository` event that is `created`, or `updated` with `changes.sync_requested`;
+- a restart: the queue lives in memory, so at startup context-svc asks work-svc for repositories still `pending` or `indexing` and queues them again.
+
+A `deleted` repository event removes its code graph and its snapshot cache.
+One worker indexes one repository at a time. A repository already queued or indexing is not queued twice.
+Progress goes back to work-svc through `repositories.status`: `indexing`, then `ready` (for example "212 files, 212 changed, 8.4s") or `error`.
+
+## 2. Sources and snapshots
+
+| Source | How the snapshot is made |
+|---|---|
+| GitHub | work-svc mints a read token for this one repository (`secrets.github_token`). context-svc never holds the App key. It reads the head commit, then streams `/repos/{full}/tarball/{sha}` in 1 MiB chunks. |
+| Local folder (dev) | the path must resolve under `REPO_LOCAL_ROOTS`. The sha is `git rev-parse HEAD` (10 s timeout), or `worktree-<UTC time>` without git. |
+
+GitHub snapshots are cached in `<cache_dir>/<repo_id>/<sha>/` with a `.complete` marker. The newest 2 are kept.
+
+**Snapshot safety** (`safe_extract`):
+- the download stops above 1.5 GB, and extraction stops with an error above 200,000 archive members;
+- only regular files and folders are written: symlinks, hard links and devices are skipped;
+- absolute paths, `..` parts and anything that resolves outside the target folder are skipped;
+- the walk later skips symlinks again.
+
+<Callout type="warn" title="Spec says refuse, code says skip">
+`specs/context-svc.md`: "tar extraction refuses links and escaping paths". The code skips such members silently and keeps extracting the rest.
+</Callout>
+
+## 3. Walk: which files are read
+
+- Folders in `code.ignore_dirs` (`.git`, `node_modules`, `.venv`, `dist`, `build`, `target`, …) and every dot-folder except `.github` are skipped.
+- Files matching `code.ignore_files` are skipped: lock files, minified JS, images, fonts, archives, **`.env` and `.env.*`**.
+  `.env.example` is allowed back in. A real `.env` is never read.
+- Empty files and files over 1,000,000 bytes are skipped.
+- A file with a NUL byte in its first 8192 bytes counts as binary and is skipped.
+
+## 4. Languages and what is extracted
+
+| Extensions | tree-sitter grammar |
+|---|---|
+| `.py` `.pyi` | Python |
+| `.js` `.mjs` `.cjs` `.jsx` | JavaScript |
+| `.ts` `.mts` `.cts` / `.tsx` | TypeScript / TSX |
+| `.go` / `.rs` / `.java` | Go / Rust / Java |
+
+The yaml also lists `code.languages`, but no code reads it: the extension map above decides.
+
+From each parsed file the indexer keeps:
+- **definitions**: classes, interfaces, functions, methods, variables, with qualified name, lines, signature (up to 240 chars), docstring (up to 400 chars), async and test flags, bases, decorators;
+- **calls** with a count and a kind (`direct`, `self`, `member`);
+- **imports**, resolved to files with a confidence: `EXTRACTED` (exact relative path), `INFERRED` (one file matches), `AMBIGUOUS` (several), or an external Module;
+- **endpoints**: Python route decorators (`.get`, `.post`, … `.api_route`) as HTTP, `.websocket`, `.method("x")` as JSON-RPC; Java `@GetMapping` and friends.
+
+**Configs** are parsed for facts, not code: `pyproject.toml`, `requirements*.txt`, `package.json`, `Cargo.toml`, `go.mod`, Dockerfiles,
+compose files, `.github/workflows/*.yml`, Makefiles and `*.env.example`. They give packages (with scope), services, workflows and jobs, scripts,
+and environment variable **names only**.
+
+## 5. Chunks, blobs and incremental updates
+
+**Chunks.** Every text file is cut into line windows for search: `chunk_lines: 60`, `chunk_overlap: 10`, so a new window starts every 50 lines.
+Each chunk keeps `start_line`, `end_line`, `path` and at most 8000 characters of text. A 120-line file gives 3 chunks: lines 1–60, 51–110, 101–120.
+Its kind is `code`, `config`, `doc` or `text`.
+
+**Blobs.** The full file goes to MinIO under `blobs/<sha256>` (bucket `doublea-code` by default). The key is the content hash,
+so the same content is stored once. If MinIO is down, indexing goes on and `code.file` stitches the text back from chunks.
+
+**Incremental.** The sha256 of each file is compared with `File.sha256` in Neo4j. Unchanged files are skipped.
+Changed files are written 40 at a time: old chunk vectors are saved, what the file owned is deleted, the new nodes are written,
+and chunks with the same text get their old vector back (no new embedding call). Removed files are deleted.
+
+<Callout type="warn" title="Spec says 60-line chunks">
+`specs/context-svc.md` says "60-line chunks". The config adds a 10-line overlap (`graph/context-graph.yaml`); `specs/rag-and-impact.md` states it.
+</Callout>
+
+## 6. Analysis
+
+After a run that changed or removed files, `analysis.py` loads the repository into a NetworkX `DiGraph`:
+File, Class, Interface, Function and Method nodes; `contains`, `imports`, `inherits` and `calls` edges.
+A call edge weighs `count / number of resolved targets`.
+
+Calls are resolved by name within one language family. Member calls on 80+ common names (`get`, `append`, `then`, `log`, …) are never resolved on purpose.
+One candidate gives `INFERRED`; 2–3 give `AMBIGUOUS` (all kept); more than 3 stay unresolved.
+
+| Result | Exact method in the code |
+|---|---|
+| Communities | `nx.community.louvain_communities(U, weight="weight", resolution=1.0, seed=42)` on the undirected graph; communities under 3 members dropped |
+| PageRank | a hand-written power iteration, not `nx.pagerank`: damping 0.85, 40 rounds, weighted, sink mass spread evenly |
+| Bridges | top 10 by `nx.betweenness_centrality(U, k, seed=42)`; `k = min(256, N)` samples only when N is over 2000 |
+| Core abstractions ("god nodes") | top 10 by degree, skipping files, tests and common names |
+| Import cycles | `nx.simple_cycles(F, length_bound=5)` on the file-import graph; stops at 200, keeps the 20 shortest |
+| Surprises | cross-file links scored by confidence, crossing top-level folders, crossing communities, periphery to hub; score 4 or more, top 10 |
+| Questions | "Why does X connect N areas?", "Is X covered by tests?", "Which X is meant?", "Is X still used?" |
+
+The results are written back: `degree`, `pagerank`, `betweenness`, `community`, `god` and `bridge` on each node;
+`Community` nodes (name, size, files, cohesion, hub) with `CommunityDependsOn` edges; `ImportCycle` nodes;
+and `Insight` nodes of kind `god_node`, `bridge`, `import_cycle`, `surprise`, `question` or `isolated`, each with a title and a "why".
+
+<Callout type="warn" title="PageRank is not from NetworkX">
+The spec lists PageRank under "Analysis (NetworkX)". Louvain, betweenness and cycles come from NetworkX; PageRank is the small loop in `_pagerank`.
+</Callout>
+
+<Cards>
+  <Card title="PageRank" href="/en/docs/math/pagerank" description="The power iteration, step by step." />
+  <Card title="Louvain" href="/en/docs/math/louvain" description="How communities are found." />
+  <Card title="Search" href="/en/docs/knowledge/search" description="How chunks and code nodes are found." />
+  <Card title="Context packs" href="/en/docs/knowledge/context-packs" description="code.callers, code.affected and friends." />
+</Cards>

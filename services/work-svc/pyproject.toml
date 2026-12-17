@@ -4,18 +4,20 @@ version = "0.1.0"
 requires-python = ">=3.15"
 dependencies = [
   "doublea-common",
-  "fastapi>=0.120",
+  "fastapi>=0.168",
   "uvicorn[standard]>=0.38",
   "pydantic[email]>=2.12",
   "pydantic-settings>=2.11",
-  "sqlalchemy[asyncio]>=2.0.44",
-  "asyncpg>=0.31",
+  "sqlalchemy[asyncio]>=2.1",
+  "asyncpg>=0.32",
   "redis>=7.0",
   "pyjwt>=2.10",
   "pwdlib[argon2]>=0.3",
   "httpx>=0.28",
   "minio>=7.2",
   "python-multipart>=0.0.20",
+  "alembic>=1.20",
+  "cedarpy>=4.12",
 ]
 
 [build-system]

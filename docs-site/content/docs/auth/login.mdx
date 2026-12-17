@@ -1,0 +1,167 @@
+---
+title: Login and tokens
+description: Login, the role picker, the single-use selection token, access-token claims and TTLs, revocation in Redis, Entra ID, sign-up and refresh tokens.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/session.py" />
+  <Src path="services/work-svc/app/middleware/tokens.py" />
+  <Src path="services/work-svc/app/middleware/providers.py" />
+  <Src path="services/work-svc/app/features/entra_login.py" />
+  <Src path="services/work-svc/app/utils/entra.py" />
+  <Src path="services/work-svc/app/schemas/session.py" />
+  <Src path="services/work-svc/app/config.py" />
+  <Src path="frontend/src/stores/auth.ts" />
+</Sources>
+
+This page answers: how does a person get an access token, what is inside it, how long does it live, and how is it
+taken back? One user can hold several login roles (for example platform admin and workspace admin), so login has a
+role picker.
+
+## Login with the role picker <Status value="built" />
+
+<Steps>
+<Step>
+### The UI asks which providers are on
+
+`GET /api/v1/auth/providers` returns a list such as `["local"]`. It is `AUTH_PROVIDERS` (default `local`) filtered to
+known providers. `entra` appears only when its `ENTRA_*` settings are set too.
+</Step>
+<Step>
+### The user logs in
+
+`POST /api/v1/auth/login` with `{provider: "local", email, password}`. The `local` provider lower-cases the email and
+checks an argon2 hash. A missing user, an inactive user, a user without a password or an agent all get the same
+401 "invalid email or password". Agents cannot log in.
+</Step>
+<Step>
+### work-svc lists the user's login roles
+
+`platform_admin` if `users.is_platform_admin`, plus one option per `workspace_members` row. Options are sorted by
+rank: platform_admin 100, workspace_admin 80, member 40, guest 10.
+
+- No option: 403 "no role granted; ask an admin to invite you".
+- One option: the access token comes back at once (`needs_role_selection: false`).
+- Several: a **selection token** and the options come back (`needs_role_selection: true`).
+</Step>
+<Step>
+### The user picks a role
+
+`POST /api/v1/auth/select-role` with `{selection_token, role, workspace_id?}`. work-svc decodes the token
+(`typ = role_selection`), marks it used in Redis, re-reads the user and the options, and issues the access token.
+A role the user does not hold is a 403 "role not granted".
+</Step>
+</Steps>
+
+```mermaid
+sequenceDiagram
+  participant UI as Browser
+  participant W as work-svc
+  participant DB as Postgres
+  UI->>W: POST /api/v1/auth/login (local, email, password)
+  W->>DB: users row by email
+  W->>W: argon2 verify (rehash if needed)
+  W->>DB: workspace_members + workspaces of the user
+  alt one role
+    W-->>UI: LoginOut with token (access JWT)
+  else several roles
+    W-->>UI: LoginOut with selection_token + roles
+  end
+```
+
+```mermaid
+sequenceDiagram
+  participant UI as Browser
+  participant W as work-svc
+  participant R as Redis
+  participant DB as Postgres
+  UI->>W: POST /api/v1/auth/select-role (selection_token, role, workspace_id)
+  W->>W: decode JWT, typ must be role_selection
+  W->>R: SET used:jti 1 NX EX 600
+  alt key already there
+    W-->>UI: 401 selection already used, log in again
+  else first use
+    W->>DB: user active? role options
+    W-->>UI: TokenOut (access_token, expires_at, role, workspace_id)
+  end
+```
+
+## What is inside a token
+
+All tokens are JWTs signed with HS256 and `JWT_SECRET` (at least 16 characters). Every token carries `iss`
+(`JWT_ISSUER`, default `doublea-work-svc`), `iat`, `exp` and `jti` (a random `uuid4` hex). `decode()` checks the
+signature, the issuer, the expiry and the `typ` claim.
+
+| Token | `typ` | Other claims | Lifetime | Setting |
+|---|---|---|---|---|
+| Access | `access` | `sub` (user id), `role`, `ws` (workspace id or null) | 480 min (8 h) | `ACCESS_TOKEN_MINUTES` |
+| Role selection | `role_selection` | `sub` | 5 min, and one use only | `ROLE_SELECTION_MINUTES` |
+| Agent run | `agent_run` | `sub`, `ws`, `run`, `project`, `issue` | 30 min, 60 for code runs | fixed in code |
+
+The agent run token is explained on [Agents in Cedar](/en/docs/auth/agents).
+
+The response of a login is `TokenOut`: `access_token`, `token_type: "bearer"`, `expires_at`, `role`, `workspace_id`.
+
+## Revocation, logout and role switch <Status value="built" />
+
+| Redis key | Value | TTL | Set by | Read by |
+|---|---|---|---|---|
+| `revoked:<jti>` | `"1"` | the token's remaining life, at least 1 s | `revoke()` in `token.py` | every request (`authenticate()`) |
+| `used:<jti>` | `"1"`, `NX` | 600 s | `select-role` | the same `SET NX`: a second use fails |
+
+- **Logout**: `POST /api/v1/auth/logout` (Bearer) writes `revoked:<jti>` and returns 204.
+- **Switch role**: `POST /api/v1/auth/switch-role` (Bearer) with a `RoleOption`. work-svc checks the role is still
+  held, revokes the old `jti` and returns a new `TokenOut`. No new login is needed.
+- **Role removed by an admin**: no revocation is needed. The middleware compares the token role with the database on
+  every request and answers 401 "role no longer granted".
+- `GET /api/v1/auth/me` returns the user, role, workspace, Cedar-allowed `permissions`, team and project roles and
+  `available_roles` (the options for the switcher).
+
+## Microsoft Entra ID (R60) <Status value="in-progress" />
+
+The code is in work-svc and has tests (`tests/test_entra.py`). It is off unless `AUTH_PROVIDERS` lists `entra` and
+`ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID` and `ENTRA_CLIENT_SECRET` are set.
+
+1. `GET /api/v1/auth/entra/start` redirects to Microsoft (OIDC authorization code + PKCE). State, nonce and the PKCE
+   verifier wait in Redis as `entra:state:<state>` for 600 s. A short-lived HttpOnly cookie binds the attempt to the
+   browser that started it.
+2. Microsoft redirects to `GET /api/v1/auth/entra/callback`. work-svc reads the state with `GETDEL` (one use), checks
+   the binding cookie, swaps the code for tokens and checks the ID token: RS256 signature from the tenant's keys,
+   issuer, audience, expiry, nonce and tenant.
+3. The `entra` provider maps the `oid` claim to `users.external_id`. On the first Microsoft sign-in, an active human
+   user with the same email and no Microsoft link gets linked. It never creates users or roles.
+4. The callback stores a one-time `entra:ticket:<ticket>` in Redis (60 s) and redirects to
+   `<PUBLIC_URL>/auth/callback?t=<ticket>` (or `?error=cancel|failed|denied`). The SPA posts the ticket to
+   `POST /api/v1/auth/entra/redeem` and gets the same `LoginOut` as a password login, role picker included. The
+   ticket works once, and only with the `dx_app_bind` cookie of the browser that started. No token is put in a URL.
+
+<Callout type="warn" title="Not run against a real tenant">
+`specs/auth.md` describes this flow, and the code matches it. No run against a real tenant is recorded in the repo.
+</Callout>
+
+## Sign-up (R60) <Status value="planned" />
+
+The frontend has a Sign Up tab (email only). work-svc has **no sign-up route** yet, so the form says it is not set up.
+
+## Refresh tokens (R64) <Status value="in-progress" />
+
+R64 asks for a short-lived access token plus a refresh token in an HttpOnly first-party cookie. Today:
+
+- work-svc has **no refresh token and no `/api/v1/auth/refresh` route**. `TokenOut` has only the access token.
+- The frontend store (`frontend/src/stores/auth.ts`) is ready: it calls `POST /api/v1/auth/refresh`, keeps one
+  refresh in flight per browser and syncs tabs. While work-svc answers 404/405 it falls back to the old mode (token
+  in `localStorage`).
+
+## No agent console (R88)
+
+The OpenClaw console gate (R42: `/console-auth/*`, the `dx_console` cookie, Cedar `openclaw.console`) was removed
+with OpenClaw in R88 step 1. The app's own sign-in above stays. Chat and plan runs go to OpenClaw Enterprise (R88);
+oce-svc reaches it with a service key (`OCC_API_KEY`), and its Console is for operators only. Plan: <Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />
+
+<Cards>
+  <Card title="Cedar policies" href="/en/docs/auth/cedar" description="What the role in the token lets you do." />
+  <Card title="Agents in Cedar" href="/en/docs/auth/agents" description="Run tokens for agent tool calls." />
+  <Card title="Redis" href="/en/docs/data/redis" description="All Redis keys with their TTLs." />
+  <Card title="Feature flags" href="/en/docs/config/flags" description="AUTH_PROVIDERS, NON_AGENTIC and other settings." />
+</Cards>

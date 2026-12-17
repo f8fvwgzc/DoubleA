@@ -1,0 +1,153 @@
+---
+title: Queries and indexes
+description: The indexes and constraints work-svc has today, how lists are loaded and filtered by Cedar, sort_order and pagination, and the R48, R49 and R52 targets.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/models/" />
+  <Src path="services/work-svc/migrations/versions/" />
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+</Sources>
+
+This page answers: how does work-svc read lists today, which indexes back those reads, and what is still a target?
+The first half is the code as it is. The second half (R48, R49, R52) is mostly planned.
+
+## Indexes and constraints today <Status value="built" />
+
+Every table has a primary key on `id` (UUIDv7), except `activity_log` (`BIGINT` identity) and the two link tables
+(composite keys). Besides the keys, the migrations create these:
+
+| Table | Indexes (single column unless shown) | Unique |
+|---|---|---|
+| `users` | `email` (unique index) | `agent_key` |
+| `workspaces` | – | `slug` |
+| `workspace_members` | `workspace_id`, `user_id` | `(workspace_id, user_id)` |
+| `teams` | `workspace_id` | `(workspace_id, key)` |
+| `team_members` | `team_id`, `user_id` | `(team_id, user_id)` |
+| `projects` | `team_id` | – |
+| `project_members` | `project_id`, `user_id` | `(project_id, user_id)` |
+| `milestones` | `project_id` | – |
+| `cycles` | `team_id` | `(team_id, number)` |
+| `labels` | `workspace_id` | – |
+| `issues` | `team_id`, `project_id`, `cycle_id`, `identifier`, `status`, `assignee_id` | `(team_id, number)` |
+| `issue_labels` | – | primary key `(issue_id, label_id)` |
+| `tasks`, `comments` | `issue_id` | – |
+| `attachments` | `issue_id`, `ix_attachments_issue_sha256 (issue_id, sha256)` | – |
+| `issue_relations` | `issue_id`, `related_issue_id` | `(issue_id, related_issue_id, type)` |
+| `views` | `workspace_id` | – |
+| `favorites` | `user_id` | `(user_id, target_type, target_id)` |
+| `notifications` | `user_id` | – |
+| `issue_subscriptions` | – | primary key `(issue_id, user_id)` |
+| `activity_log` | `ix_activity_ws_id (workspace_id, id)` | – |
+| `artifacts` | `team_id`, `project_id`, `issue_id` | – |
+| `repositories` | `workspace_id` | `(workspace_id, provider, full_name)` |
+| `workspace_secrets` | – | `(workspace_id, kind)` |
+
+Two composite indexes are not unique constraints. `ix_activity_ws_id` serves catch-up:
+`WHERE workspace_id = ? AND id > ? ORDER BY id`. `ix_attachments_issue_sha256` finds an identical upload on the same
+issue (added 2026-12-17). There are **no partial, covering or BRIN indexes**.
+
+## How lists are loaded today <Status value="built" />
+
+### The workspace issue list
+
+`GET /api/v1/workspaces/{ws_id}/issues` returns every open issue of the workspace. The UI caches it once and
+filters in memory. It costs one Cedar check and three SQL statements, whatever the number of issues:
+
+```mermaid
+flowchart LR
+  A["GET /workspaces/:ws/issues"] --> B{"Cedar<br/>workspace.read"}
+  B -- deny --> X["403"]
+  B -- allow --> Q1["Q1: issues JOIN teams<br/>workspace, not archived<br/>ORDER BY priority, LIMIT 5000"]
+  Q1 --> Q2["Q2: labels of those issues<br/>selectin, one IN query"]
+  Q2 --> Q3["Q3: task counts<br/>GROUP BY issue_id"]
+  Q3 --> R["list of IssueOut"]
+```
+
+`issues` has no `workspace_id` column, so Q1 joins `teams` on `team_id`. The same code serves
+`POST /api/v1/workspaces/{ws_id}/issues/search` with filters (team, project, milestone, cycle, status, priority,
+assignee, labels, text `ILIKE`) and an order: `priority`, `updated`, `created`, `estimate` or `due_date`.
+
+### Filtering by Cedar in one call
+
+When each row needs its own decision, routes use `authz.keep(db, p, action, rows, to_entity)`. It builds one
+(action, resource) pair per row and makes **one** `is_authorized_batch` call. Used by:
+
+- artifact lists (`artifact.read`, `app/features/files.py`);
+- search hits from context-svc (`issue.read`, `project.read`, `artifact.read`, `app/features/search.py`);
+- the agent RPC `issues.list`: it reads up to 3 times the limit (limit at most 50), then keeps the readable rows.
+
+Whole-workspace lists (issues, teams, labels) need no per-row filter: one `workspace.read` check covers them,
+because every member may read the whole workspace (`workspace-read` in `member.cedar`).
+
+### Other loads
+
+- Project milestones and issue labels use SQLAlchemy `selectin` loading: one extra `IN` query per list, not per row.
+- The issue number comes from `teams.issue_seq`, read under `SELECT … FOR UPDATE` on the team row.
+
+## `sort_order` <Status value="built" />
+
+`sort_order` is a **`Float` column, default 0**, on `issues`, `tasks`, `projects`, `milestones` and `favorites`.
+
+- Issues: `IssueCreate` has no `sort_order` (it stays 0); `IssueUpdate` accepts any float.
+- The `priority` order is `nullif(priority, 0) ASC NULLS LAST, sort_order, updated_at DESC`.
+- Tasks are listed by `sort_order, created_at`; projects by `sort_order, name`.
+- Accepted agent task proposals get `sort_order = 0 … n-1`.
+- The server stores the float the client sends. No server code computes midpoints or rebalances.
+
+Why a float works for drag-and-drop, and when it runs out of precision:
+[Fractional indexing](/en/docs/math/fractional-indexing).
+
+## Pagination <Status value="built" />
+
+REST lists use caps, not cursors:
+
+| Read | Limit | Paging |
+|---|---|---|
+| Workspace issues, issue search | 5000 | none |
+| Notifications | 200 | none |
+| Realtime catch-up (`/sync`, SSE, WebSocket) | 1000 events | more than 1000 → `reset` (full refetch) |
+| RPC `sync.events` | `min(limit, 1000)` | by `sync_id` |
+| RPC `sync.export` | `min(limit, 1000)` | **keyset**: `id > after`, ordered by `id` (UUIDv7 is time-ordered) |
+
+`sync.export` is the only keyset-paged read today, and only for services.
+
+## Targets (R48, R49, R52)
+
+<Callout type="info" title="Targets, not facts">
+The items below are requirements. Where the code already does part of one, the row says so.
+</Callout>
+
+| Requirement | What it asks | Status today |
+|---|---|---|
+| R48 No N+1 | set-based joins | <Status value="in-progress" /> issue lists batch labels and task counts; no general rule yet |
+| R48 | per-request batched loaders (DataLoader) | <Status value="planned" /> none |
+| R48 | Redis caching with exact invalidation | <Status value="planned" /> work-svc caches nothing in Redis |
+| R49 | composite, partial, covering, BRIN indexes per query | <Status value="planned" /> only the indexes above (2 composite, no partial, covering or BRIN) |
+| R49 | keyset pagination | <Status value="planned" /> only `sync.export` |
+| R49 | checked query plans | <Status value="planned" /> no plans or plan tests in the repo |
+| R49 | denormalized counters | <Status value="in-progress" /> `teams.issue_seq` only |
+| R52 | kanban and list first load: columns by status, counts and metadata in one request, then deltas | <Status value="planned" /> no board endpoint; deltas exist (realtime `sync` frames) |
+
+How they would be met and measured:
+
+1. **N+1**: count SQL statements per request in tests (for example a SQLAlchemy event hook) and fail when a list
+   route grows with its row count.
+2. **Indexes**: write the query first, then the index for it; check with `EXPLAIN (ANALYZE, BUFFERS)` on seeded data.
+   Candidates come from today's queries: issues by workspace and `archived_at IS NULL` (partial), notifications by
+   `user_id` ordered by `created_at` (composite), `activity_log` by time (BRIN).
+3. **Keyset pagination**: replace the 5000 and 200 caps with `(sort key, id) > (last sort key, last id)` cursors.
+4. **R52 first load**: one route that returns the board columns, per-status counts and the people, labels, projects,
+   cycles and milestones the cards need; then the realtime stream keeps it fresh.
+
+<Cards>
+  <Card title="Redis" href="/en/docs/data/redis" description="What Redis holds today, and the planned caches." />
+  <Card title="Fractional indexing" href="/en/docs/math/fractional-indexing" description="The math behind sort_order." />
+  <Card title="Realtime" href="/en/docs/api/realtime" description="sync frames, catch-up and reset." />
+  <Card title="Cedar policies" href="/en/docs/auth/cedar" description="authz.check and authz.keep." />
+</Cards>

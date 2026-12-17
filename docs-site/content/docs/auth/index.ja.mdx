@@ -1,0 +1,151 @@
+---
+title: 認証と Cedar
+description: work-svc がリクエストごとにトークンを検証し、Principal を組み立て、許可・拒否の判断をすべて Cedar に任せる仕組み。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/middleware/principal.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/middleware/cedar.py" />
+  <Src path="services/work-svc/policies/" />
+  <Src path="specs/auth.md" />
+</Sources>
+
+このページでは 1 つの問いに答えます。HTTP リクエストが work-svc に届いてからルートが実行されるまでに、何が起きるのか。
+担当するレイヤーは 2 つです。**トークンミドルウェア**が呼び出し元を特定し、**Cedar** が呼び出し元に何を許すかを決めます。
+
+## 2 つのレイヤー
+
+| レイヤー | ファイル | 答える問い | 失敗時 |
+|---|---|---|---|
+| トークンミドルウェア | `app/middleware/token.py` | 呼び出し元は誰か。トークンはまだ有効か。 | 401 |
+| Cedar (PARC) | `app/middleware/authz.py`, `cedar.py`, `policies/` | この呼び出し元は、このリソースにこのアクションを実行してよいか。 | 403 |
+
+Python 側はルールを一切持ちません。`authz.py` はデータベースの行を Cedar エンティティに変換し、エンジンに問い合わせるだけです（R22）。
+
+## リクエストの流れ
+
+<Steps>
+<Step>
+### ミドルウェアがリクエストを検査するか決める
+
+`TokenMiddleware` はシンプルな ASGI クラスで、`app/main.py` で一度だけ追加されます。次の 3 種類のリクエストは
+何もせずに通します。HTTP 以外のスコープ（つまりすべての WebSocket）、`PUBLIC` セットに含まれるパス、そしてすべての `OPTIONS` リクエストです。
+</Step>
+<Step>
+### Bearer トークンを読む
+
+`Authorization` ヘッダーを読み、`Bearer ` プレフィックスを取り除きます。トークンが空なら 401 "not authenticated" です。
+</Step>
+<Step>
+### `authenticate()` が決まった順序でトークンを検証する
+
+1. JWT がデコードできること。HS256、正しい発行者、期限内、`typ = "access"`。そうでなければ 401 "invalid token: …"。
+2. Redis に `revoked:<jti>` がないこと。あれば 401 "token revoked"。
+3. ユーザーが存在し、有効であること。そうでなければ 401 "user disabled"。
+4. トークンのロールが `platform_admin` なら、`users.is_platform_admin` がまだ true であること。
+5. トークンがワークスペース（`ws`）を指定しているなら、そのワークスペースでのユーザーの `workspace_members.role` がまだトークンのロールと一致すること。
+
+手順 4 と 5 は 401 "role no longer granted" で失敗します。そのため、ロールを外すと次のリクエストからアクセスできなくなります。
+</Step>
+<Step>
+### Principal を保存する
+
+成功すると、ミドルウェアは `scope["state"]["principal"]` をセットします。ルートは依存関係 `current(request)` でこれを受け取ります。
+失敗した場合は、ルートが動く前に `{"detail": …}` を返します。
+</Step>
+<Step>
+### ルートが行を読み込み、Cedar に問い合わせる
+
+ルートは `app/utils/access.py` を通して行を読み込みます（行がなければ 404）。その後
+`authz.check(db, p, "issue.update", authz.issue(i, t))` を呼びます。拒否されると 403 `Cedar denied 'issue.update'` です。
+</Step>
+</Steps>
+
+認証付きリクエスト 1 件あたりのコストは、Redis の `EXISTS` が 1 回と、Postgres の読み取りが 1〜2 回です（ユーザーと、
+トークンにワークスペースがある場合はメンバーシップの行）。
+
+```mermaid
+flowchart TD
+  A["HTTP リクエスト"] --> B{"WebSocket、OPTIONS、<br/>または公開パス?"}
+  B -- はい --> P["principal なしで<br/>ルートを実行"]
+  B -- いいえ --> C["Authorization: Bearer を読む"]
+  C --> D{"JWT は有効?<br/>HS256 · iss · exp · typ=access"}
+  D -- いいえ --> E["401"]
+  D -- はい --> F{"Redis に revoked:jti がある?"}
+  F -- はい --> E
+  F -- いいえ --> G{"Postgres: ユーザーは有効、<br/>ロールはまだ付与済み?"}
+  G -- いいえ --> E
+  G -- はい --> H["state.principal = Principal"]
+  H --> I["ルートが行を読み込む<br/>utils/access.py"]
+  I --> J{"Cedar が判断"}
+  J -- deny --> K["403 Cedar denied"]
+  J -- allow --> L["ハンドラーを実行"]
+```
+
+## 公開パス
+
+次のパスはミドルウェアを通りません。一覧は `token.py` の `PUBLIC` セットを現状のまま写したものです。
+
+| パス | 公開している理由 |
+|---|---|
+| `/healthz` | 死活監視 |
+| `/docs`, `/docs/oauth2-redirect`, `/openapi.json` | Swagger UI と OpenAPI ファイル |
+| `/api/v1/config` | ログイン前に UI が `non_agentic` とログインプロバイダーを読むため |
+| `/api/v1/auth/login`, `/api/v1/auth/select-role`, `/api/v1/auth/providers` | トークンがまだないログイン手順 |
+| `/api/v1/auth/entra/start`, `/api/v1/auth/entra/callback` | Microsoft サインインのリダイレクト（R60） |
+| `/api/v1/auth/entra/redeem` | 使い捨てのサインインチケットをログインに換えます。1 回だけ、開始したブラウザでのみ使えます |
+| `/rpc`, `/rpc/methods` | サービス間の JSON-RPC。`SERVICE_RPC_TOKEN` が設定されていれば `x-service-token` が必要です。Ingress はここへルーティングしません |
+
+WebSocket は一覧に含まれていません。`/api/v1/ws` が通るのは、ミドルウェアが HTTP 以外のスコープをスキップするためです。その後
+WebSocket ハンドラーが、最初のフレームで受け取ったトークンを使って同じ `authenticate()` を呼びます。
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/auth.md` は `/api/v1/ws` を公開パスとしており、`/docs/oauth2-redirect`、`/rpc/methods`、
+`/api/v1/auth/entra/redeem` が抜けています。実際に動いているのは上記のコードです。
+</Callout>
+
+## Principal
+
+`Principal` は `app/middleware/principal.py` にあるデータクラスです。リクエストの残りの処理では、これが呼び出し元を表します。
+
+<TypeTable
+  type={{
+    user_id: { type: 'UUID', description: 'users の行（人またはエージェント）。', required: true },
+    role: { type: 'Role', description: 'トークンのログインロール。platform_admin、workspace_admin、member、guest のいずれか。', required: true },
+    workspace_id: { type: 'UUID | None', description: 'トークンのクレーム ws が示すアクティブなワークスペース。', required: true },
+    jti: { type: 'str', description: 'トークン ID。トークンの失効に使います。', required: true },
+    exp: { type: 'int', description: 'トークンの有効期限（Unix 秒）。', required: true },
+    kind: { type: 'UserKind', description: 'human または agent。' },
+    cedar: { type: 'dict | None', description: 'Cedar の User エンティティ。リクエストごとに 1 回だけ組み立てます。' },
+  }}
+/>
+
+ほかに `email`、`name`、`is_platform_admin` も持ちます。チームとプロジェクトのメンバーシップは、アクティブなワークスペース内で
+リクエストごとに 1 回だけ遅延ロードされます（`Principal.memberships()`）。
+
+## 判断するのは Cedar
+
+ルートは 2 つの形で Cedar に問い合わせます。
+
+- `authz.check(db, p, action, resource)`：1 件の判断。拒否なら 403。
+- `authz.keep(db, p, action, rows, to_entity)`：1 回のバッチ呼び出しでリストを絞り込みます。
+
+どちらも `cedar.decide()` を通り、これは `cedarpy.is_authorized_batch` の 1 回の呼び出しです。詳しくは
+[Cedar ポリシー](/ja/docs/auth/cedar) を参照してください。
+
+<Callout type="warn" title="Python 側の判断がまだ残っている">
+R22 は「Python でロールをチェックしない」と定めています。現在のコードにはまだいくつか残っています。チームオーナーは自分が作成したエージェントしか
+編集できない（`agents.py`、`may_create`）。ランを開始した人（または `agent.manage`）だけがそのランを操作できる（`agent_runs.py`、
+`owned_run`）。プライベートビューはオーナー単位で隠される（`views.py`）。`secrets.run_credentials` はリポジトリがランのチームに
+属しているかを確認する（`agent_rpc.py`）。
+</Callout>
+
+<Cards>
+  <Card title="ログインとトークン" href="/ja/docs/auth/login" description="ロール選択、JWT クレーム、有効期間、失効。" />
+  <Card title="Cedar ポリシー" href="/ja/docs/auth/cedar" description="PARC、エンティティ、アクショングループ、ポリシーファイル、テスト。" />
+  <Card title="Cedar におけるエージェント" href="/ja/docs/auth/agents" description="ユーザーとしてのエージェント、ラントークン、authz.rules。" />
+  <Card title="Redis" href="/ja/docs/data/redis" description="revoked: と used: のキー、そのほかすべての Redis の用途。" />
+</Cards>

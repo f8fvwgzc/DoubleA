@@ -1,0 +1,197 @@
+---
+title: One request, step by step
+description: How a write travels from the browser to Postgres and back to every open tab, and how services call each other.
+status: mixed
+---
+
+<Sources>
+  <Src path="frontend/vite.config.ts" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+</Sources>
+
+This page follows one real write: a user moves an issue to `Done`. It answers what happens at each hop,
+in order, and how the change reaches every other open tab. The second half shows how the services call
+each other over JSON-RPC.
+
+## The write, end to end
+
+The example is `PATCH /api/v1/issues/{issue_id}` with body `{"status": "Done"}` (route `update_issue` in
+<Src path="services/work-svc/app/features/issues.py" />).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant P as Vite proxy
+  participant M as Token middleware
+  participant R as Route update_issue
+  participant C as Cedar
+  participant DB as Postgres
+  participant RD as Redis
+  participant T as Other tabs
+  B->>P: PATCH /api/v1/issues/ID + Bearer JWT
+  P->>M: forward to work-svc :8100
+  M->>RD: EXISTS revoked:jti
+  M->>DB: user active, role still granted
+  M->>R: principal in request state
+  R->>C: issue.update on this Issue
+  C-->>R: allow
+  R->>DB: UPDATE issue + INSERT activity_log, one COMMIT
+  R->>RD: PUBLISH ws:workspace_id (sync frame)
+  RD-->>T: frame over SSE or WebSocket
+  R-->>B: 200 + full issue
+```
+
+<Steps>
+<Step>
+
+### Proxy or ingress
+
+In dev the Vite server forwards every `/api` path to `API_URL` (default `http://127.0.0.1:8100`), WebSockets
+included (`ws: true`). work-svc has no CORS middleware, so the browser must go through this proxy.
+Later an F5 ingress does the same job, with nginx standing in for it locally. <Status value="in-progress">local ingress</Status>
+
+</Step>
+<Step>
+
+### Token middleware
+
+`TokenMiddleware` runs before any route. It skips WebSockets, `OPTIONS` requests and a short `PUBLIC` list
+(health, login, `/api/v1/config`, `/rpc`, …). Otherwise `authenticate()` checks, in order:
+
+1. a token is present;
+2. it decodes as an HS256 JWT of type `access`, with the right issuer;
+3. Redis has no `revoked:<jti>` key (logout and role switch set it);
+4. the user exists and is active;
+5. the role in the token is still granted (platform admin flag, or the current `workspace_members.role`).
+
+Any failure returns `401 {"detail": …}` and the route never runs. Success stores a `Principal` on the request.
+That is one Redis `EXISTS` and one or two Postgres reads per request.
+
+</Step>
+<Step>
+
+### Cedar decides
+
+The route loads the issue and its team, then calls `authz.check(db, p, "issue.update", authz.issue(i, t))`.
+Python only builds the entities (Principal, Action, Resource, Context) and calls `cedarpy` once. A deny
+returns `403 "Cedar denied 'issue.update'"`. The Context carries `agentic` (the inverse of `NON_AGENTIC`) and the
+active workspace. Details: [Cedar](/en/docs/auth/cedar).
+
+</Step>
+<Step>
+
+### Postgres write and `events.commit`
+
+The route changes the row, then calls `events.commit(...)`. In <Src path="services/work-svc/app/events.py" />:
+
+1. add an `activity_log` row and `flush`: its id is the **sync_id**;
+2. `COMMIT`: the issue change and its activity row land in **one transaction**;
+3. `PUBLISH ws:<workspace_id>` with `{"type":"sync","sync_id",…,"data"}`;
+4. hand the same event to the context-svc queue (`context_sync.push`);
+5. `PUBLISH user:<user_id>` for each queued notification.
+
+A failed publish is logged and swallowed. Realtime is best effort; the durable record is `activity_log`.
+
+</Step>
+<Step>
+
+### Fan-out to every client
+
+Each open tab holds one stream: `GET /api/v1/stream?ws=…&since=…` (SSE, Bearer header) or `/api/v1/ws`
+(WebSocket, the first frame carries the token). The stream subscribes to `ws:<workspace_id>` and
+`user:<user_id>`, sends missed rows from `activity_log`, then `{"type":"ready"}`, then live frames.
+Live `sync` frames with a `sync_id` at or below the last one sent are dropped. A quiet stream gets a ping
+every 15 s. More than 1000 missed rows gives `{"type":"reset"}`: reload instead of replay.
+Details: [Realtime](/en/docs/api/realtime).
+
+</Step>
+<Step>
+
+### Response
+
+The route returns the full updated issue with `200`. The tab that made the change gets it twice: in the
+response and as a `sync` frame.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Not every write goes through events.commit">
+`specs/api.md` says every write appends one `activity_log` row. Today some writes call `db.commit()` directly,
+with no activity row and no realtime frame: attachment upload (`files.py`), views (`views.py`), inbox
+notifications and favorites (`inbox.py`) and admin user writes (`admin.py`).
+</Callout>
+
+<Callout type="info" title="No outbox yet">
+R50 asks for a transactional outbox with a relay. It is <Status value="planned" />. Today the Redis publish
+happens after the commit, so a Redis outage loses live frames. Clients recover with `since=` catch-up, and
+context-svc recovers with `sync.events`. See [Outbox](/en/docs/data/outbox).
+</Callout>
+
+## Service to service: JSON-RPC
+
+Every Python service serves `POST /rpc` (JSON-RPC 2.0, named params only) and `GET /rpc/methods`. The shared
+server and client live in <Src path="libs/common/doublea_common/jsonrpc.py" />.
+
+- `/rpc` is on work-svc's `PUBLIC` list: it needs no user token.
+- The ingress **never** routes `/rpc`. That is the first fence.
+- The second fence is `SERVICE_RPC_TOKEN`. When it is set, every call must carry the header
+  `x-service-token` with the same value (compared with `hmac.compare_digest`). A wrong or missing header
+  gives JSON-RPC error `-32003 "service token required"` with HTTP 200. When it is empty, the check is off.
+- `JsonRpcClient` adds the header by itself when the variable is set.
+
+### Sync to context-svc
+
+```mermaid
+sequenceDiagram
+  participant W as work-svc
+  participant Q as in-process queue
+  participant C as context-svc
+  W->>Q: push(envelope) after COMMIT
+  Q->>C: graph.ingest(events) batch of up to 200 or 200 ms
+  C-->>Q: ok
+  Note over Q,C: 3 tries (0.5 s, 1 s, 2 s), then the batch is dropped
+  loop every 30 s and at start
+    C->>W: sync.events(since=watermark)
+    W-->>C: missed events from activity_log
+  end
+```
+
+The push never blocks or fails the user's request. If context-svc is down, its own catch-up loop pulls the
+gap later. Details: [Knowledge sync](/en/docs/knowledge/sync).
+
+### Agent tool calls
+
+With agents on, work-svc starts a run in oce-svc (`runs.start`) and passes a **run token**: a JWT of type
+`agent_run`, 30 minutes (60 for code runs). The token never enters the sandbox.
+
+```mermaid
+sequenceDiagram
+  participant X as Codex sandbox
+  participant O as oce-svc
+  participant W as work-svc
+  participant C as Cedar
+  X->>O: POST /mcp tools/call issues_get (per-run key)
+  O->>W: issues.get(run_token, issue_id), x-service-token if set
+  W->>W: verify run token, agent still a member
+  W->>C: issue.read, agent as principal
+  C-->>W: allow
+  W-->>O: issue fields
+  O-->>X: tool result
+```
+
+Chat and plan runs go to OpenClaw Enterprise (R88): oce-svc sends these tools as client function tools in each chat
+request and runs every call itself. Every call is checked by Cedar in work-svc; oce-svc only filters the list first. Details: [Agent runs](/en/docs/agents/runs).
+
+<Cards>
+  <Card title="Token middleware and login" href="/en/docs/auth/login" description="Tokens, roles, the role picker." />
+  <Card title="Cedar" href="/en/docs/auth/cedar" description="Policies, PARC entities and guards." />
+  <Card title="Realtime frames" href="/en/docs/api/realtime" description="SSE and WebSocket frames, catch-up, reset." />
+  <Card title="work-svc JSON-RPC" href="/en/docs/api/rpc-work" description="Every method other services call." />
+</Cards>

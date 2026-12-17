@@ -1,0 +1,10 @@
+{
+  "title": "認証と Cedar",
+  "icon": "ShieldCheck",
+  "pages": [
+    "index",
+    "login",
+    "cedar",
+    "agents"
+  ]
+}

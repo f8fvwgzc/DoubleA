@@ -1,0 +1,120 @@
+---
+title: Redis
+description: Every Redis key and channel DoubleA uses today, with values and TTLs from the code, and the planned caches.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/utils/redis.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/features/session.py" />
+  <Src path="services/work-svc/app/utils/entra.py" />
+  <Src path="services/work-svc/app/features/entra_login.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="services/oce-svc/app/utils/redis.py" />
+  <Src path="services/context-svc/app/utils/rcache.py" />
+  <Src path="services/context-svc/graph/context-graph.yaml" />
+</Sources>
+
+This page answers: what does DoubleA keep in Redis, under which names, and for how long? Redis is never the record
+of anything durable. It holds short-lived security keys, the realtime fan-out, oce-svc's run machinery and
+context-svc's embedding cache.
+
+## One Redis, three prefixes
+
+All three services talk to the same Redis (Docker Compose, default port `6389`, database `0`). The key prefix tells
+them apart.
+
+```mermaid
+flowchart LR
+  W["<b>work-svc</b><br/>no prefix"] -->|"revoked:, used:,<br/>entra:state:, entra:ticket:"| R[("Redis :6389 / db 0")]
+  W -->|"PUBLISH ws:, user:"| R
+  O["<b>oce-svc</b><br/>oce:"] -->|"queue, streams, leases,<br/>slots, control, secrets,<br/>settings generation"| R
+  C["<b>context-svc</b><br/>ctx:"] -->|"embedding cache"| R
+  R -->|"SUBSCRIBE"| S["SSE / WebSocket<br/>per client"]
+```
+
+| Service | Client | Notes |
+|---|---|---|
+| work-svc | one shared `Redis.from_url(redis://REDIS_HOST:REDIS_PORT/0, decode_responses=True)` | errors on publish are logged and ignored |
+| oce-svc | same URL; `socket_timeout=60`, connect timeout 5 s, health check every 30 s | timeouts outlive `BLPOP` (5 s) and `XREAD BLOCK` (15 s) |
+| context-svc | `cache.redis` in `graph/context-graph.yaml`; socket and connect timeouts 0.5 s | fail-open: after an error, Redis is skipped for 30 s |
+
+## work-svc keys <Status value="built" />
+
+| Key | Value | TTL | Written by | Read by |
+|---|---|---|---|---|
+| `revoked:<jti>` | `"1"` | remaining token life, at least 1 s | logout, switch-role (`revoke()`) | every request (`authenticate()`) |
+| `used:<jti>` | `"1"`, `SET NX` | 600 s | `POST /api/v1/auth/select-role` | the same `SET NX`: a second use fails |
+| `entra:state:<state>` | JSON: nonce, PKCE verifier, purpose, next URL, redirect URI, browser-binding hash | 600 s | Entra `start` | Entra `finish`, with `GETDEL` (one use) |
+| `entra:ticket:<ticket>` | JSON: user id, hash of the `dx_app_bind` cookie | 60 s | Entra `callback` | `POST /api/v1/auth/entra/redeem`, with `GETDEL` (one use) |
+
+work-svc keeps **no cache** in Redis. The only cache it has is in-process: GitHub App installation tokens in a dict
+(`app/utils/github.py`).
+
+## work-svc pub/sub <Status value="built" />
+
+| Channel | Payload | Published by | Subscribed by |
+|---|---|---|---|
+| `ws:<workspace_id>` | `{"type":"sync","sync_id",…,"data"}` | `events.commit()` after the Postgres commit | every SSE / WebSocket connection of that workspace |
+| `user:<user_id>` | `{"type":"notification","data":NotificationOut}` | `events.commit()`, one per queued notification | every connection of that user |
+
+Each connection subscribes to both channels first, then reads the catch-up from Postgres, then streams live frames.
+Pub/sub keeps nothing: a client that was offline catches up from `activity_log`. See [Outbox](/en/docs/data/outbox).
+
+## oce-svc keys <Status value="built" />
+
+All keys start with `oce:`.
+
+| Key | Type and use | TTL or size |
+|---|---|---|
+| `oce:queue` | list of queued run ids (FIFO); workers `BLPOP` with a 5 s timeout | none |
+| `oce:queued` | set that de-duplicates the queue | none |
+| `oce:run:<id>:events` | stream of run events: `seq`, `type`, `data` | `MAXLEN ~20000`; expires 7 days after `run.finished` |
+| `oce:run:<id>:seq` | `INCR` counter for the event `seq` | 7 days after `run.finished` |
+| `oce:run:<id>:control` | pub/sub: `stop`, `pause`, `resume`, `message`, `approval` | – |
+| `oce:run:<id>:secrets` | hash with the `run_token` | `run_token_ttl_s` = 1800 s; deleted when the run ends |
+| `oce:mcp:<key>` | per-run MCP bridge key → run id | harness `timeout_s` + 3600 s + 600 s, renewed at each status change; deleted when the run ends |
+| `oce:run:<id>:mcp_calls` | tool-call counter when another instance serves `/mcp` | none set |
+| `oce:lease:<id>` | instance (`hostname:pid`) that runs the run | 30 s, renewed every 10 s |
+| `oce:slots:ws:<ws>`, `oce:slots:agent:<ws>:<key>` | running-run counters, changed by Lua scripts | harness `timeout_s` + 900 s, renewed every 10 s by the heartbeat of each run that holds a slot; deleted at 0 |
+| `oce:slot:<id>` | the run holds a concurrency slot. Whoever deletes this mark gives the slot back: the worker when the run ends, or the recovery after a crash. So a slot is given back exactly once | like the counters, renewed by the same heartbeat |
+| `oce:settings-gen:<ws>` | settings generation (`INCR` by `models.sync`); every oce-svc process re-reads the workspace's OpenAI settings when it changes | none |
+| `oce:occ:lock:<ws>`, `oce:occ:dirty:<ws>`, `oce:occ:lock:slots` | R88: one OpenClaw Enterprise sync per workspace at a time, a sync asked for while one runs, slot changes. A lock (`SET NX PX`) holds its owner's token, is renewed while held and is released only by that owner | 120 s (slots: 30 s), renewed while held |
+| `oce:occ:busy:<agent_id>` | R88: sorted set of runs in flight on an OCE Agent (lease → expiry); no stop or redeploy while it has members | a lease lives 90 s and its process renews it every 30 s, so a dead process's leases end by themselves. A lease that Redis lost under a live run is written again at the next renewal |
+| `oce:occ:seen:<agent_id>:<label>` | a time mark: when the last run that this OCC session holds was made. No mark: the last turns are sent; a mark: only later runs are sent. It moves once OCC sent anything in a run and never moves back. The label holds the person and the Agent revision (R90) | 30 days |
+| `oce:occ:seenlock:<agent_id>:<label>` | lock: the first request to an OCC session without a mark, one run at a time, so two runs that start together send the history once. Released when that request ends | 60 s, renewed while held; another run waits 20 s at most |
+
+Run events are also written to Postgres (`oce.run_events`), except live-only types such as `delta`.
+The Redis stream is the live copy for resumable SSE.
+
+## context-svc embedding cache (R69) <Status value="built" />
+
+Built on 2026-12-17 (`app/utils/rcache.py`). Values are float32 bytes (6 KB for 1536 dimensions).
+
+| Key | Value | TTL |
+|---|---|---|
+| `ctx:emb:<model@dims>:<provider>:<sha256 of text>` | embedding of an indexed text | 30 days (`embedding_ttl_days`) |
+| `ctx:qemb:<model@dims>:<provider>:<sha256 of query>` | embedding of a search query | 86 400 s (`query_ttl_s`) |
+
+- `<provider>` is the first 10 hex characters of a sha256 of the embeddings base URL, so two endpoints that serve a
+  model with the same name never share vectors.
+- Same text, same key: a re-index, another replica or another workspace with identical text costs no API call.
+- Query vectors are looked up in a 512-entry in-process LRU first, then Redis, then the API.
+- Fail-open: a Redis error makes every lookup a miss and skips writes for `retry_after_s` (30 s).
+- The vector of record lives on the Neo4j node. Losing Redis costs API calls, not data.
+
+## Planned caches <Status value="planned" />
+
+| Requirement | Cache | Status |
+|---|---|---|
+| R69 | `ctx:sim:<ws>:<label>:<id>`: top-10 similar issues or tasks, replaced on recompute, deleted with the node | planned (U6 step 2, `specs/rag-and-impact.md`) |
+| R48 | work-svc read caches with exact invalidation | planned; no design or key names yet |
+
+<Cards>
+  <Card title="Login and tokens" href="/en/docs/auth/login" description="Where revoked: and used: come from." />
+  <Card title="Outbox" href="/en/docs/data/outbox" description="What happens to ws: publishes when Redis is down." />
+  <Card title="Agent runs" href="/en/docs/agents/runs" description="How oce-svc uses its queue, leases and streams." />
+  <Card title="Vectors" href="/en/docs/knowledge/vectors" description="Embeddings, HNSW and the cache in context." />
+</Cards>

@@ -1,0 +1,185 @@
+---
+title: ローカルで動かす
+description: 空のマシンから DoubleA が動くまでを、すべての make ターゲットの説明とともに順に追います。
+status: built
+---
+
+<Sources>
+  <Src path="Makefile" />
+  <Src path=".env.example" />
+  <Src path="scripts/dev-env.sh" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="frontend/vite.config.ts" />
+  <Src path="pyproject.toml" />
+  <Src path="specs/local-dev.md" />
+</Sources>
+
+このページは「自分のマシンで DoubleA をどう動かすか」に答えます。開発は **Kubernetes ではなくローカル** で行います。4 つの
+データストアは Docker Compose で動かし、各サービスはホスト上で `uv`（Python）または `npm`（フロントエンド）で動かします。
+手順は順番どおりに進めてください。各手順は 1 つの `make` ターゲットです。
+
+Docker、`uv`、Node、npm が必要です。グローバルに何かをインストールする前には確認を取ってください。
+
+```mermaid
+flowchart TD
+  E["make env<br/>.env.example から .env"] --> I["make infra-up<br/>Postgres, Redis, Neo4j, MinIO"]
+  I --> S["make setup<br/>Python 3.15 + 1 つの .venv + npm install"]
+  S --> M["make migrate<br/>スキーマ work"]
+  M --> SD["make seed<br/>開発用ユーザー + デモワークスペース"]
+  SD --> RUN["make work · make context · make oce · make frontend<br/>それぞれ別のターミナルで"]
+  RUN --> D["make docs<br/>このサイトを :4000 で"]
+```
+
+<Steps>
+<Step>
+
+### `.env` ファイルを作る
+
+`make env` は <Src path="scripts/dev-env.sh" /> を実行します。`.env.example` をリポジトリルートの git 管理外の `.env` にコピーし、
+`PG_PASSWORD`、`NEO4J_PASSWORD`、`MINIO_SECRET_KEY`、`JWT_SECRET`、`SEED_PASSWORD`、`OCE_PG_PASSWORD` にランダムな
+開発用の値を入れます。`.env` がすでにある場合はそのまま残し、`OCE_PG_PASSWORD` が欠けているときだけ追記します。ほとんどのターゲットは `make env` を自動で実行します。
+
+`.env.example` の変数グループ（名前のみ）:
+
+| グループ | 名前 |
+|---|---|
+| フラグ | `NON_AGENTIC` |
+| インフラ | `PG_USER`, `PG_PASSWORD`, `PG_DB`, `PG_PORT`, `REDIS_PORT`, `NEO4J_PASSWORD`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `MINIO_PORT`, `MINIO_CONSOLE_PORT` |
+| work-svc | `JWT_SECRET`, `AUTH_PROVIDERS`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `ENTRA_REDIRECT_BASE`, `INGRESS_PORT`, `PUBLIC_URL`, `CONTEXT_SVC_URL`, `OCE_SVC_URL` |
+| シードユーザー | `SEED_PASSWORD`, `SEED_DUAL_EMAIL`, `SEED_OWNER_EMAIL`, `SEED_MEMBER_EMAIL`, `SEED_GUEST_EMAIL` |
+| エージェント | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODELS`, `OCE_PG_USER`, `OCE_PG_PASSWORD`, `CODEX_VERSION`, `SANDBOX_IMAGE`, `OCE_RUNS_DIR`, `OCE_MCP_URL` |
+| GitHub App のフォールバック | `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_API_URL` |
+| シークレット | `SECRETS_KEY` |
+| context-svc | `WORK_SVC_URL`, `REPO_LOCAL_ROOTS`, `REPO_CACHE_DIR`, `CODE_BUCKET`, `EMBEDDINGS_PROVIDER` |
+| 内部 RPC | `SERVICE_RPC_TOKEN` |
+
+<Callout type="info" title="SECRETS_KEY は生成されない">
+`dev-env.sh` は `SECRETS_KEY` を埋めません。これがないと、「Organization」設定で何かを保存すると `503` が返ります。
+`.env.example` のこの変数の上にあるコメントに、Fernet キーの作り方が書かれています。[連携](/ja/docs/config/integrations) を参照してください。
+</Callout>
+
+</Step>
+<Step>
+
+### インフラを起動する
+
+`make infra-up` は `docker compose --env-file .env -f infra/local/compose.yaml up -d` を実行します。
+
+| コンテナ | イメージ | ホストポート | ボリューム |
+|---|---|---|---|
+| `doublea-postgres` | `pgvector/pgvector:pg18` | 5442 | `doublea_pg` |
+| `doublea-redis` | `redis:8-alpine`（append-only file 有効） | 6389 | `doublea_redis` |
+| `doublea-neo4j` | `neo4j:2026-community` | 7484 HTTP、7697 Bolt | `doublea_neo4j` |
+| `doublea-minio` | `cgr.dev/chainguard/minio:latest` | 9100 API、9101 コンソール | `doublea_minio` |
+| `doublea-ingress` | `nginx:1.30.9-alpine`、ローカルイングレス（R41） | 8080（`INGRESS_PORT`） | なし |
+
+ポートは `127.0.0.1` にのみバインドされます。`make infra-ps` で一覧を表示できます。`make infra-down` はコンテナを **停止** し、
+ボリュームは残します。
+
+<Callout type="error" title="ボリュームは絶対に削除しない">
+`docker compose down -v` は絶対に実行しないでください。`doublea_*` ボリュームも削除しないでください。開発データが入っています。
+</Callout>
+
+</Step>
+<Step>
+
+### Python とパッケージをインストールする
+
+`make setup` は Python `3.15.2` をリポジトリ内の `.tools/python` にインストールし（`UV_PYTHON_INSTALL_DIR`）、
+`uv sync --all-packages` を実行してすべてのサービスと `libs/common` で共有する **1 つの** `.venv` を作り、`frontend/` で
+`npm install` を実行します。
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/local-dev.md` には、各 Python サービスが自分専用の `.venv` を持ち、自分のフォルダの `.env` を読むと書かれています。
+コードでは 1 つの uv ワークスペースに 1 つの `.venv` があり（<Src path="pyproject.toml" />）、すべてのサービスが
+`uv run --env-file ../../.env` を通じて **リポジトリルート** の `.env` を読みます。
+</Callout>
+
+</Step>
+<Step>
+
+### テーブルと開発用ユーザーを作る
+
+- `make migrate`: work-svc で `alembic upgrade head` を実行します。スキーマ `work` と `vector` 拡張を作成します。
+- `make seed`: 開発用ユーザーとデモ用ワークスペースを作ります。2 回実行しても安全です。メールアドレスと共通の開発用パスワードは
+  `.env` の `SEED_*` 行にあります。1 人のユーザーがプラットフォーム管理者とワークスペース管理者を兼ねているため、ログイン時に
+  ロールピッカーが表示されます。
+
+</Step>
+<Step>
+
+### サービスを起動する
+
+それぞれ別のターミナルで実行します。
+
+| コマンド | ポート | 実行内容 |
+|---|---|---|
+| `make work` | 8100 | `uvicorn --reload`。開いている SSE ストリームがリロードを妨げないよう `--timeout-graceful-shutdown 2` を指定 |
+| `make context` | 8101 | `--reload` 付きの context-svc |
+| `make oce` | 8102 | `--reload` 付きの oce-svc。`NON_AGENTIC=TRUE` の間は待機状態 |
+| `make frontend` | 5173 | `npm run dev`（Vite） |
+
+`http://localhost:5173` を開きます。Vite はすべての `/api` パスを、WebSocket も含めて `API_URL`
+（デフォルトは `http://127.0.0.1:8100`）に転送します。work-svc には CORS ミドルウェアがないため、常にプロキシを使ってください。
+
+</Step>
+<Step>
+
+### オプション: エージェント
+
+エージェントは、オンにするまでオフのままです。次の順に進めます。
+
+1. `make oce-db oce-migrate`: ロールとスキーマ `oce` を作り、oce-svc の Alembic を head まで適用します。
+2. `make sandbox-image`: Codex のサンドボックスイメージを 1 回だけビルドします（サイズが大きい）。Codex は npm の
+   `@openai/codex@$CODEX_VERSION` から入れます。
+3. `make agentic-on` を実行し、`make work` と `make oce` を再起動します。
+4. 「Organization」設定で OpenAI キーを保存します（開発用のフォールバックとして `.env` に `OPENAI_API_KEY` を設定することもできます）。
+
+チャットとプランのランは OpenClaw Enterprise（R88）に送られます。`make oce-up` で起動すると、`OCC_URL` と
+`OCC_API_KEY` も `.env` に書き込まれます（[OpenClaw Enterprise](/ja/docs/config/oce)）。Codex のコードランは変わりません。詳細は [機能フラグ](/ja/docs/config/flags) を参照してください。
+
+</Step>
+<Step>
+
+### オプション: このドキュメントサイト
+
+`make docs` はサイトを `http://localhost:4000` で起動します（pnpm、Node 22.18 以降。nvm の Node がインストールされていればそれを使います）。
+`make docs-build` は静的サイトを `docs-site/out` に書き出します。
+
+</Step>
+</Steps>
+
+## すべての make ターゲット
+
+| ターゲット | 内容 |
+|---|---|
+| `env` | `.env.example` から `.env` を 1 回だけ作る（ランダムな開発用パスワード） |
+| `infra-up` | Docker Compose で Postgres、Redis、Neo4j、MinIO、ローカルイングレスを起動する |
+| `infra-down` | インフラのコンテナを停止する。ボリュームは残る |
+| `infra-ps` | インフラのコンテナを一覧表示する |
+| `setup` | Python 3.15.2 + `uv sync --all-packages` + `frontend/` での `npm install` |
+| `migrate` | work-svc の `alembic upgrade head` |
+| `migrate-new m="..."` | work-svc の新しい Alembic リビジョン（autogenerate）。スキーマを変更する唯一の方法 |
+| `seed` | 開発用ユーザー + デモ用ワークスペース（冪等） |
+| `work` / `context` / `oce` | 1 つのサービスを 8100 / 8101 / 8102 でリロード付きで起動する |
+| `frontend` | 5173 で Vite の開発サーバーを起動する |
+| `openapi` | work-svc から OpenAPI のコピーを更新し、フロントエンドのクライアントを再生成する |
+| `oce-db` | oce-svc の Postgres ロールとスキーマ `oce` を作る（冪等） |
+| `oce-migrate` | oce-svc の `alembic upgrade head`（先に `oce-db` を実行） |
+| `oce-migrate-new m="..."` | oce-svc の新しい Alembic リビジョン |
+| `sandbox-image` | Codex のラン用に `doublea-sandbox` イメージをビルドする（Codex は npm の `@openai/codex` から） |
+| `ingress-up` | ローカルイングレス（R41）だけを `INGRESS_PORT` で起動する |
+| `agentic-on` / `agentic-off` | `.env` の `NON_AGENTIC` を `FALSE` / `TRUE` に設定する |
+| `fmt` / `lint` | Black + Ruff + Prettier: 修正 / チェック |
+| `lines` | ファイル長のルール: Python は 500 行まで、フロントエンドの `.ts`/`.tsx` は 200 行まで |
+| `test` | work-svc、context-svc、oce-svc の単体テスト |
+| `test-graph` | ローカルの Neo4j と Redis に対する context-svc のテスト |
+| `check` | `lint` + `lines` + `test` + フロントエンドの型チェック |
+| `docs` / `docs-build` / `docs-check` | ドキュメントサイト: 開発サーバー / 静的ビルド / ドリフトとリンクのチェック |
+
+<Cards>
+  <Card title="機能フラグ" href="/ja/docs/config/flags" description="NON_AGENTIC: 何をオフにし、どう切り替えるか。" />
+  <Card title="連携" href="/ja/docs/config/integrations" description="GitHub App、OpenAI、SECRETS_KEY、SERVICE_RPC_TOKEN。" />
+  <Card title="サービス" href="/ja/docs/overview/services" description="各サービスのポート、スタック、ストア。" />
+  <Card title="AKS へのデプロイ" href="/ja/docs/config/aks" description="Kubernetes と Azure で計画していること。" />
+</Cards>

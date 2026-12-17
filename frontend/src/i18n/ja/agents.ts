@@ -1,0 +1,76 @@
+import type { RawDict } from "../en";
+
+/** 日本語: agents. Same keys as en/agents.ts (checked by `satisfies`). */
+export default {
+  none: {
+    title: "エージェントはまだありません",
+    create: "組織設定で作成する",
+    ask: "ワークスペース管理者に作成を依頼してください。",
+  },
+  page: {
+    newAgent: "新しいエージェント",
+    empty: "エージェントはまだありません",
+    emptyHint: "「新しいエージェント」から最初のエージェントを作成してください。",
+    list: "エージェント",
+    recentRuns: "最近の実行",
+    setupOpenAI: "先に OpenAI を設定してください",
+  },
+  oce: {
+    connected: "OpenClaw Enterprise: 接続済み",
+    notConnected: "OpenClaw Enterprise: 未接続",
+    slots: (running: number, max: number) => `${max} 件中 ${running} 件が稼働中`,
+    openConsole: "コンソールを開く",
+    loadFailed: "OpenClaw の状態を読み込めませんでした",
+    stopped: "OpenClaw: 停止中",
+    starting: "起動中…",
+    running: "稼働中",
+    failed: (reason: string) => `起動できません: ${reason}`,
+    failedBare: "起動できません",
+    absent: (reason: string) => `OpenClaw にありません: ${reason}`,
+    absentBare: "OpenClaw にありません",
+    console: "OpenClaw コンソールで開く",
+  },
+  org: {
+    desc: "エージェントは Cedar のルールに従って動くワークスペースのメンバーです。「新しいエージェント」から作成します。",
+    pageDesc: "このワークスペースのエージェント、スキルレジストリ、連携を管理します。",
+    loadFailed: "エージェントを読み込めませんでした。",
+  },
+  row: {
+    disabled: "無効",
+    disable: "無効にする",
+    disableTitle: (name: string) => `${name} を無効にしますか？`,
+    disableBody: "新しい実行は受け付けなくなりますが、チームの作業には影響しません。履歴は残ります。",
+    rules: (allow: string, deny: string) => `Cedar で許可されたツール: ${allow} · 拒否されたツール: ${deny}`,
+    none: "なし",
+  },
+  proposals: {
+    label: "エージェントの提案",
+    heading: "提案されたエージェント",
+    team: "チーム",
+    skills: (skills: string) => `スキル: ${skills}`,
+    profile: "プロフィール",
+    accept: (name: string) => `${name} を作成`,
+    reject: "却下",
+    seeRun: "実行を表示",
+  },
+  ask: {
+    label: "新しいエージェントを設計",
+    ask: "依頼する",
+    message: "必要なエージェントの説明",
+    placeholder: "必要なエージェントを説明してください（例: API チーム向けのレビュー担当）…",
+    failed: "エージェントの設計担当を読み込めませんでした。",
+  },
+  runTask: {
+    title: "タスクを実行",
+    sandbox:
+      "エージェントはサンドボックス内で作業します。様子をライブで確認しながら、指示を出したり、一時停止・停止したりできます。",
+    agent: "エージェント",
+    agentHint: "「自動」では、コード作業に合うエージェントが選ばれます。",
+    repository: "リポジトリ",
+    noRepo: "リポジトリなし（パッチを保存）",
+    repoStatus: (name: string, status: string) => `${name}（${status}）`,
+    repoHint: "リポジトリを選ぶと、エージェントがプルリクエストを作成します。",
+    starting: "開始中…",
+    submit: "実行",
+  },
+} satisfies RawDict["agents"];

@@ -1,0 +1,223 @@
+---
+title: Agents in one picture
+description: oce-svc is the adapter between DoubleA and the agent runtimes. Chat and plan runs go to OpenClaw Enterprise (R88), where every DoubleA agent is its own Agent (R90); code runs go to Codex. Who owns what, where the data lives, and how NON_AGENTIC turns it all off.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/main.py" />
+  <Src path="services/oce-svc/app/features/" />
+  <Src path="services/oce-svc/app/runners/" />
+  <Src path="services/oce-svc/app/models/" />
+  <Src path="services/oce-svc/migrations/" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/docs/oce.md" />
+  <Src path="services/oce-svc/app/utils/occ_sync.py" />
+  <Src path="services/oce-svc/app/utils/occ_agents.py" />
+  <Src path="aidlc-docs/construction/plans/r90-agents-in-oce.md" />
+  <Src path="infra/local/sandbox/Dockerfile" />
+  <Src path="specs/oce-svc.md" />
+</Sources>
+
+This page answers one question: what runs an agent in DoubleA, and who is in charge of each part?
+The short answer: **oce-svc is the adapter**. It adds what DoubleA needs on top of the runtimes: Cedar rules,
+prompts, run records, events and live control. Chat and plan runs go to **OpenClaw Enterprise** (R88). Code runs go
+to **Codex**, in one sandbox per run.
+
+<Callout type="warn" title="OpenClaw Enterprise: built, not yet run live">
+R88 replaced the open-source OpenClaw gateway with OpenClaw Enterprise. R90 made every DoubleA agent its own Agent
+there. oce-svc syncs each workspace into it and runs every `oce` run (chat, plan, propose) there. It is tested
+against a fake OCC only: the live deploy stopped at OCE's startup model check because the OpenAI account had no
+credits, and the R90 migration is not applied yet. Codex code runs work as before. Plans:
+<Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />,
+<Src path="aidlc-docs/construction/plans/r90-agents-in-oce.md" />.
+</Callout>
+
+<Callout type="warn" title="Never run end to end">
+The backend is in the code and has unit tests (prompts, tool filter, redaction, `/mcp`, model router,
+NON_AGENTIC). It has **not** run end to end with a real OpenAI key, a GitHub App and a Codex sandbox. The plan's
+last box (a person creates agents → one proposes tasks → a code agent opens a PR) is still open.
+</Callout>
+
+## The picture
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>frontend"]
+  subgraph svc["DoubleA services"]
+    W["<b>work-svc</b><br/>FastAPI · :8100<br/>identity · Cedar · run token"]
+    O["<b>oce-svc</b><br/>FastAPI · :8102<br/>registry · runs · tool bridge"]
+    C["<b>context-svc</b><br/>:8101 · knowledge"]
+  end
+  subgraph rt["Agent runtime"]
+    G["<b>OpenClaw Enterprise</b><br/>R90 · one Agent per DoubleA agent"]
+    X["<b>Codex app-server</b><br/>one sandbox container per run"]
+  end
+  PG[("Postgres<br/>schema oce")]
+  R[("Redis<br/>oce:*")]
+  GH["GitHub"]
+  B -- "REST + SSE /api/v1/agentic" --> W
+  W -- "JSON-RPC /rpc · SSE relay" --> O
+  O -- "tool calls with run token" --> W
+  O -- "context.issue · search · neighbors" --> C
+  O -.->|"chat · plan · propose"| G
+  O -- "code · stdio JSON-RPC" --> X
+  X -- "MCP /mcp · bridge key" --> O
+  O --> PG
+  O --> R
+  O -- "clone · push · PR on the host" --> GH
+```
+
+Only work-svc calls oce-svc. The browser never talks to oce-svc, OpenClaw Enterprise or the sandbox.
+
+## Two runners
+
+<Steps>
+<Step>
+### OpenClaw Enterprise: chat, plan, propose
+
+Harnesses with runner `oce` (the seeds `chat-safe` and `plan-safe`). Every active DoubleA agent has its own OCE
+Agent (R90); `runners/oce.py` chats with it through OCC and runs the DoubleA tools itself.
+</Step>
+<Step>
+### Codex app-server: code, one sandbox per run
+
+For a code run oce-svc starts `docker run -i --rm` of the image `doublea-sandbox:0.177.4` and talks to
+`codex app-server` over stdio. The image installs Codex from its pinned npm package (`@openai/codex@0.177.4`) and
+adds toolchains (Python, Node, Go, Rust, Java, C/C++). Default limits: 2 CPUs, `4g` memory, 1024 processes,
+`no-new-privileges`. Only the run's folder is mounted. Tools arrive over MCP at oce-svc `/mcp`.
+</Step>
+</Steps>
+
+<Callout type="info" title="R53 is superseded by R88">
+R53 named the open-source OpenClaw image as the runtime, with its codex plugin. R88 replaces it with OpenClaw
+Enterprise. Codex never went through that plugin: oce-svc runs Codex in its own sandbox image, one container per run.
+</Callout>
+
+## Who owns what
+
+| Thing | Owner | Where it lives |
+|---|---|---|
+| Agent identity and memberships (R23) | work-svc | `users` with `kind = agent`, member tables |
+| What an agent may do (R24) | work-svc Cedar | `policies/*.cedar`, `authz.rules` |
+| Run token: mint and verify | work-svc | `utils/run_tokens.py` |
+| OpenAI key and enabled models (R59) | work-svc | Organization settings, read by `secrets.openai_key` |
+| GitHub App key (R34) | work-svc | gives out installation tokens only |
+| Agent registry: agents, prompt versions, skills, harness profiles, each agent's model and effort | oce-svc | schema `oce` |
+| The agent's Agent and Configuration, and the workspace's key, in OpenClaw Enterprise (R90) | OCE, kept in line by oce-svc | OCC; what exists is in `oce.occ_namespaces` and `oce.occ_agents` |
+| Runs, run events, approvals, agent proposals | oce-svc | schema `oce` + Redis |
+| Knowledge and context packs (R29) | context-svc | Neo4j + pgvector |
+
+Creating an agent follows that split. work-svc checks Cedar, reserves the `users` row, and calls oce-svc
+`agents.upsert` as the last step before its commit. oce-svc writes its registry and makes the Agent in OpenClaw
+Enterprise. If oce-svc says no, work-svc rolls back, so the agent exists in all three places or in none. When
+OpenClaw Enterprise did not take the agent, the 503 carries oce-svc's own sentence about why. oce-svc
+never touches work-svc tables: every result goes back through work-svc JSON-RPC.
+
+## One agent, one OCE Agent
+
+<Status value="built" /> (R90, tested against a fake OCC; not yet checked live.)
+
+| DoubleA | OpenClaw Enterprise |
+|---|---|
+| Workspace | Namespace `dw-<workspace id>` |
+| The workspace's OpenAI key | Credential Source `openai` in that Namespace |
+| Agent | one Configuration + one Agent, named by the agent **key** |
+| The agent's name, description, model and effort | its Configuration |
+
+A name or description may hold text like `${NAME}`. oce-svc stores it escaped (`$${NAME}`), so OpenClaw never
+replaces it with an environment variable of the pod, such as the model key, and the Agent still starts when no such
+variable is set.
+
+1. **Save.** "+ New agent" makes the Agent, stopped. Saving deploys nothing.
+2. **First chat.** The Agent is deployed when a run first needs it. While it starts, the run sends the event
+   `agent.deploying`, so the chat can say that the agent is starting.
+3. **Slots.** A running Agent is one pod. At most `OCE_MAX_RUNNING_AGENTS` (2) run at once, over every workspace.
+   When all are in use, the one unused longest is stopped first; if every one is busy, the run waits up to 5
+   minutes.
+4. **Idle.** An Agent unused for `OCE_AGENT_IDLE_S` (30 minutes) is stopped.
+5. **Disable.** The Agent leaves OpenClaw Enterprise. A disable also succeeds while oce-svc is down: its reconcile
+   catches up later.
+
+The model and effort belong to the agent, not to the chat. The prompt, the skills and the tool list are not stored in
+OpenClaw Enterprise: they travel with each chat request. Details: [Runs](/en/docs/agents/runs#the-agent-in-openclaw-enterprise).
+
+## The `oce` schema
+
+oce-svc shares the Postgres server with work-svc but has its own role `oce` and its own schema `oce`
+(`scripts/oce-db.sh`). Tables come from Alembic only (`make oce-migrate`). There are no foreign keys or joins
+across schemas: runs point at work-svc rows by id (`workspace_id`, `agent_user_id`, `trigger.issue_id`).
+
+| Table | Holds |
+|---|---|
+| `agents` | key (= work-svc `users.agent_key`), name, kind `custom` / `system`, status, harness, skills, current prompt version, home workspace, model, effort, `can_propose_agents` |
+| `prompt_versions` | one row per agent and version: profile JSON, rendered body, sha256 hash, author |
+| `skills` | SKILL.md bodies with a version number |
+| `harness_profiles` | how a run executes: runner, model, sandbox, approval, limits ([Prompts](/en/docs/agents/prompts)) |
+| `runs` | one agent call: kind, status, trigger, input, Cedar rules, model, effort, prompt hash, output, result |
+| `run_events` | the durable copy of the event stream, `(run_id, seq)` unique |
+| `approvals` | sandbox approval requests and the decision |
+| `agent_proposals` | agents that an agent designed, waiting for a person (R32) |
+| `occ_namespaces`, `occ_agents` | what oce-svc made in OpenClaw Enterprise: one Namespace per workspace, one Agent per active agent (R90) |
+
+Redis holds the live side under `oce:`: the run queue, concurrency slots, leases, event streams, the control
+channel and the run token. There is no pgvector in oce-svc.
+
+## Seeds
+
+At startup oce-svc writes three harness profiles (`chat-safe`, `plan-safe`, `code-sandboxed`) and four skills
+(`task-breakdown`, `estimation`, `code-review`, `agent-design`) when they are missing. It never overwrites them.
+
+It seeds **no agents** (R89). A workspace starts with none: `planner`, `assistant`, `coder` and `orchestrator` are
+no longer created by oce-svc, by `make seed` or by listing agents. Workspace admins and team owners create every
+agent with "+ New agent" in Organization settings. Where these pages show a key like `planner`, it is an example
+agent that someone created. A run that names no agent uses the workspace's first agent that fits, or answers 409
+([Runs](/en/docs/agents/runs#which-agent-runs)).
+
+<Callout type="info" title="Agent proposals: any agent an admin marks">
+There is no built-in orchestrator. A workspace admin ticks "May design new agents" on any agent (R32, R90). That
+agent gets the tool `agents_propose`, and "Ask" chats with it. A person accepts or rejects each proposal. The key
+`orchestrator` stays reserved: creating, editing or disabling it answers 409. Registry rows written before R89 stay
+in the database; oce-svc's reconcile disables the ones that work-svc no longer has as active agents.
+</Callout>
+
+## NON_AGENTIC
+
+One switch turns every agentic path off (R39). A missing value counts as `TRUE`.
+
+| Where | `NON_AGENTIC=TRUE` |
+|---|---|
+| oce-svc startup | no seeding, no workers, no OpenClaw Enterprise loop (no OCC call) |
+| oce-svc `POST /rpc` | JSON-RPC error `-32003` (HTTP 200, `id: null`) |
+| oce-svc `POST /mcp`, `GET /v1/runs/{id}/events` | HTTP 403 |
+| work-svc `/api/v1/agentic/*` | HTTP 403 |
+| work-svc run tokens | `-32003` on verify |
+| Cedar | `guards.cedar` forbids agentic actions and every agent action |
+| compose | no agent runtime; the `sandbox` profile only builds the Codex image (`make sandbox-image`) |
+| frontend | `<Agentic>` hides the agentic UI |
+
+<Callout type="warn" title="Not every route refuses">
+The spec says oce-svc refuses every RPC and REST call. `GET /healthz`, `GET /rpc/methods` (it lists method names),
+`GET /mcp` (405) and `DELETE /mcp` (204) have no guard. The `/rpc` refusal is a JSON-RPC error with HTTP 200, not 403.
+</Callout>
+
+## Status
+
+| Part | Status |
+|---|---|
+| oce-svc: registry, runs, scheduler, Codex runner, tool bridge, `/mcp`, SSE, model router | <Status value="built" /> |
+| work-svc: `/api/v1/agentic/runs*`, agent RPC with run tokens, proposals accept and reject | <Status value="in-progress" /> |
+| Frontend run drawer and live log | <Status value="in-progress" /> |
+| Chat and plan runs on OpenClaw Enterprise (R88), one Agent per DoubleA agent (R90): built, unit tests against a fake OCC, not yet run live | <Status value="in-progress" /> |
+| Scheduled runs (R54) | <Status value="planned" /> |
+
+<Cards>
+  <Card title="Runs" href="/en/docs/agents/runs" description="Every agent call is a run: checks, token, queue, events." />
+  <Card title="Tools" href="/en/docs/agents/tools" description="The tool bridge, /mcp and Cedar on every call." />
+  <Card title="Prompts and models" href="/en/docs/agents/prompts" description="Harness profiles, prompt layers, model router." />
+  <Card title="Live control" href="/en/docs/agents/live-control" description="Watch, stop, pause, resume, message, approve." />
+  <Card title="oce-svc JSON-RPC" href="/en/docs/api/rpc-oce" description="Every runs.*, agents.* and harness.* method." />
+</Cards>

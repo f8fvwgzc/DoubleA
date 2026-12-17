@@ -1,0 +1,179 @@
+---
+title: Avoiding bottlenecks
+description: The design choices that keep load spread out in DoubleA, where the first real bottlenecks would appear, and how you would see them.
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/middleware/cedar.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/utils/redis.py" />
+  <Src path="services/context-svc/app/graph/ingest.py" />
+  <Src path="frontend/src/lib/persist.ts" />
+  <Src path="frontend/src/lib/realtime/" />
+</Sources>
+
+"No bottleneck" is a **design target**, not a measured fact: nothing has been load tested yet. This page shows the
+choices that let DoubleA add capacity by adding copies, then names the places where load would pile up first and the
+command or number that would show it.
+
+## The shape of the load
+
+```mermaid
+flowchart LR
+  B["<b>Browser</b><br/>TanStack cache + IndexedDB"] -->|"REST"| I["<b>Ingress</b>"]
+  B <-->|"SSE / WS"| I
+  I --> W1["<b>work-svc</b> pod 1<br/>stateless"]
+  I --> W2["<b>work-svc</b> pod N<br/>stateless"]
+  W1 --> PG[("<b>Postgres</b><br/>source of truth")]
+  W2 --> PG
+  W1 -->|"PUBLISH ws:id"| R[("<b>Redis</b><br/>pub/sub · queue · slots")]
+  R -->|"one copy per open stream"| W2
+  W1 -. "async batch<br/>graph.ingest" .-> C["<b>context-svc</b><br/>one writer"]
+  C --> N[("<b>Neo4j</b>")]
+  W1 -->|"runs.start"| O["<b>oce-svc</b><br/>5 workers / instance"]
+  O --> R
+  O --> X["sandbox per code run"]
+```
+
+## Seven choices that spread the load
+
+<Steps>
+<Step>
+### Stateless work-svc behind the ingress <Status value="mixed" />
+
+A request carries everything it needs: the JWT, checked against Postgres and Redis. No session lives in the process.
+Realtime state lives in Redis channels, not in a pod. So a second, third or tenth pod adds capacity with no
+coordination. What is per process: the context-sync queue (best effort, recovered by catch-up) and the GitHub token
+cache (a cache, safe to lose).
+
+Built: the stateless code. Planned: more than one replica, autoscaling, the ingress (dev runs one process on :8100).
+</Step>
+<Step>
+### One query per workspace, then a client cache <Status value="built" />
+
+`GET /api/v1/workspaces/{ws}/issues` loads every open issue of the workspace in a fixed number of queries: one
+`SELECT` joined to `teams` (`LIMIT 5000`), the labels through SQLAlchemy's `selectin` loader (batched `IN` lists), and
+one `GROUP BY` for task counts. The number of queries does not grow with the number of issues: no N+1.
+
+The browser keeps the result in TanStack Query (`staleTime` 30 s, `gcTime` 24 h), persisted to IndexedDB (written at
+most once per second, kept 24 h). Team, project and "my issues" pages filter that list in memory. A reload paints from
+disk first, then refetches. Realtime frames patch single issues by id instead of refetching the list.
+
+Limits: the list is capped at 5 000 open issues and has no cursor. Keyset pagination (R49) and a board-first request
+with columns, counts and metadata (R52) are <Status value="planned" />.
+</Step>
+<Step>
+### Cedar runs in the process, in batches <Status value="built" />
+
+Authorization is `cedarpy` (a Rust core) inside work-svc: no network hop. The policy set is parsed once per process.
+A list check (`authz.keep`) sends **one** `is_authorized_batch` call for all rows: artifacts, search hits and the
+agent `issues.list` use it. A user's memberships are loaded once per request.
+</Step>
+<Step>
+### Redis pub/sub fans out realtime <Status value="built" />
+
+Each write publishes one message on `ws:<workspace_id>`. Every open SSE or WebSocket stream holds its own
+subscription, so Redis copies the message to each subscriber; pods never talk to each other. Streams do not hold a
+Postgres connection: the Cedar check and the catch-up use short sessions that close before the live loop starts.
+</Step>
+<Step>
+### Graph sync is fire and forget <Status value="built" />
+
+After the commit, `events.commit` puts an envelope on an in-process queue and returns. A background worker sends
+batches of up to 200 events (or whatever arrived within 200 ms) to context-svc `graph.ingest`. The user's request never
+waits for Neo4j. The queue holds at most 10 000 events; above that the oldest is dropped and context-svc's catch-up
+brings it back from `activity_log`.
+</Step>
+<Step>
+### Agent runs go through a queue with limits <Status value="built" />
+
+No agent run executes inside a work-svc request: `POST /api/v1/agentic/runs` answers `202` and the client follows a
+stream. In oce-svc, runs wait in the Redis list `oce:queue`. Each instance has 5 workers (`OCE_WORKERS` = 4, but at least `MAX_RUNS_PER_WORKSPACE` + 1). A worker
+takes a run only if an atomic Lua script finds a free slot under both limits:
+
+| Limit | Default | Source |
+|---|---|---|
+| Runs per workspace | 4 (`MAX_RUNS_PER_WORKSPACE`) | oce-svc config |
+| Runs per agent per workspace | harness `max_concurrent`: `chat-safe` 4, `plan-safe` 2, `code-sandboxed` 1 | seeded harness profiles |
+
+Slots live in Redis, so the limits hold across oce-svc instances. One exception to "never wait in a request":
+`propose-tasks` waits for its run (see below).
+</Step>
+<Step>
+### Postgres and Neo4j do different jobs <Status value="built" />
+
+Postgres holds the work data and answers the app's reads and writes. Neo4j holds the derived graph and answers
+graph and search queries. A heavy graph query never competes with an issue update for the same database. context-svc
+applies events under one `asyncio.Lock` on purpose: a single writer keeps the sync order simple, at the cost of
+throughput.
+</Step>
+</Steps>
+
+<Callout type="warn" title="Spec and code differ">
+`specs/frontend.md` says the IndexedDB cache buster is "app version + user id". The code uses a constant
+`CACHE_VERSION = "doublea-v2"` and clears the cache on logout. `specs/api.md` says the client applies `data` straight
+into the cache; catch-up frames (after a reconnect) carry `data: null`, so the client invalidates and refetches instead.
+</Callout>
+
+## Where it would pile up first
+
+This is an **inference from the code**, ordered by how soon each one would likely hurt. None of it is measured.
+
+| # | Place | Why it would hurt | How you would see it |
+|---|---|---|---|
+| 1 | Postgres pool per process (`pool_size=5`, `max_overflow=10` → 15) | A request's session keeps its connection from the first query to the end. Long waits hold it: `propose-tasks` waits for oce-svc (up to 180 s, then it answers 504); search and repository overview wait for context-svc (30 s client timeout). | `pg_stat_activity` rows in `idle in transaction`; SQLAlchemy "QueuePool limit … reached, connection timed out" errors |
+| 2 | Auth on every request | The token middleware does 1 Redis `EXISTS` plus 1–2 Postgres reads per authenticated request. It is the floor cost of every call, and it puts Redis on the path. | Redis `INFO commandstats`; Postgres calls per request |
+| 3 | Reconnect storms | After a deploy every stream reconnects. The client backs off 1 s, 2 s, 4 s … up to 30 s, with no jitter, so clients retry in lockstep. Each reconnect = auth + Cedar + a catch-up query (up to 1 001 rows). | connection rate at the ingress; Redis `INFO clients` |
+| 4 | Full list refetch after a gap | Catch-up `issue` frames have no `data`, so the client invalidates the whole issue list (up to 5 000 rows) instead of patching. A `reset` (gap over 1 000) refetches every workspace query. | ingress bytes on `GET …/issues`; browser network panel |
+| 5 | Fan-out in a big workspace | One write becomes one Redis message per open stream, and each stream parses the JSON itself. Cost grows with writes × open tabs. | `PUBSUB NUMSUB ws:<id>`; work-svc CPU |
+| 6 | oce-svc workers and slots | A worker is busy for the whole run (up to the harness `timeout_s`), also while the run waits for a free OpenClaw Enterprise Agent slot (up to `OCE_DEPLOY_WAIT_S` = 300 s). `code-sandboxed` allows one run per agent per workspace. A run that waits more than 30 min fails: its run token is kept 1 800 s in Redis. | `LLEN oce:queue`; `oce.runs` with `status = 'queued'` and their age |
+| 7 | context-svc single writer and single index worker | One lock for all ingest, one repository indexed at a time. Under load the graph lags; it does not block users. | `/healthz` `last_sync_id` vs work-svc `sync.head`; `index_queue` |
+| 8 | New HTTP connection per JSON-RPC call | `JsonRpcClient.call` opens a fresh `httpx.AsyncClient` each time, so there is no connection reuse between services. | latency of `search` and `overview` calls |
+
+<Callout type="info" title="To verify before scale">
+`GET /api/v1/agentic/runs/{id}/stream` takes a database session (`Depends(get_db)`) and then streams for the length of
+the run. If the session is closed only after the stream ends, every open run stream pins one pooled connection. The
+realtime stream avoids this on purpose with a short-lived session. Check this with a test before load.
+</Callout>
+
+## How to look today
+
+There are no metrics endpoints yet (<Status value="planned" />), but the stores can be asked directly. Ports are the
+local ones from `specs/architecture.md`.
+
+```bash title="Redis (port 6389)"
+redis-cli -p 6389 PUBSUB NUMSUB ws:<workspace_id>   # open streams on one workspace
+redis-cli -p 6389 INFO clients                       # connected_clients ≈ streams + pools
+redis-cli -p 6389 LLEN oce:queue                     # runs waiting for a worker
+redis-cli -p 6389 GET oce:slots:ws:<workspace_id>    # runs holding a workspace slot
+```
+
+```sql title="Postgres (port 5442)"
+-- connections by state: many "idle in transaction" = sessions held during a wait
+SELECT application_name, state, count(*) FROM pg_stat_activity GROUP BY 1, 2 ORDER BY 3 DESC;
+
+-- the issue list query plan for one workspace
+EXPLAIN ANALYZE
+SELECT i.* FROM work.issues i JOIN work.teams t ON t.id = i.team_id
+WHERE t.workspace_id = '<workspace_id>' AND i.archived_at IS NULL
+ORDER BY NULLIF(i.priority, 0) NULLS LAST, i.sort_order, i.updated_at DESC LIMIT 5000;
+```
+
+```bash title="context-svc lag"
+curl -s localhost:8101/healthz   # last_sync_id, index_queue
+```
+
+<Cards>
+  <Card title="Resilience" href="/en/docs/reliability/resilience" description="What happens when a part is slow or down." />
+  <Card title="Capacity math" href="/en/docs/reliability/capacity" description="Turn these limits into numbers with explicit assumptions." />
+  <Card title="Little's law" href="/en/docs/math/littles-law" description="Why queues explode near 100 % utilisation." />
+  <Card title="Reliability targets" href="/en/docs/reliability" description="The 99.9 % SLO and how it would be measured." />
+</Cards>

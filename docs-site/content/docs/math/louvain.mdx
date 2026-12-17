@@ -1,0 +1,149 @@
+---
+title: Communities and modularity
+description: Modularity, the Louvain method and the resolution knob, and how DoubleA's code analysis splits a repository into communities.
+status: built
+---
+
+<Sources>
+  <Src path="services/context-svc/app/code/analysis.py" line={262} />
+  <Src path="services/context-svc/app/features/repos.py" />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="services/context-svc/graph/ontology/code.pg" />
+</Sources>
+
+This page explains how DoubleA groups the code of a repository into "communities": sets of files,
+classes and functions that work closely together. It uses the Louvain method from NetworkX, which looks for
+the split with the highest **modularity**.
+
+## The idea in plain words
+
+A good community has many edges inside and few edges to the outside. But big, busy nodes create edges
+everywhere, so "many edges" alone is not enough. Modularity compares the edges inside each group with the
+number you would expect if the same nodes kept their degrees but were wired at random. A positive score
+means the groups are tighter than chance.
+
+## The formula
+
+$$
+Q = \frac{1}{2m}\sum_{i,j}\left[A_{ij} - \gamma\,\frac{k_i k_j}{2m}\right]\delta(c_i,c_j)
+$$
+
+Where:
+
+- $A_{ij}$ is the weight of the edge between nodes $i$ and $j$ (0 if none).
+- $k_i = \sum_j A_{ij}$ is the (weighted) degree of $i$, and $m$ is the total edge weight, so $2m = \sum_i k_i$.
+- $\frac{k_i k_j}{2m}$ is the expected weight between $i$ and $j$ under random wiring.
+- $c_i$ is the community of $i$; $\delta(c_i,c_j)$ is 1 when both are in the same community, else 0.
+- $\gamma$ is the resolution; the classic definition has $\gamma = 1$.
+
+Summed per community $c$ the same value reads:
+
+$$
+Q = \sum_{c}\left[\frac{L_c}{m} - \gamma\left(\frac{d_c}{2m}\right)^2\right]
+$$
+
+with $L_c$ the edge weight inside $c$ and $d_c$ the sum of degrees in $c$.
+
+## The Louvain loop
+
+Finding the best split exactly is too slow for large graphs, so Louvain (Blondel et al., 2008,
+[arXiv:0803.0476](https://arxiv.org/abs/0803.0476)) improves it greedily.
+
+<Steps>
+<Step>
+### Start alone
+Every node is its own community.
+</Step>
+<Step>
+### Move nodes (phase 1)
+For each node, try moving it into each neighbouring community and keep the move with the largest positive
+gain $\Delta Q$. Repeat over all nodes until no move helps.
+</Step>
+<Step>
+### Merge (phase 2)
+Collapse every community into one node. Edges between communities become weighted edges; edges inside
+become self-loops.
+</Step>
+<Step>
+### Repeat
+Run phase 1 and 2 on the smaller graph until the gain stays below a threshold.
+</Step>
+</Steps>
+
+The gain of moving an isolated node $i$ into community $C$ needs only local numbers:
+
+$$
+\Delta Q = \frac{k_{i,\mathrm{in}}}{m} - \gamma\,\frac{\Sigma_{\mathrm{tot}}\,k_i}{2m^2}
+$$
+
+Where $k_{i,\mathrm{in}}$ is the edge weight from $i$ into $C$, and $\Sigma_{\mathrm{tot}}$ the sum of degrees
+in $C$.
+
+## Worked example: two triangles
+
+Nodes 1, 2, 3 form a triangle, nodes 4, 5, 6 form another, and one edge joins 3 and 4. So $m = 7$; nodes 3 and
+4 have degree 3, the others 2.
+
+| Split | Modularity $Q$ ($\gamma = 1$) |
+|---|---|
+| $\{1,2,3\}$ and $\{4,5,6\}$ | $2\left[\frac{3}{7} - \left(\frac{7}{14}\right)^2\right] = 0.3571$ |
+| everything together | $\frac{7}{7} - 1^2 = 0$ |
+| every node alone | $-\left[4\left(\frac{2}{14}\right)^2 + 2\left(\frac{3}{14}\right)^2\right] = -0.1735$ |
+
+During phase 1, with $\{1,2\}$ already together, node 3 compares two moves:
+
+- into $\{1,2\}$: $k_{i,\mathrm{in}} = 2$, $\Sigma_{\mathrm{tot}} = 4$, so $\Delta Q = \frac{2}{7} - \frac{4 \cdot 3}{98} = 0.1633$;
+- into $\{4,5,6\}$: $k_{i,\mathrm{in}} = 1$, $\Sigma_{\mathrm{tot}} = 7$, so $\Delta Q = \frac{1}{7} - \frac{7 \cdot 3}{98} = -0.0714$.
+
+It joins $\{1,2\}$. NetworkX's `louvain_communities` with `seed=42` returns the two triangles.
+
+## Resolution
+
+A higher $\gamma$ punishes big communities more, so it gives smaller ones. On the two triangles, NetworkX
+with `seed=42` returns one community at $\gamma = 0.2$, the two triangles at $\gamma$ = 0.5, 1 and 2, and four
+pieces at $\gamma = 3$. Exactly: the two triangles beat "everything together" once
+$\frac{6}{7} - \frac{\gamma}{2} > 1 - \gamma$, that is $\gamma > \frac{2}{7}$.
+
+## In DoubleA
+
+The analysis builds one directed NetworkX graph per repository (files, classes, interfaces, functions,
+methods; edges contains, imports, inherits and weighted calls), makes it undirected and runs Louvain:
+
+```python title="services/context-svc/app/code/analysis.py"
+def analyse(G: nx.DiGraph) -> dict:
+    U = G.to_undirected()
+    deg = dict(U.degree())
+    parts = (
+        nx.community.louvain_communities(U, weight="weight", resolution=1.0, seed=42)
+        if U.number_of_edges()
+        else []
+    )
+    parts = sorted((p for p in parts if len(p) >= 3), key=lambda p: (-len(p), min(p)))
+    comm = {n: cid for cid, p in enumerate(parts) for n in p}
+```
+
+- <Status value="built" /> The algorithm **is** Louvain: `louvain_communities` with $\gamma = 1.0$, edge
+  weights, and `seed=42`, so the same graph gives the same split. Threshold and depth stay at the
+  [NetworkX defaults](https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.community.louvain.louvain_communities.html)
+  (`threshold=1e-07`, `max_level=None`). <Src path="services/context-svc/app/code/analysis.py" line={262} />
+- <Status value="built" /> Communities with fewer than 3 members are dropped. The rest are sorted by size
+  and numbered from 0 (`cid`).
+- <Status value="built" /> Each community gets a hub (its highest-degree member that is not a file), a name
+  (`"<last two folders> · <hub>"`) and a **cohesion**: the share of possible inside edges that exist,
+  $\min\left(1, \frac{e_{\mathrm{in}}}{n(n-1)/2}\right)$, rounded to 4 decimals. A triangle has cohesion 1.
+- <Status value="built" /> Written back as `Community` nodes with `<Label>InCommunity`, `CommunityOf` and
+  `CommunityHub` edges, plus `CommunityDependsOn {weight}` for the 200 strongest links between communities.
+- <Status value="built" /> Read by `repo.overview` (communities with cohesion and dependencies) and by
+  `context.propose` (the "areas" of the files it suggests). Edges that cross communities also raise the
+  "surprise" score of an insight. <Src path="services/context-svc/app/features/repos.py" />
+
+<Callout type="info" title="Bridges are not graph bridges">
+  The same analysis marks "bridges", but by betweenness centrality (top 10 with a value above 0), not by
+  NetworkX's `bridges` (edges whose removal disconnects the graph).
+</Callout>
+
+<Cards>
+  <Card title="PageRank" href="/en/docs/math/pagerank" description="The other score from the same analysis." />
+  <Card title="Code graph" href="/en/docs/knowledge/code" description="How a repository becomes this graph." />
+  <Card title="The math behind DoubleA" href="/en/docs/math" description="Map of all math pages." />
+</Cards>

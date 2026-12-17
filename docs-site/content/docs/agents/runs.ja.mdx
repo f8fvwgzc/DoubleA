@@ -1,0 +1,322 @@
+---
+title: ラン
+description: エージェント呼び出しはすべてランです。ランを開始するもの、work-svc での Cedar チェック、ラントークン、キューと制限、ランナー、イベント、結果の戻り方を説明します。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/work-svc/app/features/agentic.py" />
+  <Src path="services/work-svc/app/features/agent_pick.py" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/oce-svc/app/features/runs.py" />
+  <Src path="services/oce-svc/app/features/execute.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/runners/base.py" />
+  <Src path="services/oce-svc/app/utils/occ_agents.py" />
+  <Src path="services/oce-svc/app/scheduler.py" />
+  <Src path="services/oce-svc/app/utils/events.py" />
+  <Src path="services/oce-svc/app/config.py" />
+  <Src path="specs/agent-runs.md" />
+</Sources>
+
+**ラン**とは、1 つのエージェントが 1 つの仕事をすることです（R35）。`kind` は `chat`、`propose`（Issue に対するタスク提案）、`plan`、`code` のいずれかです。
+このページでは、クリックから最後のイベントまで 1 つのランを追います。以下の数値はすべてコードから取っています。
+
+## ランを開始するもの
+
+| トリガー | work-svc ルート | 種別 | ステータス |
+|---|---|---|---|
+| 任意のラン | `POST /api/v1/agentic/runs`（202） | 任意 | <Status value="in-progress" /> |
+| チャットサイドバー | `POST /api/v1/agentic/chat`（`agent_key` は省略可） | `chat` | <Status value="in-progress" /> |
+| タスクの提案 | `POST /api/v1/agentic/issues/{id}/propose-tasks`（`agent_key` は省略可） | `propose` | <Status value="in-progress" /> |
+| タスクの実行 | `POST /api/v1/agentic/tasks/{id}/execute`（`agent_key` は省略可） | `code` | <Status value="in-progress" /> |
+| @メンション、エージェントへの Issue 割り当て | まだなし（`specs/agent-runs.md` に記載） | | <Status value="planned" /> |
+| 定期ラン（R54） | まだなし | | <Status value="planned" /> |
+
+work-svc のルートには、oce-svc を偽物に置き換えたユニットテストがあります（`tests/test_agents_oce.py`、`test_agent_chats.py`、
+`test_agent_pick.py` など）。実際のランタイムに対して動かしたものはありません。タスクの提案は 180 秒待ちます（`runs.wait`。この
+呼び出しでは work-svc のクライアントが 200 秒待つので、待機が途中で切れることはありません）。ランが失敗したときは 502 を返します。
+それまでにランが終わっていないときは 504 `the agent is still starting or working: try again in a minute` を返します。
+`plan-safe` のランは最大 600 秒続くことがあり、OpenClaw Enterprise の Agent を先にデプロイする必要があるラン（R90）では、
+モデルが動き出すまでにその 180 秒の大半を使うことがあるためです。504 のあとも、ランは oce-svc で続きます。
+
+`POST /api/v1/agentic/runs` に送った `conversation` は `<呼び出し元の ID>:api:<値>` として保存されます。これは呼び出し元だけの
+ラベルです。保存済みのチャットや、ほかの人の会話を指すことはできません。
+
+### どのエージェントが動くか [#which-agent-runs]
+
+組み込みのエージェントはありません（R89）。ワークスペースはエージェントなしで始まり、管理者とチームオーナーが 1 つずつ作成します。そのため、
+`planner` や `coder` のようなキーを前提にするルートはありません。このページにそうしたキーが出てくる場合、それは誰かが作成したエージェントの例です。
+チャット、タスクの提案、タスクの実行、Codex スレッドの最初のメッセージは、呼び出し元が送った `agent_key` を使います（誤ったキーには 404 を返します）。
+キーがなければ、work-svc がワークスペースのエージェントから古い順に選びます（`features/agent_pick.py`）:
+
+| 仕事 | 選び方 |
+|---|---|
+| code | Codex ハーネスの最初のエージェント。なければ最初のエージェント |
+| チャット | Codex ハーネスのエージェントは飛ばす。ハーネスの出力が `text` の最初のエージェント。なければ残りの最初のエージェント |
+| タスクの提案 | Codex ハーネスのエージェントは飛ばす。ハーネスの出力が `json` の最初のエージェント。なければ残りの最初のエージェント |
+
+対象になるのは有効なエージェントだけです。そのワークスペースをホームとし、oce-svc でも `active` であるものです。キー `orchestrator` が
+選ばれることはありません。すでにあるチャットや Codex スレッドは、自分のエージェントを使い続けます。`POST /api/v1/agentic/runs` とライブ音声には、
+常に `agent_key` が必要です。
+
+| 場合 | 応答 |
+|---|---|
+| 使えるエージェントがない | 409 `No agent yet: create one in Organization settings → Agents` |
+| チャットで、すべてのエージェントが Codex で動く | 409 `No agent can chat yet: create one with a chat or plan harness in Organization settings → Agents` |
+| タスクの提案で、すべてのエージェントが Codex で動く | 409 `No agent can propose tasks yet: create one with a chat or plan harness in Organization settings → Agents` |
+
+応答には、使われたエージェントが入ります。タスクの提案の結果では `agent_key`、チャットの `started` イベントでは `agent` です。
+この選択はデフォルトにすぎません。呼び出し元がチャットや propose のランに Codex エージェントのキーを送った場合も、ランは動きます。
+oce-svc がハーネスを切り替えます（[どのランナーか](#which-runner)）。
+
+## ランの全体の流れ
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as ブラウザ
+  participant W as work-svc
+  participant O as oce-svc RPC
+  participant R as Redis
+  participant K as oce-svc ワーカー
+  participant X as Codex（または OCE）
+  B->>W: POST /api/v1/agentic/runs
+  W->>W: Cedar チェック 1 - この人はここでエージェントを使えるか
+  W->>W: Cedar チェック 2 - エージェントを principal とするルール
+  W->>W: ラントークンを発行
+  W->>O: rules と run_token 付きで runs.start
+  O->>R: トークンを保存、run.queued を発行、キューに追加
+  O-->>W: run_id, queued, runner
+  W-->>B: 202 とストリーム URL
+  K->>R: キューを BLPOP、スロットを確保
+  K->>K: エージェント読み込み、モデル選択、コンテキストパック、ツール絞り込み、プロンプト構築
+  K->>R: run.started
+  K->>X: プロンプトレイヤー 1 から 6 と入力
+  X-->>K: テキスト差分とツール呼び出し
+  K->>W: ラントークン付きの各ツール呼び出し
+  W-->>K: 結果または Cedar の拒否
+  X-->>K: 完了
+  K->>R: run.finished
+```
+
+<Callout type="warn" title="OpenClaw Enterprise 上の chat と plan のラン：実環境では未実施">
+`oce` のラン（chat、propose、plan）は、OCC を通じて、エージェント自身の OCE の Agent とチャットします（R88、R90、
+`runners/oce.py`）。oce-svc が各ツール呼び出しを実行し、結果を返します。この経路は偽の OCC に対してだけテストされています。実環境のデプロイは
+OCE のモデル確認で止まりました（OpenAI のクレジットがない）。Codex の code ランは変わりません。
+</Callout>
+
+<Steps>
+<Step>
+### work-svc で Cedar を 2 回チェックする
+
+まず**人**です。ワークスペースに対する `agent.use`、Issue がある場合はその Issue に対する `agent.use` もチェックします。
+code ランでは Issue に対する `issue.update` も必要です。Issue のない propose ランと code ランは 422 になります。
+「タスクの実行」では、人とエージェントの両方について `task.write` もチェックします。
+
+次に**エージェント**です。エージェントを principal とする `authz.rules` が `principal`、`scope`、`tools_allow`、
+`tools_deny`、`actions` を返します。Issue がある場合、work-svc は `issue.read`、`comment.create`、
+`artifact.create`、`task.write` のうち Cedar が許可したものを追加します。code ランでは `tools_allow` に `exec` と
+`fs_write` が必要で、なければ 403 になります。
+</Step>
+<Step>
+### work-svc がラントークンを発行する
+
+`typ = agent_run`、`sub` = エージェントのユーザー ID、`ws`、`run`、および設定されていれば `project` / `issue` を持つ
+HS256 JWT です。有効期間は 30 分、`code` では 60 分です。このトークンはエージェントが**誰か**を証明するもので、何をしてよいかは
+証明しません。エージェントの RPC はすべてトークンを検証し、改めて Cedar に問い合わせます。ラン ID も work-svc が発行します。
+</Step>
+<Step>
+### oce-svc の `runs.start` がキューに入れる
+
+チェックは次の順です。chat ランには `input.message` が必要です（`-32602`）。エージェントが存在し、有効である必要があります
+（`-32004`）。エージェントはランのワークスペースのものである必要があります。違えば `-32009` `agent '<key>' belongs to another workspace`、
+R90 より前に保存されたエージェントなら `agent '<key>' has no workspace yet: save the agent again` です。ハーネスが存在する必要があります
+（`-32004`）。ラン ID の再利用は `-32009` になります。OpenAI が設定され、
+何らかのモデルが有効である必要があります（`-32012`、[モデルルーター](/ja/docs/agents/prompts#model-router)を参照）。
+そのあと、ランの行が `queued` として書き込まれ、ラントークンが Redis の `oce:run:<id>:secrets` に 1800 秒保存され、
+`run.queued` が発行され、ID がキューに積まれます。応答は `run_id`、`status: "queued"`、`runner` です。
+
+work-svc は oce-svc のエラーを HTTP に変換します。`-32602` と `-32012` → 400、`-32003` → 403、`-32004` → 404、
+`-32009` → 409、`-32013`（再試行）→ 503、それ以外 → 502 です。
+</Step>
+<Step>
+### ワーカーが実行する
+
+スロットが空くと、ワーカーがランを取り出します（制限は後述）。最初にランを確保します。`queued` → `running` を 1 回の条件付き書き込みで
+行うので、キューの中でキャンセルされたランが始まることはありません。次に、エージェント、ハーネス、現在のプロンプトバージョン、スキルを
+読み込みます。そのあとモデルをルーティングします。`oce` のランはここでエージェント自身の OpenClaw Enterprise の Agent をリースします。
+このとき、デプロイや空きスロットを待つことがあります（最大 `OCE_DEPLOY_WAIT_S`。[後述](#the-agent-in-openclaw-enterprise)）。
+`trigger.repository_id` を持つ code ランは、work-svc の `secrets.run_credentials` に GitHub トークンを要求します。ワーカーは
+`trigger.issue_id` があればコンテキストパックを取得し、ツールを絞り込み、プロンプトを組み立てます
+（[プロンプト](/ja/docs/agents/prompts)）。`run.started` を発行し、ハーネスのタイムアウトのもとでランナーを実行します。
+</Step>
+<Step>
+### 結果は work-svc を通してのみ戻る
+
+oce-svc が work-svc のテーブルに書き込むことはありません。コメントは `issues.add_agent_comment` を通します。アーティファクトは
+`artifacts.create` を通します（MinIO、チーム公開、最大 2 MiB）。code ランのプルリクエストのリンクは種別 `pull_request` の
+アーティファクトとして保存され、GitHub がない場合は `patch` アーティファクトになります。提案されたタスクは、人が承認する
+（`accept-tasks`、Cedar `task.write`）までランの `result.tasks` に残ります。提案されたエージェントは、人が承認または却下するまで
+`oce.agent_proposals` で待ちます。
+</Step>
+</Steps>
+
+## どのランナーを使うか [#which-runner]
+
+| ケース | 使うハーネス | ランナー |
+|---|---|---|
+| `harness_key` を指定 | そのハーネス | そのランナー |
+| `kind = code` | `code-sandboxed` | `codex` |
+| codex 以外のハーネスで `kind = code` | 拒否、`-32602` | |
+| codex ハーネスで `chat` | `chat-safe` に切り替え | `oce` |
+| codex ハーネスで `propose` または `plan` | `plan-safe` に切り替え | `oce` |
+| それ以外 | エージェントのハーネス | そのランナー |
+
+ランナーはランに保存されます。R88 より前に終わったランのランナーは `openclaw` のままです。oce-svc のマイグレーション
+`c4e1a7b90d52` が、ハーネスプロファイルと終わっていないランを `oce` に移しました。
+
+## OpenClaw Enterprise でのエージェント [#the-agent-in-openclaw-enterprise]
+
+<Status value="built" />（R90。偽の OCC に対するユニットテストあり。実環境では未実行。）
+
+`oce` のランは、必ず**エージェント自身の Agent** を OpenClaw Enterprise で使います。ほかのエージェントの Agent に移ることはありません。
+モデルとエフォートはエージェントのものです（なければワークスペースの既定）。チャットやランが指定したものは、`run.started` の
+`requested_model` と `requested_effort` で報告されるだけです。
+
+| Agent の状態 | ランがすること |
+|---|---|
+| 動いている | すぐに使う |
+| 古い値のまま動いていて（モデル、エフォート、キーの変更がまだデプロイされていない）、ほかのランが使っていない | 先にデプロイし直す（`reason: "starting"`）。回答は `run.started` が示すモデルから返る |
+| 停止中で、スロットが空いている | デプロイする。チャットには `reason: "starting"` の `agent.deploying` が出る |
+| 停止中で、スロットがすべて使用中 | いちばん長く使われておらず、実行中のランがない Agent を止めてから、デプロイする |
+| 停止中で、動いている Agent すべてにランがある | 待つ（`reason: "waiting"`）。2 秒ごとに確認する |
+
+スロットは動いている Agent 1 つ（Pod 1 つ）です。全ワークスペースを合わせて `OCE_MAX_RUNNING_AGENTS`（2）個あります。
+待ち時間は全体で `OCE_DEPLOY_WAIT_S`（300 秒）までです。超えると、ランは `all agent slots are busy: try again` や
+`the agent is still starting in OpenClaw Enterprise: try again in a minute` のような読める理由で失敗します。失敗したデプロイは
+すぐに止められ、再試行は 60 秒に 1 回までです。その停止が OpenClaw Enterprise に届かなかった場合、Agent はスロットを持ったままになり、
+停止はもう一度送られます（60 秒ごと、および次の同期のとき）。待っているあいだも停止は効きます。ランは `canceled` で終わります。
+`OCE_AGENT_IDLE_S`（1800 秒）のあいだどのランにも使われなかった Agent は止められます。常時起動しておく Agent はありません。
+
+<Callout type="warn" title="待機についての既知の制限">
+空きの Agent スロットを待つランは、最大 `OCE_DEPLOY_WAIT_S` のあいだ、スケジューラのワーカーとランのスロットを持ったままです。
+複数のワークスペースの待機中のランが合わさると、すべてのワーカーを占有することがあります。その場合、ほかのランはどれかが終わるまで
+`queued` のままです。また、Agent が古い値のまま動いていて、ほかのランがそれを使っているとき、ランはその Agent をそのまま使います。
+このとき `run.started` は新しいモデルを示しますが、回答は古いリビジョンから返ります。再デプロイは Agent が空いてから行われます。
+</Callout>
+
+チャットの過去のターンとして渡されるのは、その会話で**同じ人**が始めたランだけです。OCC のセッションは、ワークスペース、
+エージェント、人、会話、Agent のリビジョンごとです。そのため、ほかの人のターンを受け取ることはありません。再デプロイされた Agent は
+新しいセッションで始まり、直近のターンがもう一度送られます。
+
+oce-svc は、OCC がすでに持っているランをセッションごとに覚えています（Redis の時刻の印）。印は、そのランで OCC が何かを
+送ってきた時点で進みます。そのあと回答が途中で切れても（停止、一時停止、エラー、タイムアウト）進んだままで、戻ることはありません。
+OCC から何も受け取らなかったランは印を動かさないので、次のランが同じ履歴をもう一度送ります。同じ会話のランが 2 つ同時に
+始まった場合、印のないセッションへの最初のリクエストは 1 つずつ送られます。2 つ目のランは最大 20 秒待ってから印を
+読み直すので、履歴が送られるのは 1 回です。
+
+## キューと制限
+
+キューは Redis リスト `oce:queue` で、重複を除くためにセット `oce:queued` を併用します。正となるのは Postgres の
+`status = queued` です。起動時に、キュー待ちのランはすべて再度積まれます。
+
+| 制限 | 値 | 設定元 |
+|---|---|---|
+| oce-svc インスタンスあたりのワーカー数 | 5：`OCE_WORKERS`（4）。ただし最低でも `MAX_RUNS_PER_WORKSPACE` + 1 | `OCE_WORKERS` |
+| ワークスペースあたりの実行中ラン数 | 4 | `MAX_RUNS_PER_WORKSPACE` |
+| ワークスペース内のエージェントあたりの実行中ラン数 | ハーネスの `max_concurrent`：`chat-safe` 4、`plan-safe` 2、`code-sandboxed` 1 | ハーネス |
+| キューの待機 | タイムアウト 5 秒の `BLPOP` | コード |
+| 空きスロットなし | キューの末尾に戻し、0.5 秒待つ | コード |
+| スロットカウンターの TTL | ハーネスの `timeout_s` + 900 秒。ランが生きているあいだ 10 秒ごとに更新 | コード |
+| リース `oce:lease:<id>` | 30 秒、10 秒ごとにハートビート | コード |
+| ラン全体 | `running` の時間でハーネスの `timeout_s`（シードでは 300 / 600 / 1800 秒）、超えると `failed`「timed out」 | ハーネス |
+| 人を待つ時間（`waiting` または `paused`） | 上の時計を止める。最大 3600 秒 | `HOLD_MAX_S` |
+| 承認の待機 | 900 秒、超えると `decline` | `APPROVAL_TIMEOUT_S` |
+| 1 つのランのツール呼び出し数 | ハーネスの `max_tool_calls`。人が拒否した呼び出しも数える。超えるとモデルはあと 1 回だけ回答でき、そのあと `failed`「tool call limit reached (N)」 | ハーネス |
+| 動いている OpenClaw Enterprise の Agent | 全ワークスペースを合わせて 2 | `OCE_MAX_RUNNING_AGENTS` |
+| Agent を待つ時間（デプロイまたは空きスロット） | 300 秒 | `OCE_DEPLOY_WAIT_S` |
+| Redis 内のラントークン | `runs.start` から 1800 秒 | `RUN_TOKEN_TTL_S` |
+
+2 つのスロットカウンターは 1 つの Lua スクリプトで同時に確保するので、2 つのワーカーが最後のスロットを両方取ることはありません。
+スロットを持つランには、目印 `oce:slot:<run_id>` もあります。この目印を削除した側がスロットを返すので、返却はちょうど 1 回です。
+クラッシュ後、リースのない `running`、`waiting`、`paused` のランは `failed`（"oce-svc restarted during the run"）になり、
+そのスロットも返されます。oce-svc は起動時に確認し、40 秒後にもう一度確認します。すぐに再起動した場合、止まったプロセスの
+リース（30 秒）が起動時にはまだ残っているためです。
+
+<Callout type="warn" title="トークン TTL の不一致">
+code ランのトークンは 60 分有効ですが、oce-svc が Redis に保持するのは 1800 秒だけです。キューで 30 分を超えて待ったランは
+"run token expired before the run started; start it again" で失敗します。
+</Callout>
+
+## ランの状態
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued: runs.start
+  queued --> running: ワーカーがスロットを確保
+  queued --> canceled: 開始前に停止
+  queued --> failed: トークン期限切れまたは準備エラー
+  running --> waiting: 承認が必要
+  waiting --> running: 判断
+  waiting --> paused: 一時停止中の判断
+  running --> paused: 一時停止
+  paused --> running: 再開
+  running --> succeeded
+  running --> failed: エラー、タイムアウト、再起動
+  waiting --> failed: タイムアウト、再起動
+  paused --> failed: タイムアウト、再起動
+  running --> canceled: 停止
+  waiting --> canceled: 停止
+  paused --> canceled: 停止
+  succeeded --> [*]
+  failed --> [*]
+  canceled --> [*]
+```
+
+アクティブな状態は `queued`、`running`、`waiting`、`paused` です。最終状態は `succeeded`、`failed`、`canceled` です。
+ハーネスのタイムアウトが数えるのは `running` の時間だけです。ランが `waiting` または `paused` のあいだは、最大 1 時間まで時計が止まります
+（[ライブ操作](/ja/docs/agents/live-control)）。`oce` のモデルの 1 ターンは、OCC によって 600 秒までに制限されます。承認が開いたまま
+ランが終わると、その承認は `cancel` として閉じられます。
+
+## イベント
+
+各イベントにはラン単位の `seq`（Redis `INCR`）が付きます。イベントは Redis ストリーム `oce:run:<id>:events`（約 20000
+件、`run.finished` 後 7 日間保持）と `oce.run_events` に送られます。ライブ専用の種類は Postgres に保存しません。
+`delta`、`command.output`、`diff`、`usage`（および、どこからも発行されない `reasoning.delta`）です。ペイロードはすべて
+先にマスキングされます。
+
+| イベント | 発行タイミング | データ |
+|---|---|---|
+| `run.queued` | `runs.start` | agent、kind、runner |
+| `agent.deploying` | `oce` のランが `run.started` の前に自分の Agent を待つとき。理由ごとに最大 1 回 | agent_key、name、model、effort、reason（`starting` または `waiting`） |
+| `run.started` | ワーカーの開始時 | runner、harness、prompt_hash、layers、tools、model、effort（使ったもの。`oce` ではエージェント自身のもの）、requested_model、requested_effort、agent_key、agent_id（`oce` のラン：OCE の Agent）、revision（その Agent の有効なリビジョン） |
+| `delta` | ストリーミングされるテキスト | text、item_id |
+| `message` | Codex のエージェントメッセージが完了したとき、または `oce` の回答が終わったとき | item_id、text |
+| `tool.call`、`tool.result` | ツール呼び出し | call_id または item_id、name、arguments / ok、result |
+| `user.message` | 人がメッセージを送ったとき | text、by、queued（`oce`：今の回答のあとに送る） |
+| `run.paused`、`run.resumed` | 一時停止、再開 | by |
+| `approval.needed`、`approval.resolved` | 承認（Codex、または承認が必要な `oce` のツール呼び出し）。`resolved` はランが先に終わったときにも出る（`cancel`） | approval_id、kind、リクエストのフィールド / approval_id、decision |
+| `workspace.ready`、`thread.started` | Codex ランの開始時 | branch、base、repo / thread_id、model |
+| `turn.started`、`turn.finished` | Codex のターン | turn_id / turn_id、status、error |
+| `command`、`command.output` | サンドボックスのコマンド | item_id、command、cwd、status、exit_code、output / item_id、text |
+| `file_change`、`diff`、`reasoning`、`usage` | Codex のアイテム | changes / diff / summary / トークン使用量 |
+| `error` | Codex のエラー、またはアーティファクトの保存失敗 | message（+ will_retry） |
+| `artifact` | PR またはパッチの納品時 | kind、url または id、branch または title |
+| `agent.proposed` | 「May design new agents」（`can_propose_agents`）を持つエージェントがエージェントを提案したとき（R32） | proposal_id、key、name |
+| `run.finished` | 常に最後 | status、error、output（≤ 20000 文字。ランの行は 100000 文字まで保持し、長いチャットの回答は work-svc が `runs.get` から読んでからメッセージを保存する）、result |
+
+<Callout type="warn" title="仕様とドキュメントがコードに追いついていない">
+`specs/agent-runs.md` は 7 つのイベントを挙げ、`services/oce-svc/docs/runs.md` を参照しています。そのドキュメントには
+全文は `message` に 1 回だけ保存されるとありますが、`message` を発行するのは Codex だけです。また、`run.queued` がモデルとプロンプトのデータを含むとも
+書かれていますが、コードが送るのは agent、kind、runner だけです。
+</Callout>
+
+<Cards>
+  <Card title="ツール" href="/ja/docs/agents/tools" description="ツール呼び出しで何が起き、どこで Cedar が判断するか。" />
+  <Card title="ライブ操作" href="/ja/docs/agents/live-control" description="ストリーム、再接続、停止、一時停止、メッセージ、承認。" />
+  <Card title="エージェントの Cedar" href="/ja/docs/auth/agents" description="エージェントのルール、ツールグループ、ガード。" />
+  <Card title="oce-svc JSON-RPC" href="/ja/docs/api/rpc-oce" description="runs.start とその他の runs.* メソッド。" />
+</Cards>

@@ -1,0 +1,157 @@
+---
+title: Events and the outbox
+description: What events.commit does today, in order, what is lost when Redis or context-svc is down, and the planned transactional outbox (R50) and observer notifications (R51).
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/features/inbox.py" />
+  <Src path="services/work-svc/app/models/platform.py" />
+  <Src path="specs/context-svc.md" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+</Sources>
+
+This page answers: when work-svc writes something, how do browsers and context-svc hear about it, and what happens
+when a piece is down? Today the durable record is the `activity_log` row, written in the same transaction as the
+change. Everything after the commit is best effort. A transactional outbox (R50) is planned.
+
+## Today: `events.commit()` <Status value="built" />
+
+Write routes end with `await events.commit(db, p, ws_id=…, entity=…, entity_id=…, action=…, changes=…, data=…)`
+instead of `db.commit()`. It runs these steps in order:
+
+<Steps>
+<Step>
+### Add the activity row
+
+`ActivityLog(workspace_id, actor_user_id, entity_type, entity_id, action, changes)` is added to the session.
+</Step>
+<Step>
+### Flush
+
+Postgres assigns `activity_log.id`. This number is the **sync_id**.
+</Step>
+<Step>
+### Take the queued notifications
+
+Routes queue `Notification` rows earlier with `events.queue_note()`. They are already in the session.
+</Step>
+<Step>
+### Commit
+
+The entity change, the activity row and the notification rows commit in **one transaction**.
+</Step>
+<Step>
+### Publish the sync event
+
+`PUBLISH ws:<workspace_id>` with `{"type":"sync","sync_id",…,"changes","data"}`. A failure is logged and swallowed.
+</Step>
+<Step>
+### Hand the event to context-svc
+
+`context_sync.push()` puts it on an in-process asyncio queue. A worker sends batches (up to 200 events or 200 ms) to
+context-svc `graph.ingest`, with 3 attempts (waits 0.5, 1, 2 s), then drops the batch. The queue holds at most
+10 000 events (the oldest is dropped). `CONTEXT_SYNC=false` turns it off.
+</Step>
+<Step>
+### Publish the notifications
+
+`PUBLISH user:<user_id>` with `{"type":"notification","data":…}` for each queued note. Failures are swallowed too.
+</Step>
+<Step>
+### Return the sync_id
+
+The route usually returns the full updated object, so the caller does not wait for the stream.
+</Step>
+</Steps>
+
+```mermaid
+sequenceDiagram
+  participant R as Route
+  participant PG as Postgres
+  participant RD as Redis
+  participant Q as context_sync queue
+  participant CS as context-svc
+  R->>PG: change rows + activity_log row + notifications
+  R->>PG: flush (sync_id) and COMMIT
+  R->>RD: PUBLISH ws:id sync event
+  Note over R,RD: errors logged and ignored
+  R->>Q: push envelope (in memory)
+  R->>RD: PUBLISH user:id per notification
+  Q->>CS: graph.ingest batch (3 tries, then drop)
+```
+
+## What is lost when something is down
+
+| Down | Lost | How it recovers |
+|---|---|---|
+| Redis, during the publish | the live `sync` frame | Clients reconnect with `since=<last sync_id>` and read the missed rows from `activity_log` (SSE, WebSocket or `GET /api/v1/workspaces/{ws_id}/sync`). More than 1000 missed → `reset` and a full refetch. |
+| Redis, during the publish | the live `notification` frame | The `notifications` row is committed. The inbox shows it on its next load. Notifications are not in `activity_log`, so catch-up does not replay them. |
+| context-svc, or work-svc restarts | queued or dropped batches | context-svc pulls `sync.events` from its own watermark. It applies events only in order and skips ids it already has. |
+| Postgres, before the commit | nothing is written | the route fails; nothing was published |
+
+<Callout type="warn" title="Redis down also stops authenticated requests">
+The token middleware reads `revoked:<jti>` from Redis on every authenticated request. That error is not caught, so
+with Redis down REST writes fail before they start. The best-effort publish above matters when Redis fails between
+the check and the publish, and for agent tool RPCs, which do not pass the token middleware.
+</Callout>
+
+<Callout type="warn" title="Known gaps today">
+- **Writes without an activity row**: views (create, update, delete), inbox state (read, archive, favorites) and
+  admin user changes call `db.commit()` directly. They produce no `sync` event and no context-svc event.
+  `specs/api.md` says every write appends one row.
+- **Commit order is not id order**: the sync_id is assigned at flush, not at commit. Two concurrent writes can commit
+  as 11 then 10. A live client that saw 11 drops 10 (frames with `sync_id <= last` are skipped), and a later catch-up
+  from 11 does not return it, until the next full refetch.
+</Callout>
+
+## Planned: transactional outbox (R50) <Status value="planned" />
+
+R50: "Every write stores its events in the same transaction; a relay publishes them (notifications, realtime,
+context-svc sync). Nothing is lost if Redis or a consumer is down."
+
+Today there is no outbox table, no outbox model and no outbox migration. What the requirement implies:
+
+1. The write and its event rows commit in one transaction (`activity_log` already does this for sync events).
+2. A separate relay reads committed, unpublished events in order and publishes them to Redis and to context-svc.
+3. The relay marks or advances past what it published, and retries until consumers accept.
+4. Consumers are idempotent by event id. context-svc already is: it skips `sync_id <= last` and defers gaps to
+   catch-up (`specs/context-svc.md`), so switching it to the outbox changes only who calls `apply`.
+
+```mermaid
+sequenceDiagram
+  participant R as Route
+  participant PG as Postgres
+  participant RL as Relay (planned)
+  participant RD as Redis
+  participant CS as context-svc
+  R->>PG: change rows + event rows, one COMMIT
+  R-->>R: return (no publish in the request)
+  loop until published
+    RL->>PG: read next unpublished events in order
+    RL->>RD: PUBLISH ws:id and user:id
+    RL->>CS: graph.ingest
+    RL->>PG: mark published
+  end
+```
+
+How to measure it when built: stop Redis or context-svc during a write load, start it again, and check that every
+committed event reached every consumer exactly once (by event id).
+
+## Planned: observer notifications (R51) <Status value="planned" />
+
+R51: "Notifications with the observer pattern: subscribers per event type decide who is notified."
+
+Today notifications are decided inline in each route. For example `PATCH /api/v1/issues/{issue_id}` calls
+`inbox.subscribers()` and `inbox.notify()` on a status change, and notifies a new assignee. The notes then ride on
+`events.commit()`. There is no registry of subscribers per event type yet.
+
+<Cards>
+  <Card title="Redis" href="/en/docs/data/redis" description="The ws: and user: channels and other keys." />
+  <Card title="Realtime" href="/en/docs/api/realtime" description="Frames, catch-up and reset on the client side." />
+  <Card title="Context sync" href="/en/docs/knowledge/sync" description="How context-svc applies and catches up events." />
+  <Card title="Resilience" href="/en/docs/reliability/resilience" description="What fails, and how it recovers." />
+</Cards>

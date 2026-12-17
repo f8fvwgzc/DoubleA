@@ -1,0 +1,197 @@
+---
+title: 連携とシークレット
+description: ワークスペースが GitHub App と OpenAI キーを接続する方法、シークレットの保存方法、サービスが互いの身元を証明する方法。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/settings.py" />
+  <Src path="services/work-svc/app/utils/secrets.py" />
+  <Src path="services/work-svc/app/utils/github.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="services/work-svc/app/utils/openai_models.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="frontend/src/components/custom/org/" />
+  <Src path="specs/github-app.md" />
+</Sources>
+
+このページでは 4 つの問いに答えます。ワークスペースはどうやって GitHub を接続するのか。どうやって OpenAI を接続し、
+モデルを選ぶのか。シークレットはどこにあるのか。サービス同士はどうやって信頼し合うのか。要点はこうです。ワークスペース管理者が
+**「Organization」設定** でシークレットを一度入力し、work-svc がそれを暗号化して保持します。他のサービスが受け取るのは、
+有効期間の短いトークンか、チェックの結果だけです。
+
+## 「Organization」設定
+
+サイドバーの **Organization** はワークスペース管理者向けです（Cedar `settings.manage`、R58）。GitHub App のカード、
+OpenAI のカード、リポジトリの一覧があります（コンポーネントは <Src path="frontend/src/components/custom/org/" />）。
+
+| ルート（プレフィックス `/api/v1/workspaces/{ws_id}`） | 内容 | エージェント機能専用 |
+|---|---|---|
+| `GET /settings` | 各シークレットの状態: `set`、ヒント、`updated_at`。GitHub の app id と installation id。OpenAI ブロック | いいえ |
+| `PUT /settings/github-app` | App ID、任意の Installation ID、秘密鍵を保存 | いいえ |
+| `PUT /settings/openai` | ベース URL + キーを保存。モデルの一覧取得が成功した場合のみ | はい |
+| `POST /settings/openai/refresh` | モデルを再度一覧取得 | はい |
+| `PUT /settings/openai/models` | 有効なモデル、その effort、デフォルトモデル | はい |
+| `DELETE /settings/{kind}` | `github_app` または `openai_api_key` を削除 | いいえ |
+
+保存のたびに、シークレットを **含まない** activity 行（誰がどの設定を変更したか）が書き込まれます。キーを返すルートはありません。
+
+## SECRETS_KEY: 保存時の暗号化
+
+<Status value="built" />
+
+- シークレットはテーブル `workspace_secrets` に、ワークスペースと種類ごとに 1 行ずつ、Fernet の暗号文として保存されます。
+- Fernet キーは、ルートの `.env` にある `SECRETS_KEY` です。`make env` はこれを作りません。作り方のコマンドは `.env.example` に
+  書かれています。
+- キーがない → 保存すると `503 "SECRETS_KEY is not set: workspace secrets cannot be stored"` が返ります。
+- キーが変わった → 古い行は開けなくなります（「secret cannot be decrypted (SECRETS_KEY changed?)」）。
+- ヒントには、キーの最初の 3 文字と最後の 4 文字が表示されます（短いキーの場合は `set` のみ）。GitHub App の場合は `app <id>` です。
+- 将来: 環境変数の値の代わりに Azure Key Vault を使います。<Status value="planned" />
+
+## ワークスペースごとの GitHub App
+
+<Status value="built">実際の App でのランは未実施</Status>
+
+<Steps>
+<Step>
+
+### App を保存する
+
+管理者は App ID（数字）、秘密鍵（PEM）、および任意で Installation ID を入力します。work-svc は PEM を読み込んで
+秘密鍵であることを確認し（そうでなければ `422 "private_key is not a PEM private key"`）、暗号化して保存します。
+保存時に GitHub へは何も送信しません。
+
+</Step>
+<Step>
+
+### ジョブごとにトークンを発行する
+
+他のサービスがキーを見ることはありません。各サービスは work-svc の RPC `secrets.github_token(workspace_id, full_name, access)` を呼び出します。
+work-svc は app JWT（RS256、有効期間 9 分）に署名し、インストールを特定し、**その 1 つのリポジトリ** 用の
+installation token を GitHub に要求します。
+
+| `access` | 権限 | 利用者 |
+|---|---|---|
+| `read` | `contents: read`、`metadata: read` | context-svc のスナップショット |
+| `write` | `contents: write`、`pull_requests: write`、`metadata: read` | oce-svc のコードラン（ブランチ + プルリクエスト） |
+
+トークンは、有効期限の 5 分前まで work-svc のメモリにキャッシュされます。エラー: `-32010`（App が未設定）、
+`-32011`（GitHub がエラーを返した）。
+
+</Step>
+<Step>
+
+### コードランはラントークンで要求する
+
+コードについては、oce-svc は `secrets.github_token` を直接呼びません。`secrets.run_credentials(run_token,
+repository_id)` を呼び出します。work-svc は、リポジトリがランのワークスペースにあること、ランのプロジェクトのチームに属していること、
+Cedar がそのプロジェクトに対して `tool.fs_write` を許可していることを確認します。そのうえで `write` トークンを返します。
+oce-svc は clone、commit、push、プルリクエストの作成を **ホスト上で** 行います。トークンがサンドボックスに入ることはありません。
+
+</Step>
+</Steps>
+
+```mermaid
+sequenceDiagram
+  participant C as context-svc
+  participant W as work-svc
+  participant DB as Postgres
+  participant G as GitHub API
+  C->>W: secrets.github_token(ws, owner/name, read)
+  W->>DB: workspace_secrets row github_app
+  DB-->>W: 暗号文
+  W->>W: Fernet で復号, app JWT RS256 に署名
+  alt installation id が不明
+    W->>G: GET /repos/owner/name/installation
+    G-->>W: installation id
+  end
+  W->>G: POST /app/installations/ID/access_tokens (one repo, read)
+  G-->>W: token + expires_at
+  W-->>C: token, expires_at
+  C->>G: トークンでスナップショットをダウンロード
+```
+
+**Installation id の決定順:** そのリポジトリの `repositories` 行、次に保存済み（または環境変数）の値、最後に
+`GET /repos/{full_name}/installation` です。
+
+**開発用フォールバック:** ワークスペースに保存済みの App がない場合、work-svc は `.env` から `GITHUB_APP_ID`、
+`GITHUB_APP_PRIVATE_KEY_PATH`（git 管理外の PEM ファイル）、`GITHUB_APP_INSTALLATION_ID` を読みます。
+`GITHUB_API_URL` は別の API を指します（たとえばテスト用の偽の GitHub）。
+
+<Callout type="info" title="R76 でこれが変わる（実装中）">
+R76 では、3 つのフィールドすべてが必須になり、保存時に GitHub との接続を確認するようになり（GitHub に到達できない場合でも保存は拒否しません）、
+「リポジトリを接続」をプロジェクト設定ダイアログに移します。context-svc はすでにリポジトリをそのプロジェクトに関連付けています
+（エッジ `RepositoryOfProject`）。work-svc とフロントエンドの部分はまだコードにありません。
+計画は `aidlc-docs/construction/plans/u4-github-repos.md` です。
+</Callout>
+
+## OpenAI: キー、モデル、モデルルーター
+
+<Status value="built">偽のキーでのみテスト済み</Status>
+
+1. **保存。** `PUT /settings/openai` は `base_url`（デフォルトは `https://api.openai.com/v1`）と `api_key` を受け取ります。URL は
+   `https` である必要があり、`http` は localhost の場合のみ許可されます。work-svc はキーを使って `GET {base_url}/models` を呼び出します。これが
+   失敗すると、`422 "OpenAI check failed: …"` を返し、**何も保存しません**。
+2. **モデルを選ぶ。** ページには直近 90 日のモデルが一覧表示されます。管理者はモデルを有効にし、各モデルが使える reasoning
+   effort（`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`）とデフォルトモデルを選びます。
+   モデルごとに使える effort は違います（`gpt-6-luna` に `minimal` はありません）。保存時に work-svc は新しい
+   モデル + effort ごとに小さなリクエストを 1 回送り、モデルが拒否した effort は
+   `422 "<model> does not take the effort '<effort>'. It takes: …"` になり、**何も保存されません**。
+   障害や `/responses` のないサーバーでは保存は止まりません。
+3. **更新。** `POST /settings/openai/refresh` で再度一覧を取得します。消えた有効モデルは除外されます。
+
+```mermaid
+sequenceDiagram
+  participant B as ブラウザ
+  participant W as work-svc
+  participant CE as Cedar
+  participant OA as OpenAI API
+  participant DB as Postgres
+  B->>W: PUT /settings/openai (base_url, api_key)
+  W->>W: NON_AGENTIC チェック (TRUE なら 403)
+  W->>CE: ワークスペースに対する settings.manage
+  CE-->>W: allow
+  W->>OA: GET base_url/models (Bearer key)
+  alt キーが拒否された、または到達不能
+    OA-->>W: 401 またはエラー
+    W-->>B: 422 OpenAI check failed
+  else モデルの一覧を取得
+    OA-->>W: モデル一覧
+    W->>W: Fernet で暗号化 (SECRETS_KEY)
+    W->>DB: workspace_secrets を upsert + activity 行
+    W-->>B: 200 ヒントのみを含む settings
+  end
+```
+
+**モデルルーター（R59）** は oce-svc の <Src path="services/oce-svc/app/utils/models.py" /> にあります。
+
+- work-svc から `secrets.openai_key(workspace_id)` を読み、60 秒間キャッシュします。
+- ワークスペースのキーがない場合は、`.env` の `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_MODELS` にフォールバックします。
+  どちらもない場合、ランは拒否されます: `-32012 "OpenAI is not configured…"`。
+- 要求されたモデルは、有効になっている場合だけ使われます。そうでなければデフォルトモデルを使います。effort はそのモデルが
+  許可するものでなければならず、そうでなければそのモデルのデフォルトの effort を使います。
+- OpenAI の設定が変わると、work-svc は `models.sync` を呼びます。これは Redis の設定世代（`oce:settings-gen:<ws>`）を上げ、
+  すべての oce-svc プロセスに設定を読み直させ、キーと有効なモデルを OpenClaw Enterprise に送ります（ワークスペースごとに Credential Source を 1 つ、
+  各エージェント自身の Agent の Configuration、R90。同期だけでは何もデプロイしません）。
+- Codex 向けには、キーは `account/login/start` で、effort は `turn/start` で渡します。
+- チャットとプランのランは OpenClaw Enterprise（R88）の、そのエージェント自身の Agent に送られます（R90）。OpenAI のクレジットがないと
+  デプロイは OCE の起動時の確認で失敗し、ランはアカウントにクレジットが残っていないと伝えます。
+
+context-svc も同じ RPC を通じて、埋め込みに同じワークスペースのキーを使います。
+
+## SERVICE_RPC_TOKEN: サービス間の信頼
+
+<Status value="built" />
+
+- 空（ローカル開発のデフォルト）: `/rpc` にサービスのチェックはありません。防御線は、イングレスが `/rpc` をルーティングしないことです。
+- 設定済み: すべての `POST /rpc` は同じ値の `x-service-token` を付ける必要があり、そうでなければ
+  `-32003 "service token required"` になります。oce-svc のランイベントストリームもこれをチェックします。
+- 共有の `JsonRpcClient` は自動でヘッダーを送るため、すべてのサービスに同じ値を渡す必要があります。ローカルでは
+  すべてのサービスがルートの `.env` を読みます。
+
+<Cards>
+  <Card title="機能フラグ" href="/ja/docs/config/flags" description="OpenAI の設定は NON_AGENTIC=FALSE のときだけ存在します。" />
+  <Card title="リポジトリのナレッジ" href="/ja/docs/knowledge/code" description="context-svc がスナップショットで何をするか。" />
+  <Card title="エージェントラン" href="/ja/docs/agents/runs" description="ラントークン、サンドボックス、プルリクエスト。" />
+  <Card title="ローカルで動かす" href="/ja/docs/config" description=".env の出どころ。" />
+</Cards>

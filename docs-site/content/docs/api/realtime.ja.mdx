@@ -1,0 +1,358 @@
+---
+title: リアルタイム
+description: SSE または WebSocket による work-svc からのライブ更新、sync_id によるキャッチアップ、中継されるエージェントのランストリーム。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/schemas/inbox.py" />
+  <Src path="services/work-svc/app/utils/redis.py" />
+  <Src path="services/work-svc/app/features/agent_runs.py" />
+  <Src path="services/oce-svc/app/features/stream.py" />
+  <Src path="frontend/src/lib/realtime/" />
+  <Src path="specs/api.md" />
+</Sources>
+
+ブラウザはワークスペースごとにストリームを一つ開いたままにします。そのワークスペースでの変更は、すべてフレームとして届きます。
+接続が切れると、ブラウザは最後に見た `sync_id` を付けて再接続し、取りこぼした分を受け取ります。このページでは、イベントの作られ方、
+三つのエンドポイント、フレーム、そしてエージェントのラン用の別ストリームを説明します。
+
+## イベントの作られ方
+
+書き込みは `events.commit()` で終わります。これは次の手順を順番に実行します。
+
+<Steps>
+<Step>
+
+### アクティビティ行を追加する
+
+`activity_log` 行 (workspace、actor、entity、id、action、changes) を一つ挿入し、flush します。この行の id が
+**sync_id** です。一つの `BIGINT` の identity 列から採番されるため、すべてのワークスペースをまたいで増えていきます。
+
+</Step>
+<Step>
+
+### コミットする
+
+`db.commit()` を実行します。エンティティの変更とそのアクティビティ行は、同じトランザクションでコミットされます。
+
+</Step>
+<Step>
+
+### パブリッシュする
+
+`PUBLISH ws:<workspace_id>` で `sync` フレームを送ります。フレームの `data` には、エンティティの新しい状態が入ります。次に、同じ
+イベントを context-svc のキューに渡します。最後に、キューに入れた通知ごとに `PUBLISH user:<user_id>` を一回実行します。
+
+</Step>
+</Steps>
+
+パブリッシュはベストエフォートです。Redis のエラーはログに出して握りつぶします。クライアントは `activity_log` からキャッチアップします。
+
+| Redis チャンネル | 流れるフレーム | 購読する側 |
+|---|---|---|
+| `ws:<workspace_id>` | `{"type": "sync", …}` | そのワークスペースの、開いているすべてのストリーム |
+| `user:<user_id>` | `{"type": "notification", "data": NotificationOut}` | そのユーザーの、開いているすべてのストリーム |
+
+<Callout type="info" title="すべての書き込みがフレームを生むわけではありません">
+ビュー (作成、更新、削除)、インボックス (通知、お気に入り)、管理者用のユーザールート二つは、`db.commit()` を直接呼びます。
+これらは `activity_log` 行を書かず、フレームも送りません。`specs/api.md` には、すべての書き込みが行を一つ追加すると書かれています。
+</Callout>
+
+## 三つのエンドポイント
+
+| トランスポート | エンドポイント | 認証 | Cedar |
+|---|---|---|---|
+| SSE | `GET /api/v1/stream?ws=<id>&since=<sync_id>` | `Authorization: Bearer` ヘッダー | `workspace.read` |
+| WebSocket | `/api/v1/ws` | 最初のフレーム | `workspace.read` |
+| キャッチアップ | `GET /api/v1/workspaces/{ws_id}/sync?since=N` | `Authorization: Bearer` ヘッダー | `workspace.read` |
+
+### SSE
+
+1. クライアントは `GET /api/v1/stream?ws=<workspace id>&since=<last sync_id>` を `fetch` のストリーミングで開きます。
+   `EventSource` では `Authorization` ヘッダーを送れないためです。
+2. work-svc は、トークン (ミドルウェア) と Cedar の `workspace.read` を短いデータベースセッションで確認します。そのため、開いたままの
+   ストリームは接続を保持しません。
+3. レスポンスは `text/event-stream` で、`Cache-Control: no-cache` と `X-Accel-Buffering: no` が付きます。
+4. 各フレームは `event: <type>` + `data: <the whole frame as JSON>` です。通信のないストリームには `: ping` コメントが送られます。
+5. `id:` 行はありません。再開には `Last-Event-ID` ではなく `since` クエリを使います。
+
+```bash
+curl -N "http://127.0.0.1:8100/api/v1/stream?ws=$WS&since=-1" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+```text
+event: ready
+data: {"type": "ready", "sync_id": 4205}
+
+: ping
+
+event: sync
+data: {"type": "sync", "sync_id": 4206, "entity": "issue", "id": "0193d4…", "action": "updated", "changes": {"status": "Done"}, "data": {"id": "0193d4…", "identifier": "ENG-12", "status": "Done"}}
+```
+
+上のライブの `data` は省略しています。実際のフレームには `IssueOut` 全体が入ります。
+
+### WebSocket
+
+1. クライアントが `/api/v1/ws` を開きます。work-svc はすぐに受け入れます。
+2. クライアントは **10 s** 以内に最初のフレームを送ります:
+   `{"type": "auth", "token": "<access JWT>", "ws": "<workspace id>", "since": 4205}`。
+3. work-svc はミドルウェアと同じ方法でトークンを確認し、次に Cedar の `workspace.read` を確認します。`since` のデフォルトは 0 です。
+4. タイムアウト、不正なトークン、拒否されたワークスペース、不正な UUID のときは、コード **4401** と理由 (最大 120 文字) を付けて
+   接続を閉じます。
+5. その後は SSE と同じフレームを JSON テキストで送ります。通信のないソケットには `{"type": "ping"}` が送られます。
+
+work-svc は、最初のフレームより後のフレームを一切読みません。
+
+<Callout type="info" title="仕様とコードの相違: 公開リスト">
+`specs/auth.md` は `/api/v1/ws` を公開パスとして挙げていますが、`token.py` の `PUBLIC` には入っていません。それでもミドルウェアを
+通過するのは、ミドルウェアが HTTP 以外のスコープをすべて飛ばし、WebSocket はどれも HTTP 以外のスコープだからです。
+</Callout>
+
+### キャッチアップ用エンドポイント
+
+`GET /api/v1/workspaces/{ws_id}/sync?since=N` は `SyncPage` を一つ返します。
+
+```json
+{
+  "events": [
+    {"type": "sync", "sync_id": 4206, "entity": "issue", "id": "0193d4…", "action": "updated",
+     "changes": {"status": "Done"}, "data": null}
+  ],
+  "last_sync_id": 4206,
+  "reset": false
+}
+```
+
+## キャッチアップのルール
+
+ストリームとキャッチアップ用エンドポイントは、一つの関数 `catch_up()` を共有しています。
+
+| `since` | 返るもの |
+|---|---|
+| 0 未満 | 「今から」。イベントはなし。`last_sync_id` = ワークスペースの最新の id (なければ 0)。 |
+| 0 以上 | このワークスペースの `id > since` の行を順番に、最大 1000 件 (`MAX_GAP`)。 |
+| 0 以上で、1000 行を超える | イベントはなし。`reset: true`。`last_sync_id` = ワークスペースの最新の id。 |
+
+- `since` のデフォルトは **0** で、これは全履歴を意味します。そのため、イベントが 1000 件を超えるワークスペースは、すぐに reset を
+  受け取ります。新しいクライアントは `-1` を送るべきです。フロントエンドは、保存済みの値がないときにそうしています。
+- `sync_id` はグローバルなので、一つのワークスペースの id には欠番があります。欠番は正常です。
+
+<Callout type="warn" title="仕様とコードの相違: キャッチアップのフレームには data がない">
+`specs/api.md` には、クライアントが `data` をそのままキャッシュに適用すると書かれています。しかし `data` を持つのは **ライブ** フレームだけです。
+`activity_log` から再生されたフレーム (ストリームのキャッチアップと `/sync` エンドポイント) は、`changes` と
+`"data": null` を持ちます。フロントエンドは、そうしたフレームについては再取得にフォールバックします (`apply.ts`)。
+</Callout>
+
+## フレームの順序
+
+SSE と WebSocket では、`frames()` が次の処理を行います。
+
+1. キャッチアップ中に何も失わないよう、**最初に** `ws:<workspace_id>` と `user:<user_id>` を購読します。
+2. キャッチアップのページを読みます。ページが reset を示していれば `reset` を送ります。
+3. 取りこぼした各イベントを送ります (`data: null`)。
+4. 最後の `sync_id` を付けて `ready` を送ります。クライアントはここで「Live」と表示し、その id を保存します。
+5. Redis からのライブフレームを送ります。`sync_id` が送信済みの最後の値以下の `sync` フレームは捨てます
+   (キャッチアップに含まれていたためです)。`notification` フレームは常に通します。
+6. フレームのない状態が **15 s** 続いたら ping を送ります (SSE では `: ping`、WebSocket では `{"type": "ping"}`)。
+
+```mermaid
+sequenceDiagram
+  participant C as ブラウザ
+  participant W as work-svc
+  participant R as Redis
+  participant P as Postgres
+  C->>W: GET /api/v1/stream?ws=W1&since=4200 (Bearer)
+  W->>P: Cedar workspace.read (短いセッション)
+  W->>R: SUBSCRIBE ws:W1 と user:U1
+  W->>P: 4200 より後の activity_log 行 (最大 1001)
+  alt 1000 行を超える
+    W-->>C: reset (sync_id = 最新)
+  else
+    W-->>C: sync フレーム、data は null
+  end
+  W-->>C: ready (sync_id = 4205)
+  R-->>W: ライブの sync 4206
+  W-->>C: data 付きの sync 4206
+  Note over C,W: 15 s 通信なしで ping
+  C--xW: 接続が切れる
+  Note over C: 最後の sync_id 4206 を保存
+  C->>W: GET /api/v1/stream?ws=W1&since=4206
+  W-->>C: 取りこぼしたフレーム、次に ready、次にライブ
+```
+
+### フレームの例
+
+<Tabs items={['sync (ライブ)', 'sync (キャッチアップ)', 'notification', 'ready', 'reset', 'ping (WS)']}>
+<Tab value="sync (ライブ)">
+
+```json
+{
+  "type": "sync",
+  "sync_id": 4207,
+  "entity": "comment",
+  "id": "0193f6…",
+  "action": "created",
+  "changes": {},
+  "data": {
+    "id": "0193f6…",
+    "issue_id": "0193d4…",
+    "parent_id": null,
+    "author_id": "0193a1…",
+    "body": "Root cause: the callback URL drops the next= param.",
+    "created_at": "2026-12-16T14:30:02.498000Z"
+  }
+}
+```
+
+</Tab>
+<Tab value="sync (キャッチアップ)">
+
+```json
+{
+  "type": "sync",
+  "sync_id": 4207,
+  "entity": "comment",
+  "id": "0193f6…",
+  "action": "created",
+  "changes": {},
+  "data": null
+}
+```
+
+</Tab>
+<Tab value="notification">
+
+```json
+{
+  "type": "notification",
+  "data": {
+    "id": "0193ac…",
+    "workspace_id": "0193b2…",
+    "type": "assigned",
+    "actor_user_id": "0193a9…",
+    "issue_id": "0193d4…",
+    "project_id": "0193c3…",
+    "title": "ENG-12 assigned to you",
+    "body": null,
+    "read_at": null,
+    "created_at": "2026-12-16T14:31:10.120000Z"
+  }
+}
+```
+
+</Tab>
+<Tab value="ready">
+
+```json
+{"type": "ready", "sync_id": 4205}
+```
+
+</Tab>
+<Tab value="reset">
+
+```json
+{"type": "reset", "sync_id": 6342}
+```
+
+</Tab>
+<Tab value="ping (WS)">
+
+```json
+{"type": "ping"}
+```
+
+</Tab>
+</Tabs>
+
+`reset` を受け取ると、フロントエンドはそのワークスペースのクエリをすべて無効化し (再取得させるため)、新しい
+`sync_id` から続けます。
+`reset` の後には、必ず同じ id の `ready` が続きます。
+
+### 知っておくこと
+
+<Callout type="warn" title="フレームはイベントごとにフィルターされません">
+`workspace.read` を通過したストリームは、`ws:<workspace_id>` のすべてのフレームを `data` 付きで受け取ります。これには
+`ArtifactOut` を持つ `artifact` フレームも含まれ、ゲストも例外ではありません。`specs/auth.md` (R13) には、ゲストはアーティファクトを決して見ないと書かれています。
+</Callout>
+
+<Callout type="warn" title="コミットの順序が入れ替わるとライブフレームが消えることがあります">
+sync_id は commit より前の flush の時点で割り当てられます。二つの書き込みが逆の順番でコミットされることがあり、その場合は id 11 が
+id 10 より先に publish されます。するとストリームは 10 を捨て (送信済みの最後の id より大きくないため)、`since=11` での再接続でも
+10 は飛ばされます。クライアントがそれを再び見るのは、再取得か reset の後だけです。
+</Callout>
+
+- 通知フレームは、ワークスペースではなく **ユーザー** に従います。ワークスペース A のストリームにも、ほかのワークスペースでのそのユーザーの
+  通知が流れます。各通知には `workspace_id` が付いています。
+- フロントエンドはワークスペースごとに接続を一つ保ちます (デフォルトは SSE で、「設定」で選べば WebSocket)。1 s から最大 30 s までの
+  バックオフで再接続し、最後の `sync_id` を `localStorage` に保存します。
+
+## エージェントのランストリーム
+
+エージェントのランには、再開できる専用のストリームがあります。oce-svc がそれを生成し、work-svc が自身のチェックの後に中継します。
+`NON_AGENTIC=TRUE` のときは無効です。
+
+| ストリーム | エンドポイント | ステータス |
+|---|---|---|
+| ランのイベント (中継) | `GET /api/v1/agentic/runs/{run_id}/stream?since=<seq>` | <Status value="built" /> |
+| ランのイベント (ソース、サービス専用) | oce-svc `GET /v1/runs/{run_id}/events?since=<seq>` | <Status value="built" /> |
+| チャットサイドバー | `POST /api/v1/agentic/chat` → SSE `started`、`delta`、`approval`、`done`、`error`。chat のランは OpenClaw Enterprise（R88）で動く。失敗（例：OpenAI のクレジットがない）は `error` で終わる | <Status value="built" /> |
+
+<Steps>
+<Step>
+
+### work-svc のチェック
+
+`agentic_enabled` (`NON_AGENTIC=TRUE` なら 403)、ワークスペースでの Cedar `agent.use`、ランが呼び出し元のワークスペースにあること
+(なければ 404)、そしてランが Issue に紐づく場合は `issue.read` を確認します。
+
+</Step>
+<Step>
+
+### work-svc の中継
+
+oce-svc のストリームを開きます。`Last-Event-ID` には、クライアントの `Last-Event-ID` ヘッダー、なければ `since`、それもなければ
+`0` を設定します。`x-service-token` が設定されていればそれを送り、バイト列を変更せずにそのまま通します。
+
+</Step>
+<Step>
+
+### oce-svc のストリーム
+
+最初に `retry: 2000` を送ります。次に、指定された `seq` より後の各イベントを `id: <seq>`、`event: <type>`、`data: <json>` として送り、
+その後はライブで送ります。15 s ごとに `: ping` コメントを送ります。ストリームは `run.finished` の後で終わります。
+
+</Step>
+<Step>
+
+### エラーと再開
+
+oce-svc が 200 以外を返すと、中継は `"oce-svc answered <code>"` を持つ `event: error` を送ります。oce-svc に到達できない場合は、
+`"oce-svc unreachable; reconnect to resume"` を持つ `event: error` です。最後に見た `id:` で再接続してください。
+oce-svc は Redis から再生します (Redis の期限が切れた後は Postgres から再生しますが、ライブ専用の `delta` イベントは含まれません)。
+
+</Step>
+</Steps>
+
+ランのステータス: `queued → running ⇄ waiting (approval) ⇄ paused → succeeded | failed | canceled`。イベントの種類
+(`run.started`、`delta`、`tool.call`、`approval.needed`、`run.finished`、…) については [エージェントのラン](/ja/docs/agents/runs) を参照してください。
+
+| | ワークスペースのストリーム | ランのストリーム |
+|---|---|---|
+| カーソル | `sync_id` (activity_log の id) | `seq` (ランごと) |
+| 再開の方法 | `since` クエリ | `Last-Event-ID` ヘッダーまたは `since` クエリ |
+| `id:` 行 | なし | あり |
+| 再生の上限 | 1000 イベント。超えると `reset` | ラン全体 |
+| Ping | 15 s | 15 s |
+
+<Cards>
+  <Card title="三つの入口" href="/ja/docs/api" description="REST、JSON-RPC、リアルタイムを並べて比較。" />
+  <Card title="work-svc JSON-RPC" href="/ja/docs/api/rpc-work" description="sync.events: 同じ activity_log を context-svc 向けに提供。" />
+  <Card title="エージェントのラン" href="/ja/docs/agents/runs" description="ランのライフサイクルとイベントの種類。" />
+  <Card title="ライブ制御" href="/ja/docs/agents/live-control" description="停止、一時停止、メッセージ、承認。" />
+  <Card title="Redis" href="/ja/docs/data/redis" description="work-svc が Redis に置くチャンネルとキー。" />
+</Cards>

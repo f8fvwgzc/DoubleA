@@ -1,0 +1,205 @@
+---
+title: ツールと /mcp ブリッジ
+description: エージェントが DoubleA のデータに届く方法。/mcp で渡す 1 つのツール一覧、oce-svc での一次フィルター、そして呼び出しごとに work-svc で下される Cedar の本当の判断を説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/features/tools.py" />
+  <Src path="services/oce-svc/app/features/context_tools.py" />
+  <Src path="services/oce-svc/app/features/mcp.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/runners/codex.py" />
+  <Src path="services/oce-svc/app/runners/repo.py" />
+  <Src path="services/oce-svc/app/utils/clients.py" />
+  <Src path="services/work-svc/app/features/agent_rpc.py" />
+  <Src path="services/work-svc/app/utils/run_tokens.py" />
+  <Src path="services/work-svc/app/utils/github.py" />
+  <Src path="services/work-svc/policies/agent.cedar" />
+  <Src path="services/context-svc/app/features/agent.py" />
+</Sources>
+
+エージェントがデータベースに触れることはありません。呼べるのは**ツール**だけで、ツールはすべて oce-svc のツールブリッジを通って
+work-svc または context-svc に届きます（R33）。ランに**見える**ツールを決めるのは oce-svc です。エージェントがその操作を
+**してよいか**は、呼び出しのたびに work-svc の Cedar が判断します。フィルターと `/mcp` はユニットテストでカバーしていますが、
+実際のモデルに対する呼び出しはまだ一度も実行していません。
+
+## 1 つの一覧、今は 1 つの転送方式
+
+一覧は `features/tools.py` にあります。モデルへの渡し方はランナーによって異なります。
+
+| ランナー | ツールの渡し方 | 呼び出しを実行するのは |
+|---|---|---|
+| `codex` | oce-svc `POST /mcp` の MCP サーバー `doublea` | oce-svc：Codex がサンドボックス内から `/mcp` を呼ぶ |
+| `oce` | OCC へのチャットのリクエストごとにクライアントの function ツールとして送る（`ToolSpec.chat()`、R88）。`web_search` は `doublea_web_search` という名前で送る | oce-svc：`finish_reason: tool_calls` で各呼び出しを実行し、結果を次のリクエストで送る |
+
+`runners/oce.py` は各呼び出しを `run_tool` で実行します。承認ゲートとツールブリッジを通る 1 回のツール呼び出しと、その `tool.call` と
+`tool.result` のイベントです。OCE のどのエージェントでも OpenClaw 自身のツールはオフなので、動くのは DoubleA のツールだけです。
+
+Codex では、oce-svc がラン専用の `CODEX_HOME` に `config.toml` を書き込みます。
+
+```toml
+[mcp_servers.doublea]
+url = "http://host.docker.internal:8102/mcp"
+bearer_token_env_var = "DOUBLEA_MCP_KEY"
+```
+
+`DOUBLEA_MCP_KEY` はランごとにランダムに作る**ブリッジキー**です。Redis が `oce:mcp:<key>` をラン ID に対応付け、
+ハーネスの `timeout_s` + 3600 秒 + 600 秒保持します（1 時間は人を待つ最長の時間です）。状態が変わるたびに更新されます。
+キーはランの終了時に削除されます。work-svc のラントークンは oce-svc の中に留まり、
+サンドボックス、プロンプト、イベントに入ることはありません。
+
+## ツール一覧 [#the-tools]
+
+| ツール | パラメーター（`*` = 必須） | 一次フィルター | 呼び出し先 | 呼び出しごとの Cedar |
+|---|---|---|---|---|
+| `issues_get` | `issue_id*` | `tools_allow` に `context_read` | work-svc `issues.get` | Issue に対する `issue.read` |
+| `issues_list` | `query`、`project_id`、`status`、`limit` | `context_read` | work-svc `issues.list`（最大 50 行） | `issue.read`、まとめて 1 回のチェック |
+| `context_issue` | `issue_id*` | `context_read` | エージェントの ID を付けて context-svc `context.issue` | context-svc が work-svc にワークスペースに対する `tool.context_read` を問い合わせる |
+| `knowledge_search`（R90） | `query*`、`kinds`、`limit`（1 から 10） | `context_read` | context-svc `context.search`：ワークスペースのナレッジに対する RAG | 同じ：ワークスペースに対する `tool.context_read` |
+| `graph_neighbors`（R90） | `label*`、`id*`、`limit`（1 から 50） | `context_read` | context-svc `context.neighbors`：グラフの 1 つのノードにつながるもの | 同じ |
+| `issues_comment` | `issue_id*`、`body*` | アクション `comment.create` | work-svc `issues.add_agent_comment` | `comment.create` |
+| `artifacts_save` | `issue_id*`、`title*`、`body*`、`kind` | アクション `artifact.create` | work-svc `artifacts.create` | `artifact.create` |
+| `tasks_propose` | `tasks*`（title、description、estimate） | アクション `task.write` | なし：最大 12 件のタスクをランの結果に入れる | なし：あとで人が `task.write` で承認する |
+| `agents_propose` | `key*`、`name*`、`role*`、description、goals、do、dont、output_format、skills、harness、team_ids | エージェントが「May design new agents」（`can_propose_agents`、ワークスペース管理者が設定）と `context_read` を持つ | oce-svc `oce.agent_proposals` | なし：人が work-svc で承認する |
+
+`artifacts_save` の `kind` は report、patch、code、log、file のいずれかです。work-svc は本文をチーム公開で MinIO に保存し、
+2 MiB で切り詰めます。
+
+エージェントの提案を書くのはモデルなので、`agents_propose` はその中身を何も信用しません。残すのは、決まった形のプロファイル項目
+（`role` と `output_format` はテキスト、`goals`、`do`、`dont` はテキストのリスト、`examples` はオブジェクトのリスト）、最大 10 個の
+スキル、そして `chat-safe`、`plan-safe`、`code-sandboxed` のいずれかのハーネスだけです（それ以外は `chat-safe` になります）。
+存在しないスキルは、存在するスキルの一覧を付けて拒否します。たとえば `unknown skill 'x': use only these: code-review, research`
+です。モデルはこれを見て呼び出しをやり直せます。モデルが送ったそれ以外のもの（`can_propose_agents`、`model`、`effort`）は
+捨てます。チェックに失敗したときは何も保存しません。同じチェックは提案を読むたびにもう一度行うので、古い行やおかしな行も、
+一覧表示、却下、承認ができます。
+
+### ナレッジツール [#knowledge-tools]
+
+OpenClaw Enterprise には独自のナレッジサービスがなく、その Pod は DoubleA のサービスに到達できません。そのため、グラフと RAG は
+context-svc に残り、エージェントは `knowledge_search` と `graph_neighbors` でそこに到達します（R90）。ワークスペースとエージェントの ID は
+ランから取ります。モデルからは取りません。クエリは 1,000 文字で切ります。結果は 12,000 文字で切り、切ったことを示します（`cut`）。
+2,000 文字を超えるフィールドは「… (cut)」で終わります。context-svc が応答しないとき、ツールは、それなしで続けるようモデルに伝える
+エラーテキストを返します。
+
+Cedar がチェックするのはワークスペースで、チームごとではありません。あるチームのエージェントが、同じワークスペースの別のチームの
+テキストを見つけることがあります。これは既知の制限で、`context_issue` と同じです。
+
+### ツールの上限 [#the-tool-limit]
+
+ツール呼び出しは、すべてハーネスの `max_tool_calls` に数えられます。未知のツールへの呼び出しも、`oce` のランで人が拒否した
+呼び出し（「Ask before actions」）も数えます。上限を超えた呼び出しには
+`tool call limit reached (N): answer now with what you have, do not call more tools` が返ります。`oce` のランでは、モデルはそのあと
+1 回だけ回答できます。もう一度ツールを呼ぶと、ランは `tool call limit reached (N)` で失敗します。つまり、モデルが上限を
+知らされる前に、ランが上限で失敗することはありません。上限を使い切ったあとは、呼び出しの承認を人に求めることもありません。
+その呼び出しは実行されないためです。
+
+## 一次フィルター：ランに見えるもの
+
+work-svc はランごとに `rules` を送ります。`tools_allow`、`tools_deny`、`actions` です。ツール名には `tool.`
+プレフィックスが付きません。`fs_read`、`web_search`、`web_fetch`、`context_read`、`fs_write`、`fs_move`、`fs_delete`、`apply_patch`、
+`exec`、`shell`、`spawn` です。`available()` は、ゲートがこれらのルールに含まれるツールだけを残します。その結果が
+`tools/list` の応答と、プロンプトレイヤー 5 の「Tools you have」の行になります。
+
+呼び出しが例外を投げることはありません。未知のツールやフィルターで外されたツール、ハーネスの `max_tool_calls` を超えた呼び出し、
+不正な JSON、引数の不足、work-svc のエラーは、すべて `error` 結果としてモデルに返ります。
+
+## 本当の判断：呼び出しごとの Cedar
+
+work-svc のエージェント用メソッドは、エージェント ID ではなく `run_token` を受け取ります。そのため oce-svc が別のエージェントに
+なりすますことはできません。
+
+<Steps>
+<Step>
+### トークンを検証する
+
+`typ = agent_run` を持ち、期限切れでない有効な JWT である必要があります。そうでなければ `-32003` "invalid or expired run token"
+になります。`NON_AGENTIC=TRUE` のときは常に `-32003` です。
+</Step>
+<Step>
+### エージェントとスコープをチェックする
+
+エージェントがトークンのワークスペースの有効なメンバーのままである必要があります（そうでなければ `-32003`）。Issue はその
+ワークスペースにある必要があります（そうでなければ `-32004`）。
+</Step>
+<Step>
+### Cedar に問い合わせる
+
+Cedar は、**エージェントを principal として**、リソースに対するアクションをチェックします。拒否されると `-32003` "Cedar denied
+'issue.read'"（または要求されたアクション）になります。ベースプロンプトは、拒否された呼び出しを再試行しないようモデルに指示しています。
+</Step>
+</Steps>
+
+## 1 回のツール呼び出し
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant M as サンドボックス内の Codex
+  participant O as oce-svc /mcp
+  participant R as Redis
+  participant W as work-svc /rpc
+  participant C as Cedar
+  M->>O: ブリッジキー付きで tools/call issues_get
+  O->>R: ブリッジキーを引き、ラン ID を取得
+  O->>O: ランのコンテキスト、一次フィルター、呼び出し回数
+  O->>W: run_token と issue_id 付きで issues.get
+  W->>W: トークン検証、有効なメンバー、同じワークスペース
+  W->>C: このエージェントはこの Issue を issue.read できるか
+  C-->>W: 許可
+  W-->>O: Issue のフィールド
+  O-->>M: JSON を含むテキスト、isError false
+```
+
+Codex ランナーは、呼び出しごとに `tool.call` と `tool.result` のイベントを発行します。
+
+## `/mcp` エンドポイント
+
+- `POST /mcp` は JSON で応答する MCP streamable HTTP を話します。`NON_AGENTIC=TRUE` のときは 403 で拒否し、有効な
+  ブリッジキーがなければ 401 "unknown or expired run key" で拒否します。不正な JSON は 400（`-32700`）です。バッチも使えます。
+  通知には 202 を返します。
+- メソッドは `initialize`（クライアントの `protocolVersion` をそのまま返す。デフォルトは `2025-06-18`）、`ping`、`tools/list`、
+  `tools/call` です。それ以外は `-32601` です。
+- `tools/call` は、テキストアイテム 1 つ（JSON の結果）を持つ `content` と `isError` を返します。
+- 別の oce-svc インスタンスがランを実行している場合、`/mcp` は Postgres と Redis のトークンからコンテキストを再構築し、
+  呼び出し回数を `oce:run:<id>:mcp_calls` で数えます。ランがもう `running` でも `waiting` でもない場合は `-32003`
+  "this run is no longer active" を返します。
+- `GET /mcp` は 405（サーバーストリームなし）です。`DELETE /mcp` は 204 です。
+
+## shell、exec、spawn
+
+コマンドを実行するブリッジツールはありません。コマンドが存在するのは Codex の code ランの中、そのラン専用のコンテナー内だけです。
+
+- **Cedar：** `tool.exec`、`tool.shell`、`tool.spawn` はグループ `tools.run` を構成します。`agent.cedar` はこのグループと
+  `tools.write` グループを、エージェントがメンバーであるプロジェクトでのみ許可します。読み取りツール（`tools.read`）は
+  ワークスペース内のどこでも使えます。
+- **work-svc：** code ランでは `tools_allow` に `exec` と `fs_write` が必要で、なければランの開始前に 403 になります。
+- **Codex：** ターンのサンドボックスポリシーは、書き込み可能なルート `/work/repo` を持つ `workspaceWrite`（または `readOnly`）です。
+  ハーネスの承認設定 `every-write` は、Codex の承認ポリシー `untrusted` に対応します。コマンドとファイル変更に対する Codex の
+  承認リクエストは、人の判断を待ちます（[ライブ操作](/ja/docs/agents/live-control#approvals)）。Codex からのそれ以外のサーバー
+  リクエストには `-32601` を返します。
+
+<Callout type="warn" title="network: off はネットワーク遮断ではない">
+ハーネスの `network` フィールドが設定するのは Codex の `sandboxPolicy.networkAccess` だけです。コンテナーは通常の
+Docker ネットワーク（`--network` フラグなし）で起動します。`/mcp` と OpenAI に届くために、それが必要だからです。
+</Callout>
+
+## GitHub への書き込み
+
+リポジトリに対する code ランは、work-svc に `secrets.run_credentials(run_token, repository_id)` を要求します。work-svc は
+トークン、リポジトリがワークスペース内にあること、ランにプロジェクトがあり、リポジトリが別のチームに紐付いていないこと、
+そのプロジェクトに対する Cedar `tool.fs_write` をチェックします。そのうえで、そのリポジトリ 1 つだけを対象とする GitHub App
+インストールトークンを発行します。権限は `contents: write`、`pull_requests: write`、`metadata: read` です。
+
+oce-svc はこのトークンをホスト上でのみ使います。`--depth 50` でクローンし、コミットし、`agent/<key>/<issue>` をプッシュして
+プルリクエストを作成します。git には `GIT_CONFIG_*` 環境変数でトークンを渡し、argv やディスクには決して置きません。トークンは
+マスキングによってあらゆる場所で伏せられます。ブランチが `agent/` で始まり、デフォルトブランチでも `main` でも `master` でも
+ない場合を除き、プッシュは拒否されます。リポジトリがない場合、ランは空のローカルリポジトリを使い、パッチを納品します。
+この経路は、実際の GitHub App に対してはまだ一度も実行していません。
+
+<Cards>
+  <Card title="ラン" href="/ja/docs/agents/runs" description="ルールとラントークンがどこから来るか。" />
+  <Card title="プロンプトとモデル" href="/ja/docs/agents/prompts" description="レイヤー 5 が、使えるツールをモデルに伝えます。" />
+  <Card title="エージェントの Cedar" href="/ja/docs/auth/agents" description="エージェントのポリシーと tools.* グループ。" />
+  <Card title="work-svc JSON-RPC" href="/ja/docs/api/rpc-work" description="issues.get、artifacts.create、secrets.run_credentials。" />
+</Cards>

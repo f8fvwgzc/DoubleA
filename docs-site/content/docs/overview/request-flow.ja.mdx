@@ -1,0 +1,196 @@
+---
+title: 1 つのリクエストを順に追う
+description: 書き込みがブラウザから Postgres へ届き、開いているすべてのタブへ戻るまでの流れと、サービス同士の呼び出し方。
+status: mixed
+---
+
+<Sources>
+  <Src path="frontend/vite.config.ts" />
+  <Src path="services/work-svc/app/middleware/token.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/app/features/issues.py" />
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/features/realtime.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="libs/common/doublea_common/jsonrpc.py" />
+</Sources>
+
+このページでは、実際の書き込みを 1 つ追います。ユーザーが Issue を `Done` に移す操作です。各ホップで何が起きるかを順に説明し、
+その変更が他の開いているタブにどう届くかを示します。後半では、サービス同士が JSON-RPC でどう呼び合うかを説明します。
+
+## 書き込みの全体の流れ
+
+例として使うのは、ボディ `{"status": "Done"}` を持つ `PATCH /api/v1/issues/{issue_id}` です（<Src path="services/work-svc/app/features/issues.py" /> の
+ルート `update_issue`）。
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as ブラウザ
+  participant P as Vite proxy
+  participant M as Token middleware
+  participant R as Route update_issue
+  participant C as Cedar
+  participant DB as Postgres
+  participant RD as Redis
+  participant T as 他のタブ
+  B->>P: PATCH /api/v1/issues/ID + Bearer JWT
+  P->>M: work-svc :8100 へ転送
+  M->>RD: EXISTS revoked:jti
+  M->>DB: ユーザーが有効か、ロールがまだ付与されているか
+  M->>R: request state に principal
+  R->>C: この Issue に対する issue.update
+  C-->>R: allow
+  R->>DB: UPDATE issue + INSERT activity_log, 1 回の COMMIT
+  R->>RD: PUBLISH ws:workspace_id (sync frame)
+  RD-->>T: SSE または WebSocket でフレーム
+  R-->>B: 200 + Issue 全体
+```
+
+<Steps>
+<Step>
+
+### プロキシまたはイングレス
+
+開発環境では、Vite サーバーがすべての `/api` パスを `API_URL`（デフォルトは `http://127.0.0.1:8100`）に転送します。WebSocket も
+対象です（`ws: true`）。work-svc には CORS ミドルウェアがないため、ブラウザは必ずこのプロキシを経由する必要があります。
+将来は F5 イングレスが同じ役割を担い、ローカルでは nginx がその代わりを務めます。<Status value="in-progress">ローカルイングレス</Status>
+
+</Step>
+<Step>
+
+### トークンミドルウェア
+
+`TokenMiddleware` はどのルートよりも先に実行されます。WebSocket、`OPTIONS` リクエスト、短い `PUBLIC` リスト
+（ヘルスチェック、ログイン、`/api/v1/config`、`/rpc` など）はスキップします。それ以外では、`authenticate()` が次の順にチェックします。
+
+1. トークンが存在する。
+2. 種類が `access` の HS256 JWT としてデコードでき、issuer が正しい。
+3. Redis に `revoked:<jti>` キーがない（ログアウトとロール切り替えでこのキーが設定されます）。
+4. ユーザーが存在し、有効である。
+5. トークン内のロールがまだ付与されている（プラットフォーム管理者フラグ、または現在の `workspace_members.role`）。
+
+どれかに失敗すると `401 {"detail": …}` を返し、ルートは実行されません。成功すると、リクエストに `Principal` が格納されます。
+1 リクエストあたり、Redis の `EXISTS` が 1 回、Postgres の読み取りが 1〜2 回です。
+
+</Step>
+<Step>
+
+### Cedar が判定する
+
+ルートは Issue とそのチームを読み込み、`authz.check(db, p, "issue.update", authz.issue(i, t))` を呼び出します。
+Python はエンティティ（Principal、Action、Resource、Context）を組み立てて `cedarpy` を 1 回呼ぶだけです。拒否されると
+`403 "Cedar denied 'issue.update'"` を返します。Context には `agentic`（`NON_AGENTIC` の逆）と、
+アクティブなワークスペースが入ります。詳細は [Cedar](/ja/docs/auth/cedar) を参照してください。
+
+</Step>
+<Step>
+
+### Postgres への書き込みと `events.commit`
+
+ルートは行を変更してから `events.commit(...)` を呼び出します。<Src path="services/work-svc/app/events.py" /> では次の処理を行います。
+
+1. `activity_log` 行を追加して `flush` する。その id が **sync_id** になる。
+2. `COMMIT` する。Issue の変更とその activity 行は **1 つのトランザクション** で確定する。
+3. `{"type":"sync","sync_id",…,"data"}` を `PUBLISH ws:<workspace_id>` する。
+4. 同じイベントを context-svc のキューに渡す（`context_sync.push`）。
+5. キューに入った通知ごとに `PUBLISH user:<user_id>` する。
+
+publish に失敗した場合はログに記録し、エラーは握りつぶします。リアルタイム配信はベストエフォートで、永続的な記録は `activity_log` です。
+
+</Step>
+<Step>
+
+### すべてのクライアントへのファンアウト
+
+開いているタブはそれぞれ 1 本のストリームを持ちます。`GET /api/v1/stream?ws=…&since=…`（SSE、Bearer ヘッダー）または `/api/v1/ws`
+（WebSocket、最初のフレームでトークンを送る）です。ストリームは `ws:<workspace_id>` と `user:<user_id>` を購読し、
+`activity_log` から取りこぼした行を送り、次に `{"type":"ready"}` を送り、その後ライブフレームを送ります。
+ライブの `sync` フレームのうち、`sync_id` が最後に送ったもの以下のものは破棄されます。通信のないストリームには
+15 秒ごとに ping が送られます。取りこぼした行が 1000 を超えると `{"type":"reset"}` を送ります。この場合はリプレイせずにリロードします。
+詳細は [リアルタイム](/ja/docs/api/realtime) を参照してください。
+
+</Step>
+<Step>
+
+### レスポンス
+
+ルートは更新後の Issue 全体を `200` で返します。変更を行ったタブはそれを 2 回受け取ります。レスポンスとして 1 回、
+`sync` フレームとして 1 回です。
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="すべての書き込みが events.commit を通るわけではない">
+`specs/api.md` には、すべての書き込みで `activity_log` 行を 1 つ追加すると書かれています。現在、一部の書き込みは `db.commit()` を直接呼んでおり、
+activity 行もリアルタイムフレームも生成しません。対象は、添付ファイルのアップロード（`files.py`）、ビュー（`views.py`）、受信トレイの
+通知とお気に入り（`inbox.py`）、管理者によるユーザーの書き込み（`admin.py`）です。
+</Callout>
+
+<Callout type="info" title="アウトボックスはまだない">
+R50 はリレー付きのトランザクショナルアウトボックスを求めています。これは <Status value="planned" /> です。現在は Redis への publish が
+コミットの後に行われるため、Redis が停止するとライブフレームが失われます。クライアントは `since=` によるキャッチアップで回復し、
+context-svc は `sync.events` で回復します。[アウトボックス](/ja/docs/data/outbox) を参照してください。
+</Callout>
+
+## サービス間通信: JSON-RPC
+
+すべての Python サービスは `POST /rpc`（JSON-RPC 2.0、名前付きパラメータのみ）と `GET /rpc/methods` を提供します。共有の
+サーバーとクライアントは <Src path="libs/common/doublea_common/jsonrpc.py" /> にあります。
+
+- `/rpc` は work-svc の `PUBLIC` リストに含まれています。ユーザートークンは不要です。
+- イングレスは `/rpc` を **決して** ルーティングしません。これが 1 つ目の防御線です。
+- 2 つ目の防御線は `SERVICE_RPC_TOKEN` です。設定されている場合、すべての呼び出しは同じ値を持つヘッダー
+  `x-service-token` を付ける必要があります（`hmac.compare_digest` で比較）。ヘッダーが誤っているか欠けていると、
+  HTTP 200 で JSON-RPC エラー `-32003 "service token required"` を返します。空の場合、このチェックは無効です。
+- `JsonRpcClient` は、この変数が設定されていれば自動でヘッダーを付けます。
+
+### context-svc への同期
+
+```mermaid
+sequenceDiagram
+  participant W as work-svc
+  participant Q as プロセス内キュー
+  participant C as context-svc
+  W->>Q: COMMIT 後に push(envelope)
+  Q->>C: graph.ingest(events) 最大 200 件または 200 ms のバッチ
+  C-->>Q: ok
+  Note over Q,C: 3 回試行 (0.5 s, 1 s, 2 s)、その後バッチは破棄
+  loop 30 秒ごとと起動時
+    C->>W: sync.events(since=watermark)
+    W-->>C: activity_log から取りこぼしたイベント
+  end
+```
+
+push がユーザーのリクエストをブロックしたり失敗させたりすることはありません。context-svc が停止していても、context-svc 自身の
+キャッチアップループが後で差分を取得します。詳細は [ナレッジ同期](/ja/docs/knowledge/sync) を参照してください。
+
+### エージェントのツール呼び出し
+
+エージェントがオンのとき、work-svc は oce-svc でランを開始し（`runs.start`）、**ラントークン** を渡します。これは種類が
+`agent_run` の JWT で、有効期間は 30 分（コードランでは 60 分）です。このトークンがサンドボックスに入ることはありません。
+
+```mermaid
+sequenceDiagram
+  participant X as Codex サンドボックス
+  participant O as oce-svc
+  participant W as work-svc
+  participant C as Cedar
+  X->>O: POST /mcp tools/call issues_get (per-run key)
+  O->>W: issues.get(run_token, issue_id), 設定時は x-service-token
+  W->>W: ラントークンを検証、エージェントがまだメンバーか確認
+  W->>C: issue.read, principal はエージェント
+  C-->>W: allow
+  W-->>O: Issue のフィールド
+  O-->>X: ツールの結果
+```
+
+チャットとプランのランは OpenClaw Enterprise（R88）に送られます。oce-svc はチャットのリクエストごとにこれらのツールをクライアントの
+function ツールとして送り、すべての呼び出しを自分で実行します。すべての呼び出しは work-svc で Cedar がチェックします。oce-svc は事前にリストを絞り込むだけです。詳細は [エージェントラン](/ja/docs/agents/runs) を参照してください。
+
+<Cards>
+  <Card title="トークンミドルウェアとログイン" href="/ja/docs/auth/login" description="トークン、ロール、ロールピッカー。" />
+  <Card title="Cedar" href="/ja/docs/auth/cedar" description="ポリシー、PARC エンティティ、ガード。" />
+  <Card title="リアルタイムフレーム" href="/ja/docs/api/realtime" description="SSE と WebSocket のフレーム、キャッチアップ、リセット。" />
+  <Card title="work-svc JSON-RPC" href="/ja/docs/api/rpc-work" description="他のサービスが呼び出すすべてのメソッド。" />
+</Cards>

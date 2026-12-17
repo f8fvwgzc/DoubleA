@@ -1,0 +1,159 @@
+---
+title: AKS へのデプロイ
+description: 計画中の Kubernetes と Azure へのデプロイと、現在 k8s/ にすでにあるもの。
+status: planned
+---
+
+<Sources>
+  <Src path="specs/deploy.md" />
+  <Src path="k8s/" />
+  <Src path="k8s/flags.yaml" />
+  <Src path="k8s/apps/services.yaml" />
+  <Src path="frontend/Dockerfile" />
+  <Src path="frontend/nginx.conf" />
+  <Src path="aidlc-docs/inception/requirements.md" />
+  <Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />
+</Sources>
+
+このページは「DoubleA はクラウドでどう動くのか」に答えます。要点は、**まだ動いていない** ということです。デプロイは
+AI-DLC の Operations フェーズで、保留中です。開発はローカルで行います（[ローカルで動かす](/ja/docs/config) を参照）。このページでは、
+仕様で計画されていること（R19〜R21、R41、R66）、`k8s/` にすでにあるもの、まだ決まっていないことを挙げます。
+
+<Callout type="info" title="ここにあるものはすべて計画中">
+このページの内容は、現在どれも動いていません。`k8s/` のファイルは保留中のフェーズ 1 のマニフェストです。参考として残してあり、
+デプロイフェーズが始まったときに新しいレイアウトへ分割されます。
+</Callout>
+
+## 計画中のレイアウト
+
+<Src path="specs/deploy.md" /> より:
+
+| フォルダ | 内容 | 現状 |
+|---|---|---|
+| `services/<svc>/manifests/` | 各サービスが自分の Deployment、Service、HPA を持つ（R19） | 未作成 |
+| `frontend/manifests/` | フロントエンドについても同様 | 未作成 |
+| `k8s/local/` | Docker Desktop: ConfigMap（`doublea-flags`）、nginx イングレス、インフラの Pod（R20） | 未作成 |
+| `k8s/azure/` | AKS: ConfigMap、F5 イングレス（BIG-IP / NGINX Plus）、シークレットの参照（R20） | 未作成 |
+| `infra/local/` | 開発用の Docker Compose | あり: `compose.yaml`、イングレス、サンドボックスイメージ |
+| `infra/azure/` | Terraform: VNet + サブネット、AKS、Postgres Flexible Server（+ pgvector）、Redis、ストレージ（MinIO → Blob）、WAF（Front Door / App Gateway）+ ルールの除外（R21） | 未作成 |
+
+## トラフィックの流れ（予定）
+
+1. ブラウザは **F5 イングレス** に到達します（ローカルでは nginx が代わりを務めます）。
+2. イングレスは **frontend**（静的ファイル）を配信し、`/api` を **work-svc** に送ります。
+3. `/rpc` は決して公開されません。work-svc、context-svc、oce-svc はクラスター内で互いを呼び出します。
+4. `NON_AGENTIC` は ConfigMap `doublea-flags` から取得し、work-svc と oce-svc で共有します。
+5. シークレットは Kubernetes Secret または Key Vault から取得します。たとえば、開発用フォールバックと同じ名前を持つ Secret
+   `doublea-github-app`（または Key Vault CSI ドライバー）や、Key Vault の `SECRETS_KEY` です。
+
+R41 では、ローカルとクラウドで同じホスト名 `doublea.localhost`（アプリ + `/api`）を使います。work-svc の `PUBLIC_URL` の
+デフォルト値はすでにこれを使っています。コンソール用のホストはありません。R88 のステップ 1 で OpenClaw とそのコンソールを削除しました。
+<Status value="built">ローカルイングレス</Status>
+
+```mermaid
+flowchart TB
+  U["ブラウザ"] --> WAF["WAF<br/>Front Door / App Gateway"]
+  WAF --> F5
+  subgraph AKS["AKS cluster · namespace doublea"]
+    F5["<b>F5 ingress</b><br/>BIG-IP / NGINX Plus"]
+    FE["<b>frontend</b><br/>nginx, static"]
+    DOCS["<b>docs site</b><br/>nginx, static"]
+    W["<b>work-svc</b>"]
+    C["<b>context-svc</b>"]
+    O["<b>oce-svc</b>"]
+    CM["ConfigMap<br/>doublea-flags"]
+  end
+  subgraph AZ["Azure マネージドサービス"]
+    PG[("Postgres Flexible Server<br/>+ pgvector")]
+    RD[("Azure Redis")]
+    BL[("Blob storage<br/>MinIO を置き換え")]
+    KV["Key Vault"]
+  end
+  F5 -->|"/"| FE
+  F5 -->|"/api"| W
+  F5 -.->|"docs host, 将来"| DOCS
+  W -->|/rpc| C
+  W -->|/rpc| O
+  W --> PG
+  O --> PG
+  W --> RD
+  W --> BL
+  CM -.-> W
+  CM -.-> O
+  KV -.-> W
+```
+
+この図では、Neo4j、Codex サンドボックス、OpenClaw Enterprise を意図的に省いています。仕様ではまだ配置が決まっていないためです
+（未決事項を参照）。
+
+## 現在 `k8s/` にあるもの
+
+<Files>
+  <Folder name="k8s" defaultOpen>
+    <File name="namespace.yaml" />
+    <File name="flags.yaml" />
+    <Folder name="apps" defaultOpen>
+      <File name="services.yaml" />
+    </Folder>
+    <Folder name="infra" defaultOpen>
+      <File name="postgres.yaml" />
+      <File name="redis.yaml" />
+      <File name="neo4j.yaml" />
+      <File name="minio.yaml" />
+    </Folder>
+  </Folder>
+</Files>
+
+| ファイル | 内容 |
+|---|---|
+| `namespace.yaml` | Namespace `doublea` |
+| `flags.yaml` | `NON_AGENTIC: "true"` を持つ ConfigMap `doublea-flags` |
+| `apps/services.yaml` | work-svc、context-svc、oce-svc の Service + Deployment。イメージは `doublea/<svc>:dev`、ポートは 8000、フラグの ConfigMap から `envFrom` |
+| `infra/postgres.yaml` | Service + StatefulSet、`pgvector/pgvector:pg17` |
+| `infra/redis.yaml` | Service + Deployment、`redis:8-alpine` |
+| `infra/neo4j.yaml` | Service + StatefulSet、`neo4j:2026-community` |
+| `infra/minio.yaml` | Service + StatefulSet、`cgr.dev/chainguard/minio:latest` |
+
+`k8s/` には Ingress も、フロントエンドのマニフェストも、HPA もありません。
+
+<Callout type="warn" title="保留中のマニフェストはコードとずれている">
+- コメントに `make build` と `make deploy` が出てきます。現在の Makefile にはどちらのターゲットもありません。
+- `flags.yaml` には、`make agentic-on` が Pod を再起動すると書かれています。現在は `.env` を編集するだけです。
+- Postgres はここでは `pg17`、Compose では `pg18` です。
+- work-svc の env には、現在の設定では読まれない `ADMIN_EMAIL` / `ADMIN_PASSWORD` が並んでおり、`SECRETS_KEY` や
+  `SERVICE_RPC_TOKEN` といった新しい値がありません。
+- Python サービスにはまだ Dockerfile がないため、`doublea/<svc>:dev` イメージはビルドできません。
+</Callout>
+
+## コンテナイメージ
+
+| イメージ | 現状 | ステータス |
+|---|---|---|
+| frontend | <Src path="frontend/Dockerfile" />: Node 24 でビルドし、ポート 8080 の `nginx-unprivileged` で短い SPA 設定とともに配信 | <Status value="in-progress" /> |
+| work-svc、context-svc、oce-svc | Dockerfile なし | <Status value="planned" /> |
+| ドキュメントサイト | `make docs-build` が `docs-site/out` に静的エクスポートを書き出す。将来は nginx で配信 | <Status value="planned" /> |
+| OpenClaw Enterprise | R88：チャットとプランのランの送り先。ローカルの k3d で動き、oce-svc もつながっている。AKS へのインストールはまだない | <Status value="planned" /> |
+| Codex サンドボックス | `doublea-sandbox`、`make sandbox-image` でビルド。Codex は npm の `@openai/codex` から | <Status value="built">Compose のみ</Status> |
+
+R66 は、本番用フロントエンドの nginx に圧縮、キャッシュ、セキュリティヘッダー、そして WebSocket と SSE の
+プロキシ（R65）を求めています。現在の `frontend/nginx.conf` は `/assets/` をキャッシュし、`index.html` にフォールバックするだけです。
+
+## 未決事項
+
+これらは `specs/deploy.md` で決まっていません。誰かが答えを決めつけないよう、ここに挙げておきます。
+
+1. **Azure 上の Neo4j。** 保留中のマニフェストでは StatefulSet として動かしていますが、Terraform のリストには記載がありません。
+2. **Codex サンドボックス。** oce-svc はランごとに `docker run` で 1 つのコンテナを起動します。クラスターにはデフォルトで Docker ソケットが
+   ないため、設計が必要です。
+3. **WAF の除外ルール。** リッチテキスト（Issue の説明、コメント）や JWT ヘッダーには、ルールの除外が必要になる可能性があります。
+   WAF を構築するときに決めます。
+4. **スケーリング。** HPA はサービスごとに計画されています。目標値とその計測方法は [信頼性](/ja/docs/reliability) を
+   参照してください。
+5. **OpenClaw Enterprise。** どこで動かし、oce-svc がどう接続するかは、R88 のステップ 2 と 3 で決まります。
+
+<Cards>
+  <Card title="機能フラグ" href="/ja/docs/config/flags" description="NON_AGENTIC と ConfigMap doublea-flags。" />
+  <Card title="連携" href="/ja/docs/config/integrations" description="将来 Key Vault に移るシークレット。" />
+  <Card title="サービス" href="/ja/docs/overview/services" description="各コンテナで動かすもの。" />
+  <Card title="信頼性" href="/ja/docs/reliability" description="目標とキャパシティ。" />
+</Cards>

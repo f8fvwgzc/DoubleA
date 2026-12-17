@@ -1,0 +1,181 @@
+---
+title: サービス
+description: DoubleA で動くすべての構成要素の役割、ポート、スタック、ストア、フォルダ、make ターゲット。
+status: mixed
+---
+
+<Sources>
+  <Src path="Makefile" />
+  <Src path="infra/local/compose.yaml" />
+  <Src path="specs/architecture.md" />
+  <Src path="frontend/package.json" />
+  <Src path="services/work-svc/pyproject.toml" />
+  <Src path="services/context-svc/pyproject.toml" />
+  <Src path="services/oce-svc/pyproject.toml" />
+  <Src path="pyproject.toml" />
+</Sources>
+
+このページは「何がどこで動いているのか」に答えます。各サービスについて、役割、ポート、スタック、ストア、
+主要なフォルダ、起動用の make ターゲットを短いカードにまとめています。最後に、インフラを含むすべてのポートの表を載せています。
+
+## 共通事項
+
+- すべての Python サービス: Python 3.15（`requires-python = ">=3.15"`）、FastAPI、REST + OpenAPI、`POST /rpc` での
+  JSON-RPC 2.0。PEP 810 の `lazy import` を使っています。
+- すべてのサービスで 1 つの uv ワークスペースと 1 つの `.venv` を共有します（<Src path="pyproject.toml" />）。Python 本体はリポジトリ内の
+  `.tools/python` にインストールされます。
+- すべてのサービスはリポジトリルートの `.env` を読みます。これは Makefile の `uv run --env-file ../../.env` で渡されます。
+- 共有コード: <Src path="libs/common/doublea_common/" /> に JSON-RPC のサーバーとクライアント、
+  `NON_AGENTIC` の読み取り処理があります。
+
+## frontend
+
+<Status value="built" />
+
+- **役割:** ブラウザで動くアプリです。リスト、ボード、Issue ページ、設定、プラットフォームコンソール。
+- **ポート:** `:5173`（Vite、`strictPort`）。`/api`（と WebSocket）を work-svc にプロキシします。
+- **スタック:** SolidJS、TypeScript 7、Vite、Tailwind 4、shadcn の Solid 移植版（Kobalte）、IndexedDB に永続化する
+  TanStack Query、zustand、zod。API クライアントは work-svc の OpenAPI から生成します（`make openapi`）。
+- **ストア:** ブラウザ内の IndexedDB キャッシュ。
+- **フォルダ:** <Src path="frontend/src/components/ui/" /> は shadcn レイヤーで、編集しません。
+  アプリの UI は <Src path="frontend/src/components/custom/" /> に、API コードは <Src path="frontend/src/api/" /> にあります。
+- **起動:** `make frontend`。
+
+## work-svc
+
+<Status value="built" />
+
+- **役割:** ブラウザが通信する唯一の API です（モジュラーモノリス）。ログイン、トークン、Cedar、すべての作業データ、
+  リアルタイム、「Organization」設定、シークレット、そしてエージェントランの入口を担います。
+- **ポート:** `:8100`。REST は `/api/v1` 配下、SSE は `/api/v1/stream`、WebSocket は `/api/v1/ws`、JSON-RPC は `/rpc`。
+- **スタック:** FastAPI、SQLAlchemy async + asyncpg、Alembic、cedarpy、redis、pyjwt、pwdlib（argon2）、minio、httpx。
+- **ストア:** Postgres スキーマ `work`（24 テーブル）、Redis（失効したトークン id と pub/sub）、MinIO バケット
+  `doublea-attachments`（添付ファイルとアーティファクト）。
+- **フォルダ:** <Src path="services/work-svc/app/features/" />（機能ごとに 1 モジュール）、
+  <Src path="services/work-svc/app/middleware/" />（トークン、Cedar）、<Src path="services/work-svc/policies/" />
+  （Cedar ファイル）、<Src path="services/work-svc/migrations/" />。
+- **起動:** `make migrate`、`make seed`、その後 `make work`。
+- **関連ページ:** [REST API](/ja/docs/api)、[認証と Cedar](/ja/docs/auth)、[データ](/ja/docs/data)。
+
+## context-svc
+
+<Status value="built" />
+
+- **役割:** ナレッジグラフです。すべての作業の変更を型付きオントロジーにマッピングし、リポジトリをインデックス化し
+  （tree-sitter + NetworkX による解析）、検索とエージェント用のコンテキストパックを提供します。
+- **ポート:** `:8101`。内部専用で、JSON-RPC `/rpc` と `/healthz` のみです。イングレスはこれをルーティングしません。
+- **スタック:** FastAPI、neo4j ドライバー、tree-sitter（Python、JavaScript、TypeScript、Go、Rust、Java）、networkx、minio、redis、httpx、pyyaml。
+- **ストア:** Neo4j（グラフとベクトルインデックス）、MinIO バケット `doublea-code`（ファイルの blob）、Redis
+  （埋め込みキャッシュ、R69）。
+- **フォルダ:** <Src path="services/context-svc/graph/" />（オントロジーと `context-graph.yaml`）、
+  <Src path="services/context-svc/app/graph/" />、<Src path="services/context-svc/app/code/" />、
+  <Src path="services/context-svc/app/embed/" />、<Src path="services/context-svc/app/features/" />。
+- **起動:** `make context`。
+- **関連ページ:** [ナレッジ](/ja/docs/knowledge)。
+
+## oce-svc
+
+<Status value="built">エンドツーエンドは未実施</Status>
+
+- **役割:** エージェントランタイムのアダプターです。エージェントのレジストリ、プロンプト、ハーネスプロファイルを保持し、ランをキューに入れ、
+  Codex を駆動し、ランのイベントをストリーム配信し、エージェントのツールを work-svc に橋渡しします。チャットとプランのランは
+  コントロールプレーン OCC を通じて OpenClaw Enterprise（R88）に送られます。oce-svc は各ワークスペースの Namespace、キー、エージェントをそこに保ちます。
+- **ポート:** `:8102`。JSON-RPC `/rpc`、MCP `/mcp`（Codex 用）、SSE `/v1/runs/{run_id}/events`。
+- **スタック:** FastAPI、SQLAlchemy async + asyncpg、Alembic、redis、httpx。
+- **ストア:** 専用ロールを持つ Postgres スキーマ `oce`（スキーマをまたぐ join はなし）、`oce:` 配下の Redis キー
+  （キュー、ランのイベントストリーム、リース）。
+- **フォルダ:** <Src path="services/oce-svc/app/features/" />、<Src path="services/oce-svc/app/runners/" />、
+  <Src path="services/oce-svc/app/prompts/" />、<Src path="services/oce-svc/docs/" />。
+- **起動:** `make oce-db oce-migrate`、その後 `make oce`。`NON_AGENTIC=TRUE` の場合、起動はしますがすべての呼び出しを拒否し、
+  ワーカーも起動しません。
+- **関連ページ:** [エージェント](/ja/docs/agents)。
+
+## OpenClaw Enterprise
+
+<Status value="in-progress">R88</Status>
+
+- **役割:** チャットとプランのランの送り先です（R88）。R88 のステップ 1 で削除したオープンソースの OpenClaw ゲートウェイを置き換えます。
+- **現状:** k3d 上でローカルに動きます（`make oce-up`、ステップ 2）。oce-svc はコントロールプレーン OCC（`OCC_URL`、
+  `x-api-key`）と話します。ワークスペースごとに Namespace と Credential Source としての OpenAI キーを、DoubleA のエージェントごとに
+  Agent を 1 つ持ち（R90）、ランは自分のエージェントの Agent とチャットします（ステップ 3、<Src path="services/oce-svc/app/runners/oce.py" />）。
+- **次:** OpenAI アカウントにクレジットが入ったら実際のチャットを確認します（デプロイの確認はそこで止まりました）。計画：
+  <Src path="aidlc-docs/construction/plans/r88-openclaw-enterprise.md" />。
+
+## Codex app-server サンドボックス
+
+<Status value="built">エンドツーエンドは未実施</Status>
+
+- **役割:** コードのタスクを実行します。oce-svc は **コードランごとに 1 つのコンテナ** を起動し（`docker run -i --rm`。デフォルトで 2 CPU、
+  4 GB、1024 pids、`no-new-privileges`）、stdio 経由で `codex app-server` と JSON-RPC で通信します。
+- **イメージ:** `doublea-sandbox:<CODEX_VERSION>`（デフォルトは `0.177.4`）。<Src path="infra/local/sandbox/Dockerfile" /> からビルドします。
+  Python、Node、Go、Rust、Java、C/C++ のツールチェーンを含む Debian です。Codex は固定した npm パッケージ
+  `@openai/codex@<CODEX_VERSION>` から入れます。
+- **起動:** `make sandbox-image` を 1 回実行します。コンテナは oce-svc が自分で起動します。
+- Git の clone、push、プルリクエストの作成は oce-svc のホスト上で行い、サンドボックス内では行いません。
+
+## ドキュメントサイト
+
+<Status value="in-progress" />
+
+このサイトです。Next.js 16 + Fumadocs、静的エクスポート、ポート `:4000`。`make docs` で起動し、`make docs-build` で
+`docs-site/out` に書き出します。フォルダ: <Src path="docs-site/" />。
+
+## ポート
+
+Docker のポートはすべて `127.0.0.1` にのみバインドされます。
+
+| 対象 | ポート | 起動方法 |
+|---|---|---|
+| frontend (Vite) | 5173 | `make frontend` |
+| work-svc | 8100 | `make work` |
+| context-svc | 8101 | `make context` |
+| oce-svc | 8102 | `make oce` |
+| Postgres + pgvector | 5442（開発用 Mac では 5432 が使用済み） | `make infra-up` |
+| Redis | 6389 | `make infra-up` |
+| Neo4j HTTP / Bolt | 7484 / 7697 | `make infra-up` |
+| MinIO API / コンソール | 9100 / 9101 | `make infra-up` |
+| ドキュメントサイト | 4000 | `make docs` |
+| ローカルイングレス (R41) | 8080（`INGRESS_PORT`） | `make infra-up` または `make ingress-up` |
+
+インフラのポートは、`.env` の `PG_PORT`、`REDIS_PORT`、`NEO4J_HTTP_PORT`、`NEO4J_BOLT_PORT`、`MINIO_PORT`、
+`MINIO_CONSOLE_PORT`、`INGRESS_PORT` で変更できます。
+
+<Callout type="info" title="ローカルイングレス">
+<Src path="infra/local/ingress/" /> は `doublea.localhost:8080`（フロントエンド、`/api` は work-svc へ、`/rpc` は 404）と、
+Microsoft サインインのコールバック用の `localhost:8080` を配信します。Vite と work-svc はホスト上で動きます。R88 のステップ 1 以降、
+コンソール用のホストはありません。
+</Callout>
+
+```mermaid
+flowchart LR
+  subgraph Host["あなたのマシン (サービスはホスト上)"]
+    F["frontend :5173"]
+    W["work-svc :8100"]
+    C["context-svc :8101"]
+    O["oce-svc :8102"]
+  end
+  subgraph Compose["Docker Compose (infra/local)"]
+    PG[("Postgres :5442")]
+    R[("Redis :6389")]
+    N[("Neo4j :7697")]
+    S3[("MinIO :9100")]
+    IN["ingress :8080"]
+  end
+  IN --> F
+  IN --> W
+  F --> W
+  W --> PG
+  W --> R
+  W --> S3
+  C --> N
+  C --> S3
+  C --> R
+  O --> PG
+  O --> R
+```
+
+<Cards>
+  <Card title="ローカルで動かす" href="/ja/docs/config" description="すべての make ターゲットを、必要な順に。" />
+  <Card title="1 つのリクエストを順に追う" href="/ja/docs/overview/request-flow" description="サービス同士の呼び出し方。" />
+  <Card title="実装状況" href="/ja/docs/overview/status" description="すべてのユニットと要件のステータス。" />
+</Cards>

@@ -1,0 +1,184 @@
+---
+title: Sync from work-svc
+description: How a committed change in Postgres becomes typed nodes and edges in Neo4j, and how missed events are caught up.
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/app/events.py" />
+  <Src path="services/work-svc/app/utils/context_sync.py" />
+  <Src path="services/work-svc/app/features/sync.py" />
+  <Src path="services/context-svc/app/graph/ingest.py" />
+  <Src path="services/context-svc/app/graph/mapping.py" />
+  <Src path="services/context-svc/app/graph/writer.py" />
+  <Src path="services/context-svc/app/graph/refs.py" />
+</Sources>
+
+This page follows one change, for example "Ada moves ENG-12 to In Progress", from the Postgres commit to the graph.
+It also shows what happens when context-svc was down and missed events.
+
+## The path of one event
+
+<Steps>
+<Step>
+### work-svc commits, then numbers the event
+
+`events.commit` adds an `activity_log` row in the same transaction as the change and commits.
+The row id is the event's `sync_id`. Only after the commit does work-svc publish to Redis and hand the event to `context_sync.push`.
+</Step>
+<Step>
+### The event is wrapped in an envelope
+
+```json
+{"sync_id": 1042, "ws": "ws-1", "actor": "u-2", "at": "2026-12-16T10:00:00+00:00",
+ "entity": "issue", "id": "iss-1", "action": "updated",
+ "changes": {"status": "InProgress"},
+ "data": {"id": "iss-1", "team_id": "team-1", "identifier": "ENG-12", "title": "Fix login", "status": "InProgress"}}
+```
+
+Rows written in bulk without their own activity row are sent as `action: "upsert"` with `sync_id: 0`.
+</Step>
+<Step>
+### A background worker batches and sends
+
+The request never waits for context-svc. A worker sends `graph.ingest` in batches.
+
+| Setting | Value |
+|---|---|
+| batch size | up to 200 events |
+| batch window | 0.2 s after the first event |
+| queue cap | 10,000 events; the oldest is dropped when full |
+| attempts | 3; waits 0.5 s, 1 s, 2 s after each failure |
+| after the third failure | a warning is logged and the batch is dropped |
+| on/off | `CONTEXT_SYNC` (default on) |
+
+Dropping is safe because context-svc pulls missed events itself (catch-up, below).
+</Step>
+<Step>
+### context-svc checks for a gap
+
+`graph.ingest` reads the watermark `last` and the first new `sync_id`. If events are missing in between,
+it applies nothing, answers `{events: 0, deferred: n, gap: [a, b]}` and starts a catch-up.
+</Step>
+<Step>
+### context-svc applies the batch
+
+Under one lock (events, catch-up and rebuild never interleave):
+1. drop events with `sync_id ≤ last` and repeats (`skipped` in the result);
+2. map each event to typed ops, and collect text-reference jobs;
+3. mark written Issue, Task, Comment and Chunk nodes `emb_dirty` for the embedder;
+4. write all of it in **one** Neo4j transaction;
+5. start repository jobs: a `created` repository, or one with `changes.sync_requested`, starts indexing (a refused event starts nothing);
+6. wake the embedder, wake the document worker for upload events, and move the watermark up.
+
+A bad event is reported in `errors` with its `sync_id`. The rest of the batch still applies.
+</Step>
+</Steps>
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as work-svc
+  participant PG as Postgres
+  participant Q as sync worker
+  participant C as context-svc
+  participant N as Neo4j
+  W->>PG: change + activity_log row, commit
+  W->>Q: push(envelope)
+  Q->>C: graph.ingest(up to 200 events)
+  C->>N: read DxSync.last
+  alt a gap before this batch
+    C-->>Q: deferred, gap
+    C->>W: sync.events(since = last)
+    W-->>C: missing events, in order
+  end
+  C->>N: one transaction - nodes, edges, activity, refs
+  C->>N: DxSync.last = highest sync_id
+  C-->>Q: events, skipped, ops, errors
+```
+
+## From events to typed ops
+
+`mapping.py` reads the annotations of the ontology once and builds plan tables. Each event becomes ops:
+
+| Op | When | Cypher effect |
+|---|---|---|
+| `Node` | the entity (or a nested item, like `issue.labels[]`) is in `data` | MERGE node, set typed props |
+| `Via` | a `@via` / `@via_dst` path is present in `data` | replace this source's edges of that type; `null` clears them |
+| `Link` / `Unlink` | `@link` events (team members, issue relations) | edge with one `link_id` per link |
+| `UnlinkId` | a deleted link event whose endpoints are unknown | remove edges by `link_id` |
+| `Append` | `@activity` edges | `MERGE` keyed by `sync_id`, so a replay adds nothing |
+| `Next` | every numbered event | chain the entity's activities with `NEXT_ACTIVITY` |
+| `Delete` | `action: "deleted"` | remove the node |
+
+The writer runs ops in this phase order: Node, Via, Unlink, UnlinkId, Link, Append, Next, Delete.
+It sends one `UNWIND` statement per phase and type. Labels and relationship types only come from the ontology.
+An edge to a node that does not exist yet creates a `stub` node. The node's own event removes the flag later.
+
+Every numbered event that is not an upsert also becomes an `Activity` node (`act:<sync_id>`) with the action,
+the changed fields and edges to the actor, the workspace and the entity.
+For an update, the old value of each changed field is read from Neo4j before the write. That gives activity edges `from` and `to`.
+
+## Text references
+
+Issue and Task titles and descriptions, Comment bodies and Artifact titles are scanned on every write.
+These are the patterns, verbatim:
+
+```python title="services/context-svc/app/graph/refs.py"
+ISSUE = re.compile(r"\b([A-Z][A-Z0-9]{0,9}-\d+)\b")
+MENTION = re.compile(r"(?<![\w.])@([A-Za-z][\w.-]{1,40})")
+PATH = re.compile(
+    r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|ts|tsx|js|jsx|mjs|go|rs|java|kt|md|ya?ml|toml|json|sql|sh"
+    r"|cedar|cedarschema|pg|css|html|proto))\b"
+)
+SYMBOL = re.compile(r"`([A-Za-z_][\w.]{1,80})(?:\(\))?`|\b([A-Za-z_]\w{2,80})\(\)")
+SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
+```
+
+| Found | Matched against (same workspace only) |
+|---|---|
+| issue key like `ENG-12` | `Issue.identifier`, never the issue itself |
+| `@name` | a workspace member's `agent_key`, or their name without spaces (case-insensitive) |
+| file path | `File.path` equal to it or ending in `/` + it, at most 3 files per path |
+| `` `name` `` or `name()` | `Symbol.name` (last dotted part; paths excluded) |
+| 7 to 40 hex chars, not all digits | `Commit.sha` starting with it |
+| any text | a project whose name (3+ chars) appears in it |
+
+Which pairs exist is set by the ontology's `@derived(refs)` edges: 15 of them. Project and commit links come only from comments.
+On each write, all old reference edges of the source are deleted and found again, so an edited comment loses links it no longer has.
+
+## The watermark
+
+The sync position is one node: `(:DxSync {id: 'work-svc', last})`.
+It only moves up. Because a gapped batch is never applied, every event with `sync_id ≤ last` has been applied.
+A retried push or a replayed event is skipped. Snapshot rows (`sync_id 0`) always apply.
+
+## Catch-up with sync.events
+
+Catch-up asks work-svc `sync.events {since: last, limit: 500}` and applies the page, until a page is short.
+work-svc caps `limit` at 1000. It runs at startup, every 30 s, and right after a gap.
+
+<Callout type="info" title="Catch-up sends today's row, not the old one">
+`sync.events` builds `data` from the current Postgres row, not from the moment of the event.
+The activity history (`changes`) is exact; the node props are the latest state.
+</Callout>
+
+## Rebuild with sync.export
+
+`graph.rebuild` (one at a time) reads `sync.head`, then pages through `sync.export {kind, after, limit: 500}`
+for each kind in this order: workspace, member, team, team_member, project, project_member, milestone, cycle, label,
+issue, relation, task, comment, view, attachment, artifact, repository.
+work-svc pages by UUID id. Every row is an `upsert`. Then the watermark is set to the head and a catch-up runs.
+
+<Callout type="warn" title="Spec wording">
+`specs/context-svc.md` says "`@card(..1)` edges replaced". The replacement is done by the `Via` op for every `@via` edge,
+with or without `@card` (for example `HasLabel`). See [Knowledge graph](/en/docs/knowledge).
+</Callout>
+
+<Cards>
+  <Card title="Code indexing" href="/en/docs/knowledge/code" description="What a repository event starts." />
+  <Card title="Outbox" href="/en/docs/data/outbox" description="Where a durable event stream would replace the push." />
+  <Card title="Context-svc RPC" href="/en/docs/api/rpc-context" description="graph.ingest, graph.rebuild, graph.status." />
+</Cards>

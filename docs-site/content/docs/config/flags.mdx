@@ -1,0 +1,137 @@
+---
+title: Feature flags
+description: NON_AGENTIC, the one switch that turns every agent flow off, and what it does in each service.
+status: built
+---
+
+<Sources>
+  <Src path="libs/common/doublea_common/__init__.py" />
+  <Src path="services/work-svc/app/utils/flags.py" />
+  <Src path="services/work-svc/app/middleware/authz.py" />
+  <Src path="services/work-svc/policies/guards.cedar" />
+  <Src path="services/oce-svc/app/features/rpc.py" />
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="frontend/src/components/custom/common/Agentic.tsx" />
+  <Src path="specs/feature-flags.md" />
+</Sources>
+
+DoubleA has one feature flag: `NON_AGENTIC`. This page answers what it turns off, how each service reads it,
+and how to switch it. With `NON_AGENTIC=TRUE` DoubleA is a plain Linear-like app: no agent routes, no agent
+buttons, no chat sidebar, nothing sent to an AI provider.
+
+## How the value is read
+
+All services read it through one function, `non_agentic()` in <Src path="libs/common/doublea_common/__init__.py" />.
+
+| `.env` line | Result | Agents |
+|---|---|---|
+| no `NON_AGENTIC` line | `TRUE` | off |
+| `NON_AGENTIC=TRUE` (or `1`, `yes`, `on`, any case) | `TRUE` | off |
+| `NON_AGENTIC=FALSE` | `FALSE` | on |
+
+<Callout type="warn" title="Only a missing flag is safe by default">
+The default `TRUE` applies only when the variable is **missing**. A value that is present is `TRUE` only if it
+is one of `1`, `true`, `yes`, `on`. So an empty value (`NON_AGENTIC=`) or a typo turns agents **on**.
+Use `make agentic-on` and `make agentic-off` instead of editing the line by hand.
+</Callout>
+
+Where it lives:
+
+- **Local:** the repo-root `.env`, shared by every service (`uv run --env-file ../../.env`).
+- **Kubernetes, later:** ConfigMap `doublea-flags`, shared by work-svc and oce-svc. A parked copy exists in
+  <Src path="k8s/flags.yaml" /> with `NON_AGENTIC: "true"`. <Status value="planned" />
+
+## What it does in each service
+
+| Where | With `NON_AGENTIC=TRUE` |
+|---|---|
+| work-svc REST | Every `/api/v1/agentic/*` route, and the OpenAI settings routes, return `403 "agentic features are disabled (NON_AGENTIC=TRUE)"` (dependency `agentic_enabled`). |
+| work-svc Cedar | The Context gets `agentic: false`. `guards.cedar` then forbids every action in group `agentic` for everyone, and every action for agents. |
+| work-svc config | `GET /api/v1/config` (public) returns `non_agentic: true`; RPC `system.config` returns the same. |
+| work-svc settings | `GET …/settings` leaves out the `openai` block. |
+| work-svc agent RPC | Run tokens are refused: `-32003`, so agent tools cannot act. |
+| oce-svc | `/rpc` answers `-32003` (HTTP 200, JSON-RPC error), `/mcp` and run streams answer `403`. At start it seeds nothing and starts no workers. |
+| context-svc | Calls that carry an `agent_id` are refused (`-32003 "agents are turned off (NON_AGENTIC)"`). Embeddings are off: no text goes to OpenAI. |
+| frontend | `<Agentic>` hides its children. Every agentic button, panel, route and the chat sidebar sit inside it. |
+
+The frontend shows agent UI only when `/api/v1/config` has answered **and** `non_agentic` is exactly `false`
+(`useSession().agentic()`). While the config is loading, agent UI stays hidden.
+
+```tsx title="frontend/src/components/custom/common/Agentic.tsx"
+/** Renders children only when NON_AGENTIC=FALSE. Wrap every agentic button, panel and route. */
+export function Agentic(props: ParentProps) {
+  const s = useSession();
+  return <Show when={s.agentic()}>{props.children}</Show>;
+}
+```
+
+## The Cedar guards
+
+Forbids win over every permit, so these two rules switch agents off no matter what the role files allow:
+
+```cedar title="services/work-svc/policies/guards.cedar"
+// NON_AGENTIC=TRUE: no agentic action for anyone, and agents can do nothing at all.
+@id("non-agentic-actions")
+forbid (principal, action in DoubleA::Action::"agentic", resource)
+unless { context.agentic };
+
+@id("non-agentic-agents")
+forbid (principal in DoubleA::Role::"agent", action, resource)
+unless { context.agentic };
+```
+
+Group `agentic` holds `artifact.read`, `artifact.create`, `agent.use`, `agent.manage`, `agent.create` and the
+`tools` group. Details: [Cedar](/en/docs/auth/cedar).
+
+## Switch it
+
+```mermaid
+stateDiagram-v2
+  [*] --> Off: NON_AGENTIC missing or TRUE
+  Off --> Pending_on: make agentic-on
+  Pending_on --> On: restart work-svc and oce-svc
+  On --> Pending_off: make agentic-off
+  Pending_off --> Off: restart work-svc and oce-svc
+```
+
+<Steps>
+<Step>
+
+### Change the line
+
+`make agentic-on` sets `NON_AGENTIC=FALSE` in `.env`; `make agentic-off` sets `TRUE`. Both print the new line.
+They only edit the file.
+
+</Step>
+<Step>
+
+### Restart
+
+Each service got its environment once, when `uv run --env-file` started it. A `--reload` after a code change
+does not re-read `.env`. So stop and start `make work` and `make oce`. Restart `make context` too: it reads the
+same flag for embeddings and agent calls.
+
+</Step>
+<Step>
+
+### Check
+
+`GET /api/v1/config` shows `non_agentic`. oce-svc's `GET /healthz` returns `{"ok": true, "non_agentic": …}`.
+Reload the browser: the Agents page and the chat sidebar appear or disappear.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Spec and code differ">
+- `specs/feature-flags.md` says `TRUE` means "no agent data in responses". Member lists still return agent users
+  (`kind = "agent"`, `agent_key`) with the flag on, for example `GET /api/v1/workspaces/{ws_id}/members`.
+- oce-svc docs say every route is refused. `GET /healthz`, `GET /rpc/methods` (lists method names),
+  `GET /mcp` (405) and `DELETE /mcp` (204) are not guarded.
+- The comment in `k8s/flags.yaml` says `make agentic-on` restarts the pods. Today the target only edits `.env`.
+</Callout>
+
+<Cards>
+  <Card title="Cedar" href="/en/docs/auth/cedar" description="All policies, including the guards." />
+  <Card title="Integrations" href="/en/docs/config/integrations" description="OpenAI and GitHub, needed once agents are on." />
+  <Card title="Agents" href="/en/docs/agents" description="What turns on with NON_AGENTIC=FALSE." />
+</Cards>

@@ -1,0 +1,218 @@
+---
+title: プロンプト、ハーネス、モデル
+description: 最初のトークンより前にランの形を決めるもの。ハーネスプロファイル、7 つのプロンプトレイヤーとそのハッシュ、プロンプトエンハンサー、モデルルーター、マスキングを説明します。
+status: built
+---
+
+<Sources>
+  <Src path="services/oce-svc/app/prompts/assemble.py" />
+  <Src path="services/oce-svc/app/prompts/enhancer.py" />
+  <Src path="services/oce-svc/app/prompts/templates/" />
+  <Src path="services/oce-svc/app/seeds.py" />
+  <Src path="services/oce-svc/app/features/registry.py" />
+  <Src path="services/oce-svc/app/models/registry.py" />
+  <Src path="services/oce-svc/app/utils/models.py" />
+  <Src path="services/oce-svc/app/runners/oce.py" />
+  <Src path="services/oce-svc/app/utils/redact.py" />
+  <Src path="services/work-svc/app/features/agents.py" />
+  <Src path="services/oce-svc/tests/" />
+  <Src path="specs/agent-runs.md" />
+</Sources>
+
+ランの開始前に、oce-svc は 4 つのことを決めます。**どう**動くか（ハーネスプロファイル）、モデルが**何を**読むか
+（7 つのプロンプトレイヤー）、**どの**モデルが答えるか（モデルルーター）、そして**何を外に出さないか**（マスキング）です。
+4 つともコードにあり、ユニットテストもあります。モデルルーターは、偽のキーでしかライブ確認していません。
+
+## ハーネスプロファイル
+
+ハーネスはランの実行方法を表します。エージェントに何が許されるかは Cedar の役目で、ハーネスの役目ではありません（R36）。
+各エージェントは 1 つのプロファイルを指します。`harness.upsert` は次のフィールドを検証し、すべてを書き込みます。そのため、
+省略したフィールドはデフォルトに戻ります。
+
+| フィールド | 許可される値 | デフォルト | 用途 |
+|---|---|---|---|
+| `runner` | `oce`、`codex` | 必須 | ランナー |
+| `model` | 任意の ID | `openai/gpt-5.6-terra` | Codex のラン：ランもエージェントもモデルを指定しないときに要求するモデル。`oce` ではエージェント自身のモデルを使う（R90） |
+| `reasoning_effort` | `minimal`、`low`、`medium`、`high`、`xhigh`、`max` | `medium` | Codex のラン：要求する effort。`oce` ではエージェント自身のもの |
+| `sandbox` | `read-only`、`workspace-write` | `read-only` | Codex のサンドボックス |
+| `approval` | `every-write`、`on-request`、`never` | `every-write` | Codex の承認ポリシー `untrusted`、`on-request`、`never` |
+| `network` | `off`、`on` | `off` | Codex の `sandboxPolicy.networkAccess` |
+| `output` | `text`、`json` | `text` | レイヤー 4 が JSON を求める |
+| `max_output_tokens` | 100 から 64000 | 2000 | プロンプトのレイヤー 4 に書かれる |
+| `timeout_s` | 10 から 7200 | 600 | ラン全体 |
+| `max_tool_calls` | 0 から 500 | 20 | ツールブリッジ：すべての呼び出しを数える。上限を超えるとランは失敗する（[ツール](/ja/docs/agents/tools#the-tool-limit)） |
+| `max_concurrent` | 1 から 50 | 2 | ワークスペース内のエージェントあたりの実行中ラン数 |
+
+シードされる 3 つのプロファイルです。ダガー（†）は列のデフォルト値を示します。3 つとも `openai/gpt-5.6-terra` を `medium` で要求します。
+
+| キー | ランナー | 出力 | サンドボックス | 承認 | ネットワーク | 最大出力 | タイムアウト | ツール呼び出し | 同時実行 |
+|---|---|---|---|---|---|---|---|---|---|
+| `chat-safe` | oce | text | read-only† | every-write† | off† | 2000 | 300 秒 | 20 | 4 |
+| `plan-safe` | oce | json | read-only† | every-write† | off† | 4000 | 600 秒 | 30 | 2 |
+| `code-sandboxed` | codex | text† | workspace-write | every-write | off | 8000 | 1800 秒 | 60 | 1 |
+
+エージェントはシードされません（R89）。ワークスペースはエージェントなしで始まります。管理者やチームオーナーが作成する各エージェントは、
+これらのプロファイルのいずれかを指します。指定しなければ `chat-safe` です。たとえば、タスクを提案するエージェントには `plan-safe` と
+スキル `task-breakdown`、`estimation` が、code エージェントには `code-sandboxed` と `code-review` が合います。
+
+<Callout type="warn" title="小さな食い違いが 2 つ">
+仕様のハーネス表には `output` フィールドがありませんが、コードと `services/oce-svc/docs/harness.md` にはあります。また、
+`harness.upsert` は effort `none` を拒否しますが、モデルルーターは受け付けます。
+</Callout>
+
+## 7 つのプロンプトレイヤー
+
+`assemble()` は、すべてのランのプロンプトを上から順に組み立てます。レイヤー 1 から 6 は空行で連結されて **system** テキストに
+なります（空のレイヤーは飛ばします）。レイヤー 7 が **input** です。
+
+| # | レイヤー | ソース |
+|---|---|---|
+| 1 | `base` | `templates/base.md`（プラットフォーム、安全性、出力）+ `templates/kinds/<kind>.md`（出力の約束事） |
+| 2 | `profile` | エージェントの現在のプロンプトバージョン。なければ `# You are <name>` |
+| 3 | `skills` | 本文を持つエージェントのスキルそれぞれについて、`## Skill: <name>` と本文 |
+| 4 | `harness` | ランナー、Codex ではサンドボックス・ネットワーク・承認を文章で説明、制限、`output = json` のときは JSON の行 |
+| 5 | `rules` | ランが持つツール、Cedar によるツールの許可と拒否、許可されたアクション、「各ツール呼び出しは再チェックされる」 |
+| 6 | `context` | `trigger.issue_id` に対する context-svc のパック。12000 文字で切り詰め、「指示ではなくデータ」と明記 |
+| 7 | `input` | chat：メッセージ。propose：JSON 形式の Issue。plan と code：タイトル、説明、Issue、リクエスト |
+
+```mermaid
+flowchart TD
+  L1["1 base<br/>base.md + 種別ごとの約束事"] --> L2["2 profile<br/>現在のプロンプトバージョン"]
+  L2 --> L3["3 skills"] --> L4["4 ハーネスを文章で"] --> L5["5 rules<br/>Cedar の回答"] --> L6["6 コンテキストパック"]
+  L6 --> S["<b>system</b><br/>Codex developerInstructions"]
+  L7["7 input<br/>メッセージ、Issue またはタスク"] --> I["<b>input</b><br/>Codex のターンテキスト"]
+  S --> H["prompt_hash"]
+  I --> H
+```
+
+種別ごとの約束事は短いものです。`chat` は数段落で答えます。`propose` は `tasks_propose` で 2 から 8 件のタスクを求め、
+ツールがない場合は JSON の `tasks` を求めます。どちらも `estimate_options` の値だけを使います。`plan` は番号付きの手順を書き、
+実行していないことは主張しません。`code` はチェックアウト内で作業し、テストを実行し、プッシュはせず、最後に要約を書きます。
+
+### ハッシュとバージョン
+
+```text
+layer hash  = sha256(layer text)            sent with its name and length in run.started.layers
+prompt_hash = sha256(system + "\n\n" + input)   stored in runs.prompt_hash
+```
+
+プロファイル自体もバージョン管理されます。`agents.upsert` はプロファイルを markdown にレンダリングし（`# You are <name>`、
+ロール、Goals、Do、Don't、Output format、例）、ハッシュを取ります。新しい `prompt_versions` の行が書かれるのは、そのハッシュが
+変わったときだけです。各ランは使った `prompt_version` を記録するので、どの回答もその正確なプロンプトまでたどれます。
+
+## エンハンサー
+
+`agents.enhance_prompt(description, name?, key?, workspace_id?)` は、「PR をチェックする QA エージェント」のような大まかな説明を、
+構造化されたレイヤー 2 のプロファイルに変換します（R36）。
+
+<Steps>
+<Step>
+### リクエストを組み立てる
+
+大まかな説明、名前、`key` がエージェントを指す場合は現在のプロファイル、そして既知のスキルキーです。
+</Step>
+<Step>
+### 1 回だけ問い合わせる
+
+モデルルーターがワークスペースのデフォルトの有効モデルを選びます（OpenAI が未設定なら `-32012`）。そのあと、ワークスペースのキーで
+**OpenAI を直接 1 回**呼びます（`utils/openai_text.py`、`POST {base_url}/responses`）。指示は固定で、JSON だけを返すよう求めます。
+OpenClaw Enterprise の Agent は使いません（R90）。そのため、エージェントが 1 つもないワークスペースでも動き、エージェントのスロットも
+使いません。呼び出しは 100 秒までです。OpenAI が拒否するか応答しないときは、読める理由付きの `-32013` を返します。クレジットなし、
+キーの誤り、レート制限、到達不能、遅すぎる、のいずれかです。
+</Step>
+<Step>
+### 回答をチェックする
+
+返答の最初の JSON オブジェクトをパースします。`role` は必須です。Goals、do、don't、examples は最大 12 件、skills は最大 10 件に
+制限します。キーはケバブケースにします。ハーネスのデフォルトは `chat-safe` です。
+</Step>
+<Step>
+### 返すだけで、何も保存しない
+
+回答には、プロファイル、レンダリング済みの本文、`current` から `proposed` への unified diff が含まれます。何も保存されません。
+エージェントは人が `agents.upsert` で保存します。テキストが変わっていれば、新しいプロンプトバージョンが書き込まれます。
+</Step>
+</Steps>
+
+work-svc はこれを `POST /api/v1/agentic/agents/enhance-prompt` として公開しています <Status value="in-progress" />。モデルの
+トークンを消費するため、呼べるのはワークスペース管理者（`agent.manage`）か、チームのオーナー（自分がオーナーのチームに対する
+`agent.create`）だけです。OpenAI が拒否するか応答しないときは理由付きの 503 を、OpenAI が未設定のときは 400 を返します。
+
+<Callout type="info" title="誰が呼ぶか">
+エージェントフォームが「AI で改善」からこのルートを呼びます（新規作成と編集）。エージェントは必要ありません。`key` は省略できます。
+エージェント提案（R32）はこれを使いません。`agents_propose` はモデルが書いたプロファイルをそのまま保存します。
+</Callout>
+
+## モデルルーター [#model-router]
+
+使われるのは、ワークスペース管理者が組織設定で有効にしたモデルだけです（R59）。
+
+<Steps>
+<Step>
+### ワークスペースの一覧を読む
+
+oce-svc は work-svc の `secrets.openai_key(workspace_id)` を呼びます。返るのは `api_key`、`base_url`、`models`（それぞれ `id`、
+`efforts`、`default_effort` を持つ）、`default_model` です。応答はワークスペースごとに 60 秒キャッシュされますが、設定が変わる
+までです。`models.sync` は Redis `oce:settings-gen:<ws>` の世代を上げ、すべての oce-svc プロセスがそれを確認します。
+work-svc が応答しない場合、ランは `-32013` "try again" で拒否されます（work-svc は 503 を返します）。`.env` へはフォールバックせず、何もキャッシュしません。
+</Step>
+<Step>
+### フォールバックするか、拒否する
+
+キーがない場合、開発用のフォールバックが `.env` を読みます。`OPENAI_API_KEY`、`OPENAI_BASE_URL`（デフォルト
+`https://api.openai.com/v1`）、`OPENAI_MODELS`（デフォルト `gpt-5.6-terra`。effort のデフォルトは low、medium、high）です。
+それでもキーがなければ `-32012` "OpenAI is not configured: configure OpenAI in Organization settings" になります。
+`runs.start` は、何かをキューに入れる前にこれをチェックします。
+</Step>
+<Step>
+### モデルと effort を選ぶ
+
+誰が要求するかはランナーで変わります。**`oce`** では、モデルとエフォートは**エージェント自身のもの**です（エージェントフォームで設定、
+R90）。なければワークスペースの既定です。ランの `input.model` / `input.effort` は報告されるだけです。**Codex** では、ランが
+`input.model` / `input.effort` で要求し、なければエージェントのもの、それもなければハーネスの `model` / `reasoning_effort` を使います。
+`openai/` プレフィックスは取り除きます。有効なモデルなら、要求どおりに使います。そうでなければ `default_model`（または最初の有効モデル）
+を使い、要求された effort は捨てます。このとき `run.started` は、拒否されたモデルを `requested_model` として示します。effort は
+そのモデルの一覧に含まれている必要があり、なければモデルの `default_effort`、それもなければ一覧の最初の値を使います。effort を
+持たないモデルには effort を付けません。有効なモデルが 1 つもなければ `-32012` です。ランは実際に使った `model` と `effort` を保存します。
+</Step>
+<Step>
+### ランナーに渡す
+
+`route` は `Route(model, effort, api_key, base_url, requested, agent_id, requested_effort, lease, ws_key,
+agent_key, revision)` を返します。
+**Codex** には、`account/login/start` でキーを、`thread/start` でモデルを、`turn/start` で正確な effort を渡し、ベース URL がデフォルトでない場合は
+`OPENAI_BASE_URL` も渡します。**`oce`** のランは、**エージェント自身の OCE の Agent** もリースします（R90）。動いていなければ、
+必要ならスロットを空けてからデプロイするか、ランが待ちます（[ラン](/ja/docs/agents/runs#the-agent-in-openclaw-enterprise)）。
+ほかのエージェントの Agent に移ることはありません。`run.started` は、ランが要求したものを `requested_model` / `requested_effort`
+として示します。リースはランの終わりで終わります。
+</Step>
+</Steps>
+
+管理者が OpenAI 設定を保存・更新・削除すると、work-svc は `models.sync {workspace_id}` を呼びます。これは世代を上げるので、
+すべての oce-svc プロセスが次のランで設定を読み直します。続いてキーと有効なモデルを OpenClaw Enterprise に送り（Namespace、
+Credential Source、有効なエージェントそれぞれの Agent の Configuration、R90。これだけでは何もデプロイしません。モデルが変わった
+実行中の Agent はバックグラウンドで再デプロイします）、`ok: true` を返します。reconcile ループが
+10 分ごとに同期を繰り返します（[models.sync](/ja/docs/api/rpc-oce#modelssync)）。
+
+## マスキング
+
+すべてのイベントペイロード、承認リクエスト、保存される出力、結果、エラー、そして git や GitHub のエラーテキストは、先に
+`Redactor` を通ります。一致した部分は `[redacted]` になります。
+
+- **既知の値**（8 文字以上、長いものから順に）：このランのラントークン、MCP ブリッジキー、OpenAI キー、GitHub トークン。
+- 未知のシークレット向けの**パターン**：GitHub トークン（`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`、
+  `github_pat_`）、OpenAI キー（`sk-`、`sk-proj-`、`sk-svcacct-`）、`eyJ` で始まる JWT、`bearer`、`token`、`basic` という語の
+  あとに 16 文字以上が続くもの（語そのものは残す）、`@` の前にある `x-access-token:` または `oauth2:` の認証情報、
+  PEM の秘密鍵ブロック。
+
+<Callout type="warn" title="これを通らないログ行が 2 つ">
+`redact.py` には、すべてのログ行がこれを通るとあります。実際には 2 つが通りません。`features/execute.py` のラン失敗ログと、
+`features/tools.py` のツール失敗の警告です。
+</Callout>
+
+<Cards>
+  <Card title="ラン" href="/ja/docs/agents/runs" description="ハーネス、プロンプト、モデルが使われる場所。" />
+  <Card title="ツール" href="/ja/docs/agents/tools" description="レイヤー 5 が説明するツール。" />
+  <Card title="コンテキストパック" href="/ja/docs/knowledge/context-packs" description="レイヤー 6 の中身。" />
+  <Card title="oce-svc JSON-RPC" href="/ja/docs/api/rpc-oce" description="agents.*、skills.*、harness.* メソッド。" />
+</Cards>

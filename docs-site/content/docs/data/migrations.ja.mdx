@@ -1,0 +1,126 @@
+---
+title: マイグレーション
+description: DoubleA が Alembic で Postgres スキーマを変更する方法、work-svc のマイグレーション一覧（順番どおり）、oce-svc 独自のマイグレーション履歴。
+status: built
+---
+
+<Sources>
+  <Src path="services/work-svc/migrations/env.py" />
+  <Src path="services/work-svc/migrations/versions/" />
+  <Src path="services/work-svc/alembic.ini" />
+  <Src path="services/work-svc/app/db.py" />
+  <Src path="services/oce-svc/migrations/" />
+  <Src path="scripts/oce-db.sh" />
+  <Src path="Makefile" />
+</Sources>
+
+このページでは次の問いに答えます。テーブルはどうやって作成・変更されるのか。答えは Alembic のマイグレーションだけです。work-svc は
+`create_all` を一切呼びません。`app/db.py` の 1 行目にもそう書かれています。oce-svc は自分のスキーマ用に独自の Alembic 履歴を持ちます。
+
+## 作業の流れ
+
+<Steps>
+<Step>
+### インフラを起動する
+
+`make infra-up` は、Docker Compose で Postgres（pgvector 付き）、Redis、Neo4j、MinIO を起動します。
+</Step>
+<Step>
+### スキーマを最新リビジョンにする
+
+`make migrate` は、ルートの `.env` を使って `services/work-svc` で `alembic upgrade head` を実行します。Alembic の env は次のように動きます。
+
+- スキーマ `work` がなければ作成します。
+- バージョンテーブルをスキーマ `work` に置きます。
+- スキーマ `work` のテーブルだけを比較します（`include_name`）。`compare_type=True` です。
+- ターゲットのメタデータを `app.models` から読みます（インポートすると 24 テーブルすべてが登録されます）。
+</Step>
+<Step>
+### モデルを変更する
+
+`services/work-svc/app/models/` のモデルを編集します。次に `make migrate-new m="add cycles"` を実行します。これは
+`alembic revision --autogenerate -m "…"` を実行し、`migrations/versions/` に新しいファイルを書き出します。
+</Step>
+<Step>
+### 生成されたファイルを読む
+
+autogenerate はすべてを検出できるわけではありません（データの移動、enum の値の変更、名前の変更）。ファイルを手で直してから、
+もう一度 `make migrate` を実行します。ファイル名は `alembic.ini` に従い、`YYYYMMDD_<revision>_<slug>.py` の形式です。
+</Step>
+<Step>
+### ドキュメントを合わせる
+
+テーブルを変えたら、同じ変更の中で `specs/data-model.md` も更新します（AGENTS.md のルール）。
+</Step>
+</Steps>
+
+```mermaid
+flowchart LR
+  M["app/models/*.py を編集"] --> N["make migrate-new m=..."]
+  N --> F["migrations/versions/ に<br/>新しいファイル"]
+  F --> R["読んで手で修正"]
+  R --> U["make migrate<br/>alembic upgrade head"]
+  U --> DB[("Postgres<br/>schema work")]
+  U --> V["work.alembic_version"]
+  R --> S["specs/data-model.md を更新"]
+```
+
+## work-svc のマイグレーション（順番どおり）
+
+| # | ファイル | リビジョン、down リビジョン | メッセージ |
+|---|---|---|---|
+| 1 | `20261216_c36899d8f803_initial_23_tables.py` | `c36899d8f803`、なし | 最初の 23 テーブル |
+| 2 | `20261216_685873c5841d_agents_are_users.py` | `685873c5841d`, `c36899d8f803` | エージェントはユーザー（R23）：users.kind/agent_key/description/created_by。agents テーブルを削除 |
+| 3 | `20261216_bd23acbdca74_repositories_and_workspace_secrets.py` | `bd23acbdca74`, `685873c5841d` | リポジトリとワークスペースのシークレット（R28、R31）：23 番目と 24 番目のテーブル |
+| 4 (head) | `20261217_3f1c2a9b7d10_attachment_content_hash.py` | `3f1c2a9b7d10`, `bd23acbdca74` | attachments：内容の sha256、フォルダーパス、タスク（R77、R78） |
+
+それぞれの内容：
+
+1. **Initial**：`CREATE EXTENSION IF NOT EXISTS vector`（pgvector）を実行し、23 テーブルを作成します。そのうち 1 つは、
+   現在は存在しない `agents` テーブルです。
+2. **Agents are users**：`users.kind`（新しい enum `user_kind`、デフォルトは `human`）、`agent_key`（一意）、
+   `description`、`created_by` を追加します。`tasks.agent_id` と `artifacts.agent_id` の参照先を `users` に変えます。
+   `comments.agent_id`、`notifications.actor_agent_id`、`activity_log.actor_agent_id`、`agents` テーブルを削除します。
+   ダウングレードではエージェントユーザーをすべて削除します。
+3. **Repositories and workspace secrets**：`repositories` と `workspace_secrets` を、それぞれの enum とともに追加します。これで
+   24 テーブルになります。
+4. **Attachment content hash**（2026-12-17）：`attachments.sha256`、`path`、`task_id`（`tasks` への外部キー、
+   `SET NULL`）と、インデックス `ix_attachments_issue_sha256 (issue_id, sha256)` を追加します。既存の行のハッシュは NULL のままです。
+
+計画中のアウトボックスや R49 のインデックス作業のためのマイグレーションはありません
+（[アウトボックス](/ja/docs/data/outbox) と [クエリとインデックス](/ja/docs/data/queries) を参照）。
+
+## oce-svc のマイグレーション
+
+oce-svc は同じ Postgres のスキーマ `oce` を所有します。独自のロール、独自の Alembic env、独自のバージョンテーブルを持ちます。
+
+| コマンド | 内容 |
+|---|---|
+| `make oce-db` | `scripts/oce-db.sh`：ロール `oce` と、そのロールが所有するスキーマ `oce` を作成し、`search_path = oce` を設定し、`public` に対する `CREATE` を取り消します。何度実行しても同じ結果になります。 |
+| `make oce-migrate` | 先に `make oce-db` を実行し、その後 `services/oce-svc` で `alembic upgrade head` を実行します。 |
+| `make oce-migrate-new m="…"` | oce-svc の新しいリビジョンを自動生成します。 |
+
+oce-svc の env はスキーマ `oce` だけを比較し、バージョンテーブルもそこに置きます。
+
+| # | ファイル | メッセージ |
+|---|---|---|
+| 1 | `20261216_7568f3335549_oce_schema_registry_runs_events_.py` | oce スキーマ：レジストリ、ラン、イベント、承認、提案（8 テーブル） |
+| 2 | `20261216_9da941470e9c_runs_model_and_effort.py` | ランのモデルと effort |
+| 3 | `20261217_879cf3a38b36_run_numbers.py` | ラン番号（R79）：ワークスペースごとの `runs.number`、`oce.run_counters` から採番 |
+| 4 | `20261217_c4e1a7b90d52_runner_oce.py` | ハーネスプロファイルと未完了のランのランナーを `openclaw` → `oce` に変更（R88）。完了したランは `openclaw` のまま |
+| 5 | `20261217_63f29630ca85_occ_resources.py` | `occ_namespaces` と `occ_agents`：oce-svc が OpenClaw Enterprise に作ったもの（R88 ステップ 3） |
+| 6 (head) | `20261217_a90c1e5d7b24_agents_in_oce.py` | OCE のエージェント（R90）：`agents` に `workspace_id`、`model`、`effort` を追加。`occ_agents` は空にして `agent_key` を追加し、ワークスペースごとに一意にする。適用後の最初のリコンサイルが、有効なエージェントごとに Agent を 1 つ作る。ローカルのデータベースにはまだ適用していない |
+
+2 つの履歴は互いに独立しています。`work` と `oce` の間に外部キーはなく、oce-svc は work-svc の ID を
+単純な値として保存します。
+
+<Callout type="info" title="ルール">
+スキーマの変更は Alembic だけで行います（`make migrate-new m="…"`）。psql でテーブルを手で編集したり、スキーマを「リセット」するために
+Docker ボリュームを削除したりしてはいけません。
+</Callout>
+
+<Cards>
+  <Card title="データモデル" href="/ja/docs/data" description="24 テーブルとそのつながり。" />
+  <Card title="クエリとインデックス" href="/ja/docs/data/queries" description="存在するインデックスと計画中のインデックス。" />
+  <Card title="ローカル開発" href="/ja/docs/config" description="設定とサービスの起動方法。" />
+</Cards>

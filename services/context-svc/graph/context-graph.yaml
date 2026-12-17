@@ -1,0 +1,135 @@
+# DoubleA context graph, declared as code (R25/R26). Like omnigraph's cluster.yaml:
+# `graph.plan` previews what Neo4j needs, `graph.apply` converges it (also run at startup).
+# ${NAME} and ${NAME:-default} expand from the environment.
+version: 1
+metadata:
+  name: doublea-context
+
+graphs:            # order matters only for readability; interfaces may live in any file
+  work: { schema: ontology/work.pg }
+  code: { schema: ontology/code.pg }
+  knowledge: { schema: ontology/knowledge.pg }
+
+neo4j:
+  uri: ${NEO4J_URI:-bolt://127.0.0.1:7697}
+  user: neo4j
+  password: ${NEO4J_PASSWORD}
+  database: neo4j
+  prune: false                # true: drop dx_* indexes the ontology no longer declares
+  retired:                    # dropped at every start even without prune: they would refuse valid writes
+    - dx_issue_identifier_unique   # issue keys were unique across workspaces; now per workspace
+
+indexes:
+  # From the ontology: @key → uniqueness constraint, @unique → uniqueness constraint,
+  # @index → RANGE index (TEXT index too for the String props below), activity edges → at/sync_id.
+  text_props: [name, title, path, qualified_name, identifier, full_name]
+  fulltext:
+    work_text:
+      labels: [Issue, Task, Comment, Project, Milestone, Artifact, Label, View, Document]
+      props: [title, name, identifier, description, body]
+      analyzer: standard-no-stop-words
+    code_text:
+      labels: [File, Function, Method, Class, Interface, Module, Endpoint, Package, Service, Script, Config]
+      props: [path, name, qualified_name, signature, docstring]
+    chunk_text:
+      labels: [Chunk]
+      props: [text]
+    knowledge_text:
+      labels: [Decision, Problem, Solution, Learning, Concept]
+      props: [title, name, body, description]
+  # HNSW for every vector index (R68): `m` links per node, `ef_construction` build breadth. Neo4j adds
+  # binary quantization and re-scores `expansion`×k candidates with the full vectors. A change here, or
+  # in an index's `dimensions` / `similarity`, makes `graph.apply` drop and rebuild it (vectors stay on nodes).
+  hnsw: { m: 16, ef_construction: 100, expansion: 3.0 }
+  vector:                     # `filter`: also stored in the index, so `SEARCH … WHERE n.ws = $ws` stays in it
+    issue: { label: Issue, prop: embedding, dimensions: 1536, similarity: cosine, filter: [ws] }
+    task: { label: Task, prop: embedding, dimensions: 1536, similarity: cosine, filter: [ws] }
+    comment: { label: Comment, prop: embedding, dimensions: 1536, similarity: cosine, filter: [ws] }
+    chunk: { label: Chunk, prop: embedding, dimensions: 1536, similarity: cosine, filter: [ws] }
+  relationship:               # extra relationship-property indexes
+    - { edge: MemberOfWorkspace, props: [role] }
+    - { edge: Calls, props: [count] }
+    - { edge: DeclaresDependency, props: [scope] }
+
+sync:                         # work-svc → context-svc (R27)
+  work_svc: ${WORK_SVC_URL:-http://127.0.0.1:8100}
+  catch_up_every_s: 30
+  page: 500
+  backfill_order: [workspace, member, team, team_member, project, project_member, milestone, iteration, label,
+                   issue, relation, task, comment, view, attachment, artifact, repository]
+
+sources:                      # repository snapshots (R28)
+  github_app:                 # tokens come from work-svc `secrets.github_token` (it keeps the key, R34)
+    api: ${GITHUB_API_URL:-https://api.github.com}
+  local:                      # dev only: a repository may point at a folder under these roots
+    roots: ${REPO_LOCAL_ROOTS:-}
+  cache_dir: ${REPO_CACHE_DIR:-.cache/repos}
+  keep_snapshots: 2
+  max_resumes: 3              # a job the process never finished is resumed this often, then `error`
+
+code:
+  languages: [python, javascript, typescript, tsx, go, rust, java]
+  max_file_bytes: 1000000
+  chunk_lines: 60
+  chunk_overlap: 10
+  ignore_dirs: [.git, node_modules, .venv, venv, dist, build, target, __pycache__, .tools, .cache,
+                .mypy_cache, .ruff_cache, .pytest_cache, coverage, .next, vendor]
+  ignore_files: ["*.lock", "*.min.js", "*.map", "package-lock.json", "*.png", "*.jpg", "*.svg", "*.ico",
+                 "*.woff*", "*.pdf", "*.zip", "*.gz", ".env", ".env.*"]
+  allow_files: [".env.example"]
+  blobs:
+    bucket: ${CODE_BUCKET:-doublea-code}
+    endpoint: ${MINIO_HOST:-127.0.0.1}:${MINIO_PORT:-9100}
+    access_key: ${MINIO_ACCESS_KEY:-}
+    secret_key: ${MINIO_SECRET_KEY:-}
+
+search:                       # R30: Postgres stays canonical; search is served here
+  legs: [fulltext, graph, vector]   # vector: only for a workspace with embeddings on (see below)
+  rrf_k: 60
+  limit: 20
+  graph_boost: [CommentOn, TaskOf, IssueReferencesFile, ChunkOfFile, DefinesFunction]
+  rerank:                     # after fusion, on the top `candidates` only (R68)
+    candidates: 100
+    weights: { fused: 0.6, semantic: 0.4 }   # semantic: cosine to the query, from Neo4j; absent → fused only
+    closed_penalty: 0.1       # Done / Canceled issues and tasks
+    mmr_lambda: 0.75          # diversity: a hit from a file already shown counts as a near-duplicate
+
+documents:                    # uploads → text → chunks (R77); one Document per content hash (R78)
+  max_bytes: 20971520         # = work-svc's upload limit
+  max_chars: 2000000          # text kept per document
+  chunk_lines: 60
+  chunk_overlap: 10
+  zip_members: 2000           # DOCX / PPTX / XLSX are zip files: limits against zip bombs
+  zip_bytes: 52428800
+  sweep_every_s: 120          # safety net; attachment events kick the worker at once
+
+cache:                        # Redis (R69), shared by context-svc processes; down → misses, never errors
+  redis: redis://${REDIS_HOST:-127.0.0.1}:${REDIS_PORT:-6389}/0
+  embedding_ttl_days: 30      # ctx:emb:  (model, provider, text hash) → float32 vector
+  query_ttl_s: 86400          # ctx:qemb: search queries
+  retry_after_s: 30           # after a Redis error, skip it this long
+
+embeddings:                   # vectors live on the nodes in Neo4j (indexes.vector), one store with the graph
+  provider: ${EMBEDDINGS_PROVIDER:-openai}   # openai: the workspace key from work-svc `secrets.openai_key`; none: off
+  model: text-embedding-3-small
+  dimensions: 1536            # = Vector(n) of `Embedded` in the ontology and indexes.vector
+  batch: 64                   # texts per API call
+  max_chars: 8000             # per text
+  page: 256                   # nodes read per round
+  sweep_every_s: 120          # safety net; ingest and repository indexing kick the embedder at once
+  key_cache_s: 60
+  query_timeout_s: 4          # embedding a search query; slower or failing → search without the vector leg
+  targets:                    # label → props joined into the embedded text (sha256 of it = emb_hash)
+    Issue: [title, description]
+    Task: [title, description]
+    Comment: [body]
+    Chunk: [path, text]
+
+agents:                       # R29: agent reads are Cedar decisions made by work-svc
+  cedar_action: tool.context_read
+  decision_cache_s: 30
+  context_pack:
+    max_items: 40
+    hops: 2
+
+queries: queries/             # stored queries: each file is one named, read-only Cypher query

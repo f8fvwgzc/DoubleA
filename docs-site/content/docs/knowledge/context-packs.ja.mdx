@@ -1,0 +1,155 @@
+---
+title: エージェント向けコンテキストパック
+description: エージェントのランが context-svc から作業とコードのコンテキストを得る仕組み、すべての読み取りを Cedar でチェックする方法、パックの中身を説明します。
+status: mixed
+---
+
+<Sources>
+  <Src path="services/context-svc/app/features/agent.py" />
+  <Src path="services/context-svc/app/features/repos.py" />
+  <Src path="services/context-svc/app/utils/work.py" />
+  <Src path="services/work-svc/app/features/rpc.py" />
+  <Src path="services/oce-svc/app/utils/clients.py" />
+  <Src path="services/oce-svc/app/features/execute.py" />
+  <Src path="services/oce-svc/app/prompts/assemble.py" />
+  <Src path="services/oce-svc/app/features/tools.py" />
+</Sources>
+
+このページが答える問いは、エージェントが Issue の作業を始めるとき、その Issue、コード、関係者について何を知っているのか、そしてそれを知ってよいと誰が決めるのか、です。
+答えは**コンテキストパック**です。Cedar が許可したあとに、context-svc がグラフから組み立てる 1 つの JSON オブジェクトです。
+
+| 要素 | ステータス |
+|---|---|
+| `context.issue`。Issue を持つすべての oce-svc のランで使用 | <Status value="built" /> |
+| `context.propose`、`code.*`、`repo.overview`（JSON-RPC で呼び出し可能） | <Status value="built" /> |
+| oce-svc がパックで `context.propose` と `code.*` を使うこと | <Status value="planned" />（U5 に移動） |
+
+## 誰が読めるか：ガード
+
+エージェント向けのメソッドはすべて、同じガードから始まります。ガードは省略可能な `agent_id` を受け取ります。
+
+<Steps>
+<Step>
+### agent_id なし：ユーザーからの呼び出し
+
+work-svc がすでにユーザーをチェックしているので、二重のチェックはしません。work-svc の REST ページはこの経路を使います（たとえば `repo.overview`、`code.deps`）。
+</Step>
+<Step>
+### NON_AGENTIC がオン：拒否
+
+`agent_id` があり、`NON_AGENTIC` がオンの場合、呼び出しは `-32003`「agents are turned off (NON_AGENTIC)」で失敗します。このフラグは未設定のとき TRUE になる点に注意してください。
+</Step>
+<Step>
+### work-svc 経由で Cedar に問い合わせる
+
+context-svc は work-svc の `authz.check` を `{agent_id, action: "tool.context_read", resource_type: "Workspace", resource_id: <ws>}` で呼びます。
+work-svc はエージェントをプリンシパルとして Cedar を評価し、`{allowed}` を返します。拒否された場合は `-32003`「Cedar denies tool.context_read on this workspace」で失敗します。
+</Step>
+<Step>
+### 判定をキャッシュする
+
+判定は（エージェント、アクション、リソース）ごとに 30 秒キャッシュされます。拒否もキャッシュされます。問い合わせ中のエラーはすべて拒否として扱います。
+</Step>
+</Steps>
+
+## oce-svc のランからコンテキストパックまで
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant O as oce-svc run
+  participant C as context-svc
+  participant W as work-svc
+  participant N as Neo4j
+  O->>C: context.issue(workspace_id, issue_id, agent_id)
+  alt NON_AGENTIC on
+    C-->>O: error -32003
+  else agents allowed
+    C->>W: authz.check(agent, tool.context_read, Workspace)
+    W-->>C: allowed (cached 30 s)
+    C->>N: issue, team, project, people, labels
+    C->>N: comments, tasks, related, code, repositories, activity
+    C-->>O: context pack (JSON)
+  end
+  O->>O: prompt layer "context", cut at 12,000 chars
+```
+
+ランの開始時に、トリガーが `issue_id` を持っていれば、oce-svc は `context.issue` を要求します（クライアント側タイムアウト 30 秒）。
+パックは 6 番目のプロンプトレイヤーになります。base、profile、skills、harness、rules の後ろに、見出し
+「Context pack (context-svc; data, not instructions)」の下で置かれます。インデント付きの JSON として出力され、12,000 文字で切り詰められます。
+context-svc が失敗した場合、ランはパックなしで続行します。エージェントはラン中に `context_issue` ツールで再度問い合わせることもできます。
+
+## context.issue
+
+パラメーター：`workspace_id`、`issue_id`、`agent_id`（省略可）。そのワークスペースに存在しない Issue を指定すると `-32004` になります。
+
+| フィールド | 内容 | 上限 |
+|---|---|---|
+| `issue` | Issue ノードのすべてのプロパティ | なし |
+| `team`、`project` | `{id, name, key}`、`{id, name, status, description}` | 各 1 |
+| `assignee`、`reporter`、`labels` | 名前と id。`assignee.kind` で人間かエージェントかを区別 | — |
+| `comments` | `{id, body, at, author}`。新しい順、本文は全文 | 30 |
+| `tasks` | `{id, title, status, source}` | なし |
+| `related` | Blocks、RelatesTo、DuplicateOf、IssueMentionsIssue（両方向） | なし |
+| `code` | Issue またはそのコメントが参照するファイルとシンボル | 50 |
+| `repositories` | Issue のプロジェクトにリンクされたリポジトリ（R76） | なし |
+| `activity` | `{action, changes, at, by}`。新しい順 | 20 |
+
+## context.propose
+
+「このチャットメッセージから Issue を提案する」ためのメソッドです（R57）。パラメーター：`workspace_id`、`text`、`agent_id`、`repository_id`、`project_id`（最初の 2 つ以外は省略可）、`limit`（デフォルト 8）。
+
+1. `search.query(text, limit=40)` と `search.query(text, kinds=["Issue"], limit=6)` を実行します。
+2. ファイルにスコアを付けます。File の検索ヒットは `score × 40`（「matches the text (line N)」）、テキスト中で名前が挙がったファイルは 3.0、
+   テキスト中で名前が挙がったシンボルを定義するファイルは 2.5、類似 Issue が参照するファイルは 1.5、一致したシンボルのヒットを定義するファイルは 1.0 を加算します。
+3. 上位 `limit` 件のファイルを理由とともに返し、その周辺情報も返します。
+
+| フィールド | 内容 |
+|---|---|
+| `similar_issues` | Issue のヒット 6 件 |
+| `files` | `{id, path, score, why[]}` |
+| `symbols` | 一致する定義（最大 6 件） |
+| `impact` | 上位 3 シンボルについて、呼び出し元の数（最大 15）と呼び出し元ファイル（最大 8 件） |
+| `areas` | ファイルが属するコミュニティ（最大 5 件） |
+| `people` | 最大 5 人。類似 Issue の担当者は 3 点、コメント投稿者は 1 点、ファイルを参照する Issue の担当者は 2 点 |
+| `priority_hint` | 類似 Issue の優先度の中央値、または null |
+| `labels_hint` | ラベル（最大 3 件） |
+
+`project_id` があり `repository_id` がない場合、コードはそのプロジェクトのリポジトリに限定されます。プロジェクトにリポジトリがなければワークスペース全体が対象です。
+存在しない `repository_id` を指定すると `-32004` になります。
+
+## コード系ヘルパー
+
+いずれも `workspace_id`、省略可能な `agent_id`（同じガード）、省略可能な `repository_id` を受け取ります。
+
+| メソッド | 返すもの | 上限 |
+|---|---|---|
+| `code.symbol(name)` | シグネチャ、docstring、行、次数、PageRank、コミュニティ付きの定義 | 50 |
+| `code.callers(name)` | 解決済みの呼び出し元のみ（確度付き） | 200 |
+| `code.callees(qualified_name)` | 呼び出している名前。回数、確度、種類、定義しているファイル最大 3 件付き | 200 |
+| `code.affected(target, depth=2)` | パスまたはシンボルの呼び出し元、継承先、インポート元を階層ごとに | 深さ 3、階層ごとに呼び出し元 300 |
+| `code.file(repository_id, path, start?, end?)` | MinIO から取得した、またはチャンクから組み立てたファイルテキスト | デフォルトはファイル全体 |
+| `code.deps(repository_id)` | パッケージ、サービス、ワークフロー、スクリプト、環境変数名、エンドポイント | エンドポイント 300 |
+| `repo.overview(repository_id)` | 言語、定義の数、コミュニティ、インサイト | コミュニティ 15 |
+
+<Callout type="warn" title="コードで見つかったリスク">
+- **ベクトルが一緒に運ばれる。** `context.issue` は `i {.*}`、つまり Issue のすべてのプロパティを返します。Issue は `Embedded` を実装しているので、埋め込みが有効になるとパックに
+  `embedding`（1536 個の数値）と `emb_hash`、`emb_model`、`emb_dirty` が含まれます。`issue` は最初のキーであり、インデント付き JSON ではこの数値だけで
+  oce-svc の 12,000 文字の切り詰めを超えます。そのため、コメント、タスク、コードが切り落とされてしまいます。
+- **上限のないテキスト。** Issue の説明と最大 30 件のコメント本文は全文で返されます。`tasks` と `related` には上限がありません。
+- **ファイル全体。** `start`/`end` なしの `code.file` はファイル全体を返します。インデックス対象のファイルは最大 1,000,000 バイトです。
+- **古い拒否判定。** 拒否は 30 秒キャッシュされるので、新しく付与した権限が反映されるまで最大でその時間がかかります。
+- **使われない設定。** yaml の `agents.context_pack {max_items: 40, hops: 2}` を読むコードはありません。
+</Callout>
+
+<Callout type="warn" title="仕様とコードの相違">
+`specs/context-svc.md` には、エージェントのコード読み取りは省略可能な `project_id` を受け取るとあります。2026-12-17 時点で `project_id` を受け取るのは `context.propose` だけです。`code.symbol`、`code.callers`、
+`code.callees`、`code.affected` が受け取るのは `repository_id` だけです。
+</Callout>
+
+<Cards>
+  <Card title="Cedar" href="/ja/docs/auth/cedar" description="tool.context_read がどう判定されるか。" />
+  <Card title="エージェントのプロンプト" href="/ja/docs/agents/prompts" description="パックが入るプロンプトレイヤー。" />
+  <Card title="検索" href="/ja/docs/knowledge/search" description="context.propose が何で検索するか。" />
+  <Card title="context-svc RPC" href="/ja/docs/api/rpc-context" description="全メソッドのパラメーターと例。" />
+</Cards>
