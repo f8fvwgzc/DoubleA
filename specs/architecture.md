@@ -14,6 +14,7 @@ context-svc :8101          oce-svc :8102 ── OpenClaw Enterprise (R88, OCC AP
 ```
 
 - The browser talks **only** to work-svc. work-svc calls the other two.
+- Other projects call oce-svc's `/v1` with their own key (R91, [oce-control-api.md](oce-control-api.md)); DoubleA itself does not use it.
 - `/rpc` (JSON-RPC 2.0) is service-to-service only; the ingress never routes it.
 - work-svc writes graph changes to context-svc in the background (fire and forget, logged on failure).
 - Realtime: every write appends to `activity_log` and publishes on Redis `ws:<workspace_id>`;

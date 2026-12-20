@@ -27,7 +27,7 @@ CREDITS = (
     "OpenAI says this workspace's key has no credits left: add credits at platform.openai.com (Billing), "
     "then try again"
 )
-WRONG_KEY = "OpenAI refused this workspace's key: update it in Organization settings → OpenAI"
+WRONG_KEY = "OpenAI refused the key: save a working one (in DoubleA: Organization settings → OpenAI)"
 RATE_LIMITED = "OpenAI is rate-limiting this workspace's key: slow down and try again in a minute"
 NOT_REACHABLE = "OpenAI is not reachable right now: try again"
 TOO_SLOW = "OpenAI did not answer in time: try again"

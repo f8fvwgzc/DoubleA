@@ -4,6 +4,8 @@ Called by a scheduler worker that already holds the run's concurrency slot (app/
 
 The run is claimed first (queued → running, only if it is still queued) and its control channel is open before
 anything slow starts, so a Stop during a deploy wait ends the run and a run canceled in the queue never starts.
+Every later write of the status is conditional too: a run ends once. Its end is written also when Redis is away, and
+tried again while Postgres is, because the work is done (a branch may be pushed).
 Errors are redacted before they are logged, stored or sent as events.
 """
 
@@ -22,21 +24,24 @@ from sqlalchemy import select, update
 
 from ..config import settings
 from ..db import Session
-from ..models import Agent, HarnessProfile, PromptVersion, Run, Skill
+from ..models import ACTIVE, Agent, HarnessProfile, PromptVersion, Run, Skill, Space
 from ..prompts.assemble import assemble
 from ..runners import codex, oce
 from ..runners.base import HOLD_MAX_S, Control, RunContext, Stopped
-from ..utils import clients, models
+from ..utils import clients, models, spaces
 from ..utils.events import Emitter
-from ..utils.redact import Redactor
+from ..utils.redact import MASK, Redactor
 from ..utils.redis import k, redis
+from . import authz, repositories
 from . import tools as tool_bridge
+lazy from . import task_engine
 
 log = logging.getLogger("oce.execute")
 RUNNERS = {"oce": oce.execute, "codex": codex.execute}
 LIVE: dict[str, RunContext] = {}  # runs executing in this instance; /mcp uses their tool context
 # Expected refusals (OCE not reachable, no key or model, settings changing): one log line, no traceback
 REFUSED = (oce.NotConnected, models.ModelError, models.ModelUnavailable)
+END_PAUSES_S = (1, 2, 4, 8, 15, 30)  # between the tries to store the end of a run
 
 
 def input_text(kind: str, inp: dict) -> str:
@@ -97,7 +102,9 @@ async def _load(run: Run) -> tuple[dict, dict, str, list[dict]]:
     async with Session() as db:
         agent = await db.get(Agent, run.agent_key)
         if agent is None or agent.status != "active":
-            raise RuntimeError(f"agent '{run.agent_key}' is missing or disabled")
+            raise RuntimeError(
+                f"agent '{spaces.shown(run.workspace_id, run.agent_key)}' is missing or disabled"
+            )
         harness = await db.get(HarnessProfile, run.harness_key)
         pv = await db.scalar(select(PromptVersion).where(PromptVersion.agent_key == agent.key,
                                                          PromptVersion.version == agent.prompt_version))  # fmt: skip
@@ -110,12 +117,47 @@ async def _load(run: Run) -> tuple[dict, dict, str, list[dict]]:
         return as_dict(agent), as_dict(harness), (pv.body if pv else ""), [as_dict(s) for s in skills]
 
 
-async def _set(run_id: uuid.UUID, **values) -> None:
+async def _set(run_id: uuid.UUID, **values) -> bool:
+    """Change a run that goes on. False: it has ended, and nothing was written."""
     async with Session() as db:
-        run = await db.get(Run, run_id)
-        for key, v in values.items():
-            setattr(run, key, v)
+        res = await db.execute(update(Run).where(Run.id == run_id, Run.status.in_(ACTIVE)).values(**values))
         await db.commit()
+        return bool(res.rowcount)
+
+
+async def _store_end(run_id: uuid.UUID, **values) -> bool:
+    for pause in END_PAUSES_S:
+        try:
+            return await _set(run_id, **values)
+        except Exception as e:  # noqa: BLE001  (Postgres is away: a finished run is worth waiting for)
+            log.warning("run %s: its end could not be stored yet: %s", run_id, type(e).__name__)
+            await asyncio.sleep(pause)
+    return await _set(run_id, **values)
+
+
+def storable(v):
+    """Without NUL characters: Postgres takes none, neither in a text nor in JSON."""
+    if isinstance(v, str):
+        return v.replace("\0", "")
+    if isinstance(v, dict):
+        return {storable(key): storable(x) for key, x in v.items()}
+    return [storable(x) for x in v] if isinstance(v, list) else v
+
+
+def clean_result(result: dict, redactor: Redactor) -> dict:
+    """The result without secrets. From a patch only the known ones are cut: the patterns for unknown ones also match
+    ordinary words, and a changed line breaks the patch."""
+    out = redactor.value({key: v for key, v in result.items() if key != "patch"})
+    if patch := result.get("patch"):
+        out["patch"] = patch
+        for secret in redactor.secrets:
+            out["patch"] = out["patch"].replace(secret, MASK)
+        if out["patch"] != patch:
+            out["git"] = {
+                **(out.get("git") or {}),
+                "patch_error": f"the patch held a secret: it reads {MASK} now",
+            }
+    return storable(out)
 
 
 async def _claim(run_id: uuid.UUID) -> bool:
@@ -190,8 +232,15 @@ async def end_lease(route) -> None:
         log.warning("could not end an agent lease: %s", type(e).__name__)
 
 
-async def _credentials(run: Run, token: str) -> dict:
-    """Code runs on a repository: a repo-scoped GitHub token from work-svc (Cedar `tools.write` on the project)."""
+async def _credentials(run: Run, token: str, space: Space | None = None) -> dict:
+    """Code runs on a repository: a repo-scoped GitHub token from work-svc (Cedar `tools.write` on the project), or
+    the repository that the control namespace holds (R91)."""
+    if space is not None:
+        return (
+            await repositories.credentials(space, run.trigger.get("repository"))
+            if run.runner == "codex"
+            else {}
+        )
     if run.runner != "codex" or not run.trigger.get("repository_id"):
         return {}
     return await clients.as_agent("secrets.run_credentials", token,
@@ -215,10 +264,11 @@ async def execute(run_id: uuid.UUID) -> None:
         claimed = await _claim(run_id)
         if not claimed:
             return  # canceled while queued: `runs.control` already wrote the end of this run
-        if not token:
+        space = await spaces.get(run.workspace_id)
+        if not token and space is None:  # a control namespace's run has no token: it never calls work-svc
             raise RuntimeError("run token expired before the run started; start it again")
         agent, harness, profile, skills = await _load(run)
-        creds = await _credentials(run, token)
+        creds = await _credentials(run, token or "", space)
         redactor.add(await _model_key(str(run.workspace_id)))  # known before any error can name it
 
         async def deploying(model: str, effort: str | None, reason: str = "starting") -> None:
@@ -237,11 +287,12 @@ async def execute(run_id: uuid.UUID) -> None:
             if issue_id
             else None
         )
-        allowed = tool_bridge.available(run.rules, agent["can_propose_agents"])
+        allowed = await tool_bridge.for_run(run.workspace_id, agent, run.rules)
         prompt = assemble(kind=run.kind, agent_name=agent["name"], profile_body=profile, skills=skills,
                           harness=harness, rules=run.rules, tool_names=prompt_tool_names(run.runner, allowed),
-                          context_pack=pack, input_text=input_text(run.kind, run.input))  # fmt: skip
-        tool_ctx = tool_bridge.ToolCtx(run_id, str(run.workspace_id), run.agent_key, str(run.agent_user_id), token,
+                          context_pack=pack, input_text=input_text(run.kind, run.input),
+                          space=space is not None)  # fmt: skip
+        tool_ctx = tool_bridge.ToolCtx(run_id, str(run.workspace_id), run.agent_key, str(run.agent_user_id), token or "",
                                        run.kind, run.trigger, max_calls=harness["max_tool_calls"])  # fmt: skip
         session_key = session_key_of(run)
         ttl = int(harness["timeout_s"] + HOLD_MAX_S + 600)
@@ -259,6 +310,9 @@ async def execute(run_id: uuid.UUID) -> None:
                          redactor=redactor, control=control, session_key=session_key, trigger=run.trigger,
                          input=run.input, secrets={**creds, "mcp_key": mcp_key}, route=route,
                          result=tool_ctx.result, created_at=run.created_at, on_status=on_status)  # fmt: skip
+        if space is not None:
+            ctx.space = space
+            tool_ctx.guard = authz.tool_guard(space, ctx)
         LIVE[str(run_id)] = ctx
         await _set(run_id, prompt_hash=prompt.hash, prompt_version=agent["prompt_version"],
                    session_key=session_key[:300], model=route.model, effort=route.effort)  # fmt: skip
@@ -289,15 +343,22 @@ async def execute(run_id: uuid.UUID) -> None:
         LIVE.pop(str(run_id), None)
         await control.close()
         await end_lease(route)
-        await r.delete(k("mcp", mcp_key), k("run", run_id, "secrets"))
+        with contextlib.suppress(Exception):  # Redis down: the keys end by themselves
+            await r.delete(k("mcp", mcp_key), k("run", run_id, "secrets"))
     if claimed is None:  # then the failure is still written, unless the run was canceled meanwhile
         claimed = await _claim(run_id)
     if not claimed:
         return
-    output = redactor.text(ctx.text if ctx else "")
-    result = redactor.value(ctx.result if ctx else {})
-    await _set(run_id, status=status, error=error, output=output[:100_000], result=result,
-               thread_id=ctx.thread_id if ctx else None, finished_at=datetime.now(UTC))  # fmt: skip
+    output, error = storable(redactor.text(ctx.text if ctx else "")), storable(error)
+    result = clean_result(ctx.result if ctx else {}, redactor)
+    if not await _store_end(run_id, status=status, error=error, output=output[:100_000], result=result,
+                            thread_id=ctx.thread_id if ctx else None, finished_at=datetime.now(UTC)):  # fmt: skip
+        log.warning("run %s was marked as lost before its end (%s) could be stored", run_id, status)
+        return
+    result.pop("patch", None)  # it can be large: it is in the run's result
+    # with Redis down, whoever follows the run gets its end from Postgres (events.follow)
     await emit(
         "run.finished", {"status": status, "error": error, "output": output[:20_000], "result": result}
     )
+    if run.trigger.get("task_group"):
+        task_engine.wake()

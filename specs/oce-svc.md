@@ -1,7 +1,8 @@
 # oce-svc (phase 5)
 
 The agent runtime. Chat and planning go to **OpenClaw Enterprise** (OCE, R88); code tasks run on the
-**Codex app-server**. Only work-svc calls it. Off when `NON_AGENTIC=TRUE`.
+**Codex app-server**. In DoubleA only work-svc calls it. Other projects use its control API `/v1` (R91:
+[oce-control-api.md](oce-control-api.md), [OCE-API.md](../services/oce-svc/docs/OCE-API.md)). Off when `NON_AGENTIC=TRUE`.
 Each workspace is an OCE Namespace `dw-<workspace id>` with its OpenAI key as a Credential Source. **Every active
 DoubleA agent is one OCE Agent** in it, named by the agent key, with its own model and effort (R90; R88 step 3 had
 one Agent per enabled model + effort, shared by all agents). The Agent is made when the agent is saved, deployed
@@ -28,7 +29,7 @@ browser ─► F5 ingress ─► work-svc :8100   REST, Cedar, users/agents, sec
                   └──── tool calls ──► oce-svc tool bridge ─► work-svc /rpc   (agent run token → Cedar)
                                                            └► context-svc /rpc (context packs, R29; knowledge
                                                               search + graph neighbors, R90)
-       oce-svc also: run queue + workers (at least MAX_RUNS_PER_WORKSPACE + 1) + slots (Redis), live control
+       oce-svc also: run queue + workers (more than one workspace may hold) + slots (Redis), live control
        (pub/sub), events (Redis stream + Postgres),
        model router (R59: only the models the workspace admin enabled; settings generation in Redis),
        OCE sync + reconcile/idle loops (R88, R90: Namespaces, keys, one Agent per agent in OCC; oce.occ_* tables;
@@ -98,15 +99,18 @@ services/oce-svc/
   app/scheduler.py   queue, workers, slots, leases, recovery     app/seeds.py  default harness + skills, no agents (R89)
   app/features/      registry, runs, execute, proposals (R32), tools (bridge), platform_tools, context_tools
                      (R90: knowledge_search, graph_neighbors), web_tools, model_sync, mcp, stream, rpc
+  app/control/       /v1 for other projects (R91): auth, namespaces, agents, catalog, runs, tasks, bootstrap
   app/runners/       base.py (run context, control, the held timeout), oce.py (R88: OCC chat), approval.py,
-                     codex.py, appserver.py (stdio client), repo.py (git)
+                     codex.py, appserver.py (stdio client), repo.py (git),
+                     safe_git.py (git in folders that an agent wrote), disk.py (SANDBOX_DISK)
   app/prompts/       assemble.py, enhancer.py, templates/*.md
   app/utils/         clients (work-svc, context-svc), redis, events, models (router), redaction,
                      occ (OCC client), occ_resources / occ_store / occ_ops / occ_sync (R90: one Agent per agent),
                      occ_agents / occ_deploy / occ_locks (slots, deploys, locks and leases),
                      openai_text (the prompt improver's direct OpenAI call)
   migrations/        Alembic (schema oce)
-  docs/              api.md, runs.md, harness.md, prompts.md, oce.md, codex.md, data.md
+  manifests/         Kubernetes: base, data (Postgres, Redis), scale (R91)
+  docs/              OCE-API.md (for other projects), api.md, runs.md, harness.md, prompts.md, oce.md, codex.md, data.md
   tests/
 ```
 

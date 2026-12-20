@@ -136,7 +136,11 @@ def reason(error: dict | None, name: str, model: str) -> str:
     if code == "FORBIDDEN":
         return "OpenClaw Enterprise does not let OCC_API_KEY deploy this agent: the key needs operate on the Agent"
     if "AUTHENTICATION" in code.upper() or "AUTHENTICATION" in detail.upper():
-        return "OpenAI refused the key: save a working key in Organization settings"
+        return "OpenAI refused the key: save a working one (in DoubleA: Organization settings → OpenAI)"
+    if (
+        code == "RUNTIME_MODEL_PROBE_TIMEOUT"
+    ):  # OCC's network policy: its agents reach public addresses on 443 only
+        return f"{name} could not start: OpenAI did not answer it. OpenClaw Enterprise reaches a base URL only when it is public, on port 443"
     if code == "NOT_CONNECTED":
         return str(e.get("message") or "OpenClaw Enterprise is not reachable")
     return (

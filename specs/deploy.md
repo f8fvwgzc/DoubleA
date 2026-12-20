@@ -1,6 +1,18 @@
-# Deploy (later — Operations phase)
+# Deploy
 
-Not built yet. Create these only when we reach the deploy phase.
+**Built (R91):** oce-svc with OpenClaw Enterprise on any Kubernetes, completely configured by one command:
+`make oce-k8s CMD=up`. Manifests: `services/oce-svc/manifests/`, installer: `scripts/oce_k8s/`, guide:
+[OCE-API.md](../services/oce-svc/docs/OCE-API.md#deploy). It takes OCE's published images (channel `latest`, pinned by
+digest), not the commit of the local development cluster. Checked on 2026-12-20 on a new k3d cluster.
+
+| Namespace | Holds |
+|---|---|
+| `oce-system` | OpenClaw Enterprise |
+| `oce-svc` | oce-svc, `oce-tenants`, one Pod per Codex run |
+| `oce-data` | Postgres and Redis, unless `OCE_DATA=external` |
+| `oce-<15 hex>` | OCE's agents, one namespace per control namespace |
+
+**Later (Operations phase)**, for the rest of DoubleA. Create these only when we reach it:
 
 ```
 services/<svc>/manifests/     each service owns its k8s yaml (Deployment, Service, HPA)
@@ -45,7 +57,7 @@ target (any Kubernetes, Argo CD, AKS) are planned; nothing runs there.
 | 4 | Podman engine | no: the scripts hardcode Docker (`scripts/oce-up.sh`, `Makefile:4`) | OCE: rootful Podman only (`OCE/docs/guides/deploy/local-kubernetes-podman.md:24-64`) | same as 1 |
 | 5 | OCE SSH Compute | no: it has no model Credential Sources (`OCE/docs/reference/drivers/ssh-compute.md:19-29`) | — | — |
 | 6 | Linux AMD64 + OpenShell | later: not on Apple Silicon (`services/oce-svc/docs/oce.md:35`) | `OCE/docs/guides/deploy/local-setup.md:81-115` | password + CA; Keycloak not supported |
-| 7 | Any Kubernetes: Helm via `occ installation install` | planned | `OCE/docs/guides/deploy/production-installation.md:244-253` | password, then OIDC |
+| 7 | Any Kubernetes: Helm | **yes** (R91), for oce-svc without the rest of DoubleA | `make oce-k8s CMD=up` ([guide](../services/oce-svc/docs/OCE-API.md#deploy)) | password, then OIDC |
 | 8 | Argo CD | planned; direct Argo ownership is experimental (`OCE/docs/guides/deploy/argocd.md:3-15`) | Argo for dependencies, `occ` for OCC | same as 7 |
 | 9 | AKS | our cloud target; for OCE it is a preview, not verified live (`OCE/docs/guides/deploy/kubernetes.md:16-20`) | row 7 on AKS | Entra as OIDC, v2 issuer (`OCE/docs/guides/deploy/oidc-sign-in.md:58`) |
 | 10 | EKS / GKE / OpenShift | not our targets; EKS has OCE's only cloud recipe, for evaluation (`eks-openshell-setup.md:11-12`) | OCE guides | OIDC or Google |
@@ -106,9 +118,9 @@ Kubernetes and cloud must-haves (all planned):
   `OCC_API_KEY` from a Secret. Today `k8s/apps/services.yaml:94-99` has neither. Its `DATABASE_URL` is not read by
   `services/oce-svc/app/config.py:18-23`.
 - Each `dw-<ws>` Namespace needs 3 tenant RoleBindings, made outside OCE, before it is `ready`
-  (`OCE/docs/guides/deploy/production-agents.md:69-76`). That needs a binder, or `existingNamespace` (`OCE/docs/reference/namespaces.md:76-99`).
-- Codex runs use `docker run -i` (`services/oce-svc/app/runners/codex.py:40-54`). On k8s they need an attachable Pod, a shared
-  volume and RBAC.
+  (`OCE/docs/guides/deploy/production-agents.md:69-76`). With R91 the Pod `oce-tenants` makes
+  them, in OCE's own namespaces only (`services/oce-svc/manifests/base/tenants.yaml`).
+- Codex runs: a container per run locally, a Pod per run on Kubernetes (`SANDBOX_DRIVER`, R91).
 
 Doc drift left: `AGENTS.md:16` (no k3d exception yet, unlike the `specs/local-dev.md` header; waits for the user's approval)
 and `r88-step3-design.md:292` (says `KEY_FILE` and a Console-issued key; the script reads `OCC_KEY_FILE`, and the Console

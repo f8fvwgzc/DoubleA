@@ -22,6 +22,7 @@ if [[ -f .env ]]; then
   ensure OCE_PG_PASSWORD "$(rand)"
   ensure JWT_SECRET "$(rand 32)"
   ensure SECRETS_KEY "$(fernet)"
+  ensure OCE_ADMIN_KEY "$(rand 32)"
   exit 0
 fi
 sed \
@@ -32,5 +33,6 @@ sed \
   -e "s|^SEED_PASSWORD=.*|SEED_PASSWORD=dev-$(rand 4)|" \
   -e "s|^OCE_PG_PASSWORD=.*|OCE_PG_PASSWORD=$(rand)|" \
   -e "s|^SECRETS_KEY=.*|SECRETS_KEY=$(fernet)|" \
+  -e "s|^OCE_ADMIN_KEY=.*|OCE_ADMIN_KEY=$(rand 32)|" \
   .env.example > .env
 echo "made .env (dev logins: SEED_* lines)"

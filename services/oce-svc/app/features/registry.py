@@ -26,21 +26,20 @@ from ..db import Session
 from ..models import Agent, HarnessProfile, PromptVersion, Skill
 from ..prompts import enhancer
 from ..prompts.assemble import render_profile, sha
-from ..utils import models, occ, openai_text
-from .catalog import KEY, HarnessIn, SkillIn  # noqa: F401  (it also registers skills.* and harness.*)
+from ..utils import models, occ, openai_text, spaces
+from .catalog import CONFLICT, KEY, HarnessIn, SkillIn  # noqa: F401  (registers skills.*, harness.*)
 from .execute import as_dict
 from .rpc import not_found, rpc
 lazy from ..utils import occ_agents, occ_resources, occ_store, occ_sync
 
 log = logging.getLogger("oce.registry")
 
-CONFLICT = -32009
 UNAVAILABLE = -32013  # work-svc answers 503
 SYNC_WAIT_S = 90.0  # below work-svc's RPC timeout (120 s); a slower sync goes on in the background
 ENHANCE_TIMEOUT_S = 100  # the same: the improver's caller always gets our answer, not a timeout of its own
 # what `_put_back` restores on a row that existed before a save that OCE did not take
 KEPT = ("name", "description", "kind", "status", "harness_key", "skills", "prompt_version", "can_propose_agents",
-        "workspace_id", "model", "effort")  # fmt: skip
+        "workspace_id", "model", "effort", "tools", "plugins")  # fmt: skip
 NOT_TAKEN = "OpenClaw Enterprise did not take the agent"
 STILL_SYNCING = "OpenClaw Enterprise is still working on this workspace"
 SET_UP_OPENAI = "Set up OpenAI first (Organization settings → OpenAI)"
@@ -65,6 +64,8 @@ class AgentIn(BaseModel):
     model: str | None = Field(default=None, max_length=120)
     effort: str | None = Field(default=None, pattern=r"^(none|minimal|low|medium|high|xhigh|max)$")
     can_propose_agents: bool | None = None
+    tools: list[str] = []  # R91, only used in a control namespace (control/agents.py)
+    plugins: list[str] = []
 
 
 def agent_out(a: Agent, pv: PromptVersion | None = None) -> dict:
@@ -121,8 +122,8 @@ def check_model(conf: dict, model: str | None, effort: str | None) -> None:
     workspace default model when no model is chosen)."""
     enabled = {m["id"]: m for m in conf.get("models") or [] if m.get("id")}
     if model is not None and model not in enabled:
-        raise RpcError(INVALID_PARAMS, f"model '{model}' is not enabled: enable it in Organization settings → "
-                                       "OpenAI, or choose another model")  # fmt: skip
+        raise RpcError(INVALID_PARAMS, f"model '{model}' is not enabled: enable it {models.where(conf)}, or choose "
+                                       "another model")  # fmt: skip
     if effort is None:
         return
     m = enabled.get(model or conf.get("default_model") or "") or next(iter(enabled.values()), None)
@@ -191,6 +192,7 @@ async def save(a_in: AgentIn, ws: str, conf: dict, created_by: str | None = None
         a.name, a.description, a.harness_key = a_in.name, a_in.description, a_in.harness_key
         a.skills, a.kind, a.status, a.can_propose_agents = a_in.skills, a_in.kind, "active", flag
         a.workspace_id, a.model, a.effort = uuid.UUID(ws), model, effort
+        a.tools, a.plugins = a_in.tools, a_in.plugins
         # a row of another workspace: its prompt is not ours, so this save always makes its own version
         cur, made = (await _current(db, a) if a.prompt_version and not took else None), None
         if cur is None or cur.hash != sha(body):
@@ -276,6 +278,10 @@ async def agents_upsert(
     if new is not None and not isinstance(new, bool):
         raise RpcError(INVALID_PARAMS, "new must be true or false")
     a_in, ws = AgentIn.model_validate(agent), _ws(workspace_id)
+    named = {a_in.key, a_in.harness_key, *a_in.skills}
+    async with Session() as db:
+        if theirs := named - await spaces.shared(db, named):
+            raise RpcError(INVALID_PARAMS, f"used by a control namespace: {', '.join(sorted(theirs))}")
     conf = await models.workspace_conf(ws)
     out, undo = await save(a_in, ws, conf, created_by, bool(new))
     res = await _sync(ws)
@@ -344,7 +350,7 @@ async def agents_enhance_prompt(
     async with Session() as db:
         if key and (a := await db.get(Agent, key)) and (pv := await _current(db, a)):
             current, old_body, name = pv.profile, pv.body, name or a.name
-        skills = list((await db.execute(select(Skill.key))).scalars())
+        skills = sorted(await spaces.shared(db, (await db.execute(select(Skill.key))).scalars()))
     text = enhancer.request_text(description, name, current, skills)
     try:
         async with asyncio.timeout(ENHANCE_TIMEOUT_S):

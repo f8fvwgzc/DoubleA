@@ -25,8 +25,10 @@ class AppServerError(Exception):
 
 
 class AppServer:
-    def __init__(self, argv: list[str], env: dict[str, str], on_notify: Notify, on_request: Serve):
-        self.argv, self.env = argv, env
+    def __init__(self, argv: list[str], env: dict[str, str], on_notify: Notify, on_request: Serve,
+                 preamble: bytes = b""):  # fmt: skip
+        # preamble: written first (runners/sandbox.py)
+        self.argv, self.env, self.preamble = argv, env, preamble
         self.on_notify, self.on_request = on_notify, on_request
         self.proc: asyncio.subprocess.Process | None = None
         self._ids = itertools.count(1)
@@ -41,6 +43,8 @@ class AppServer:
             *self.argv, env=self.env, limit=LINE_LIMIT,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )  # fmt: skip
+        if self.preamble:
+            self.proc.stdin.write(self.preamble)
         self._tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._read_err())]
 
     async def _send(self, msg: dict) -> None:
@@ -123,3 +127,5 @@ class AppServer:
                     await self.proc.wait()
         for t in self._tasks:
             t.cancel()
+        with contextlib.suppress(TimeoutError):  # an approval that waited for a person closes itself now
+            await asyncio.wait_for(asyncio.gather(*self._tasks, return_exceptions=True), grace_s)

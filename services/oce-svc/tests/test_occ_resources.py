@@ -162,6 +162,7 @@ def test_deploy_failure_texts():
     assert R.reason({"code": "DEPLOY_TIMEOUT"}, "Planner", "m") == (
         "Planner could not start in OpenClaw Enterprise (DEPLOY_TIMEOUT): try again"
     )
+    assert "public, on port 443" in R.reason({"code": "RUNTIME_MODEL_PROBE_TIMEOUT"}, "Planner", "m")
     assert R.error_of(None)["code"] == "DEPLOY_FAILED"
     leaked = R.error_of({"code": "E", "message": f"bad key {KEY}"})
     assert KEY not in json.dumps(leaked)

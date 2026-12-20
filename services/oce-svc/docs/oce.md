@@ -4,6 +4,9 @@ Chat, propose and plan runs (runner `oce`) run on OpenClaw Enterprise (OCE). oce
 plane OCC (HTTP, `OCC_URL`, header `x-api-key: OCC_API_KEY`). Codex code runs are unchanged: own sandbox container,
 tools over `/mcp` ([codex.md](codex.md)).
 
+> **Another project, or Kubernetes?** [OCE-API.md](OCE-API.md) (R91). A namespace made through `/v1` is synced by the
+> same code as a workspace: wherever this page says workspace, read namespace.
+
 **Every active DoubleA agent is one Agent in OCE (R90).** It has its own Configuration, lives in its workspace's
 Namespace and is named by the agent key. It is made when the agent is saved, deployed when a run first needs it, and
 removed when the agent is disabled. R88 step 3 kept one Agent per enabled model and effort, shared by all agents;
@@ -14,7 +17,8 @@ built), [r90-agents-in-oce-design.md](../../../aidlc-docs/construction/plans/r90
 
 **Not yet checked live.** R88 tried Namespaces, keys, Configurations, Agents and deploys against a real local OCC
 (2026-12-17). The deploy stopped at OCE's startup model check because the workspace's OpenAI account had no credits,
-so no chat turn has run on OCE yet. R90 was checked against the real OCC through the app (2026-12-17, list in
+so no chat turn has run on that OCC. R91 ran one on 2026-12-20: OCE's published `latest` images on a new k3d
+cluster, through `/v1`, with a fake OpenAI endpoint. The real OpenAI API is still untried. R90 was checked against the real OCC through the app (2026-12-17, list in
 [the R90 plan](../../../aidlc-docs/construction/plans/r90-agents-in-oce.md)): the migration and the first reconcile,
 create / edit / disable of an agent, `agents.entries.main.description` at save, a `${...}` text in a description
 stored escaped, and a failed deploy that leaves no pod. Still unverified: the Console page itself (it needs the
@@ -240,7 +244,7 @@ OCC error bodies are `{error: {code, message}, meta: {requestId}}`. Keys never a
 masks `OCC_API_KEY` and, on a chat, the workspace's model key (in SSE errors and non-200 bodies); a failed run is
 logged as redacted text plus the traceback frames, never the raw exception.
 - OCC not set up: "OpenClaw Enterprise is not configured: OCC_URL and OCC_API_KEY (make oce-key, then stop and
-  start oce-svc)"; not running: "OpenClaw Enterprise is not reachable (make oce-up)".
+  start oce-svc)"; not running: "OpenClaw Enterprise is not reachable: try again in a minute (development: make oce-up)".
 - `OCC_URL` and `OCC_API_KEY` are read once per process. After `make oce-key`, stop and start oce-svc (`make oce`).
 - **No OpenAI credits** (seen live): the deploy fails at OCE's startup model check, `RUNTIME_MODEL_PROBE_FAILED` with
   cause `PROBE_STATUS` / `billing` (OpenAI 429 `insufficient_quota`). The Agent turns `failed`, `system.status`
@@ -269,7 +273,7 @@ sees another workspace's agents):
 {"oce": {"connected": true, "occ_url": "http://127.0.0.1:3000", "health": "ok", "installation_id": "…",
          "console_url": "https://console…/console/agents?namespace=ns_…",
          "namespace": {"id": "ns_…", "name": "dw-0193…"}},
- "sandbox_image": "doublea-sandbox:0.177.4", "openai_key_fallback": false, "workers": 5,
+ "sandbox_image": "doublea-sandbox:0.177.4", "openai_key_fallback": false, "workers": 9,
  "slots": {"max": 2, "running": 1},
  "models": [{"id": "gpt-5.6-terra", "efforts": ["low", "medium", "high"], "default_effort": "medium", "default": true}],
  "agents": [{"key": "planner", "name": "Planner", "model": "gpt-5.6-terra", "effort": "medium",
@@ -290,7 +294,7 @@ sees another workspace's agents):
   `in_flight`: runs using it (null if Redis is down).
 - `slots.max` is `OCE_MAX_RUNNING_AGENTS`; `slots.running` counts running or deploying Agents over every workspace
   (a count only), and a failed one whose stop did not reach OCC yet.
-- `workers`: the scheduler workers of this instance, `OCE_WORKERS` but at least `MAX_RUNS_PER_WORKSPACE` + 1 (5
+- `workers`: the scheduler workers of this instance, `OCE_WORKERS` but at least `MAX_RUNS_PER_WORKSPACE` + 1 and one more than a control namespace may hold (R91; 9
   with the defaults).
 - **Console links.** `console_url` is `<console>/console/agents?namespace=<namespace id>` (the Agents list) and per
   agent `<console>/console/agents/<agent id>?namespace=<namespace id>`. The Console opens on the Namespace `default`,
@@ -378,7 +382,7 @@ GitHub App stays in DoubleA: Codex code runs and context-svc get short-lived tok
   run tokens live 30 minutes (60 for code runs). After a longer wait work-svc refuses the run's tool calls as
   "invalid or expired run token".
 - A run that waits for a free Agent slot keeps its scheduler worker and its run slots for up to
-  `OCE_DEPLOY_WAIT_S` (300 s). oce-svc runs at least `MAX_RUNS_PER_WORKSPACE + 1` workers, so one workspace alone
+  `OCE_DEPLOY_WAIT_S` (300 s). oce-svc runs more workers than one workspace may hold, so one workspace alone
   cannot take them all; waiting runs of several workspaces together still can, and other runs then stay `queued`
   until one ends.
 - A run that finds its Agent running on old values while another run is on it uses the Agent as it is: its

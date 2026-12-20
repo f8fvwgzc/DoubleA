@@ -14,8 +14,8 @@ from typing import Any
 
 lazy from doublea_common.jsonrpc import RpcError
 
-from ..utils import clients
-from . import context_tools, platform_tools, web_tools
+from ..utils import clients, spaces
+from . import context_tools, platform_tools, service_tools, web_tools
 
 log = logging.getLogger("oce.tools")
 LIMIT_TEXT = "tool call limit reached"
@@ -49,6 +49,8 @@ class ToolCtx:
     # every call the model made, also refused ones (unknown tool, over the limit, declined by the person)
     calls: int = 0
     max_calls: int = 20
+    # R91, runs of a control namespace: asked before every tool (features/authz.tool_guard). A dict refuses the call.
+    guard: Callable[[str, dict], Awaitable[dict | None]] | None = None
 
     @property
     def over_limit(self) -> bool:
@@ -192,6 +194,17 @@ def available(rules: dict, can_propose_agents: bool = False) -> list[ToolSpec]:
     return out
 
 
+async def for_run(workspace_id: Any, agent: dict, rules: dict) -> list[ToolSpec]:
+    """The tools of one run. In a control namespace (R91) the agent's own list decides: web search and the
+    namespace's service adapters; DoubleA's workspace tools need a work-svc run token and are never there."""
+    space = await spaces.get(workspace_id)
+    if space is None:
+        return available(rules, bool(agent.get("can_propose_agents")))
+    patterns = agent.get("tools") or []
+    out = [t for t in TOOLS if t.name == "web_search" and spaces.tool_allowed(patterns, t.name)]
+    return out + await service_tools.specs(space, patterns)
+
+
 def limit_error(max_calls: int) -> dict:
     """What a call over the limit gets. `limit_reached` is the sign for code (`is_limit`); the text is for the
     model."""
@@ -223,6 +236,10 @@ async def call(ctx: ToolCtx, allowed: list[ToolSpec], name: str, args: dict | st
             return False, {"error": "arguments are not valid JSON"}
     if args is not None and not isinstance(args, dict):
         return False, {"error": "arguments must be a JSON object"}
+    # outside the try: a Stop while a person is asked ends the run, not just the call
+    refused = await ctx.guard(service_tools.public(name), args or {}) if ctx.guard else None
+    if refused is not None:
+        return False, refused
     try:
         return True, await spec.handler(ctx, args or {})
     except RpcError as e:

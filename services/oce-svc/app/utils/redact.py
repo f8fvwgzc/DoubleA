@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 MASK = "[redacted]"
+MIN_SECRET = 8  # a shorter value is not cut out: it would also hide ordinary words
 PATTERNS = [
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),  # GitHub classic + installation tokens
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
@@ -22,11 +23,13 @@ PATTERNS = [
 
 class Redactor:
     def __init__(self, secrets: list[str | None] | None = None):
-        self.secrets = sorted({s for s in (secrets or []) if s and len(s) >= 8}, key=len, reverse=True)
+        self.secrets = sorted(
+            {s for s in (secrets or []) if s and len(s) >= MIN_SECRET}, key=len, reverse=True
+        )
 
     def add(self, *values: str | None) -> None:
         self.secrets = sorted(
-            {*self.secrets, *(v for v in values if v and len(v) >= 8)}, key=len, reverse=True
+            {*self.secrets, *(v for v in values if v and len(v) >= MIN_SECRET)}, key=len, reverse=True
         )
 
     def text(self, s: str) -> str:

@@ -19,10 +19,10 @@ unchanged.
    (`-32009`, R90), refuses early when OpenAI is not configured (R59), gives the run the workspace's next number
    (`oce.run_counters`, R79), stores the run,
    puts the run token in Redis (`oce:run:<id>:secrets`, TTL 30 min) and enqueues it.
-2. A worker (`app/scheduler.py`, `OCE_WORKERS` per instance, at least `MAX_RUNS_PER_WORKSPACE` + 1) takes it when a
+2. A worker (`app/scheduler.py`, `OCE_WORKERS` per instance, at least 9 with the default limits) takes it when a
    slot is free: at most
    `MAX_RUNS_PER_WORKSPACE` running per workspace and the harness `max_concurrent` per agent (atomic Lua). Full →
-   back of the queue. The worker holds a lease `oce:lease:<id>` (30 s, heartbeat 10 s). The same heartbeat keeps
+   it is parked, and the next free place wakes the oldest one that may start. The worker holds a lease `oce:lease:<id>` (30 s, heartbeat 10 s). The same heartbeat keeps
    the two slot counters and the run's slot mark `oce:slot:<id>` alive, so a run that is held for a person keeps
    its slot. Whoever deletes the mark gives the slot back, so it is given back once.
 3. `features/execute.py`: open the control channel, then claim the run (`queued → running` in one conditional
@@ -39,7 +39,7 @@ unchanged.
 
 <a id="events"></a>
 ## Events
-Every event gets a per-run `seq` (Redis `INCR`), goes to the Redis stream `oce:run:<id>:events` (live, kept 7 days
+Every event gets a per-run `seq` (Redis `INCR`), goes to the Redis stream `oce:run:<id>:events` (live, kept 1 hour
 after the end) and to `oce.run_events` (durable). High-volume types are live-only: `delta`, `command.output`,
 `reasoning.delta`, `diff`, `usage`; the full text is stored once in `message`. All payloads are redacted first
 (known secrets + token patterns).
@@ -95,7 +95,7 @@ claimed the run in the same moment, the stop goes to that worker instead.
   does not keep its agent busy for good.
 - An approval that nobody answers in `APPROVAL_TIMEOUT_S` (900 s) counts as decline, and the model is told so.
 - A run that ends while an approval is open closes it as `cancel` (`approval.resolved`), so no card stays open on a
-  finished run. (Codex's own approvals do not do this yet.)
+  finished run. A pause does the same for a Codex run: its turn is interrupted, so nobody needs the answer.
 - Known limit: work-svc run tokens live 30 minutes (60 for code runs). After a longer wait, work-svc refuses the
   run's tool calls as "invalid or expired run token".
 
@@ -156,8 +156,8 @@ told. Once the limit is used up nobody is asked to approve a call: it will not r
 - One container per run from `doublea-sandbox:<codex version>` (Codex from npm `@openai/codex` + its bubblewrap +
   polyglot toolchains: Python, Node, Go, Rust, Java, C/C++), `docker run -i --rm`, 2 CPUs, 4 GB, 1024 pids,
   `no-new-privileges`, no capabilities, read-only image, seccomp = Docker's default + user namespaces,
-  `/work` = `.data/oce-runs/<run>` (repo at `/work/repo`). Codex's own sandbox (bubblewrap: `workspace-write`,
-  network per harness) and approval policy apply inside. See [codex.md](codex.md#two-walls-r87).
+  parts of `.data/oce-runs/<run>` under `/work`: `repo` and `.codex`, read-only `repo/.git` and `.marketplaces`.
+  Codex's own sandbox (bubblewrap: `workspace-write`, network per harness) and approval policy apply inside. See [codex.md](codex.md#two-walls-r87).
 - Task threads (R87): with `trigger.thread` the folder is the task's (`.data/oce-runs/threads/<ws>/<task>`) and
   survives; the next run resumes the same Codex thread with only the new message, on the same branch and PR. One
   live code run per thread. work-svc starts these when a person assigns a task or issue to a code agent, and from

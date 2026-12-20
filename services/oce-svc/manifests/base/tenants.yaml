@@ -1,0 +1,126 @@
+# OpenClaw Enterprise makes one Kubernetes namespace per team (oce-<15 hex>) and waits 15 minutes for rights there. This
+# small Pod gives them (Kubernetes 1.30+), in those namespaces only, so that OCE never needs rights in the whole cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: oce-tenants }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: oce-tenants }
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [oce-openclaw-tenant-worker, oce-openclaw-tenant-api, oce-openclaw-tenant-configuration]
+    verbs: [bind]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: oce-tenants }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: oce-tenants }
+subjects: [{ kind: ServiceAccount, name: oce-tenants, namespace: oce-svc }]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: oce-tenants }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - { apiGroups: [rbac.authorization.k8s.io], apiVersions: ["*"], operations: [CREATE, UPDATE], resources: [rolebindings] }
+  matchConditions:
+    - { name: oce-tenants, expression: "request.userInfo.username == 'system:serviceaccount:oce-svc:oce-tenants'" }
+  validations:
+    - expression: "request.namespace.matches('^oce-[0-9a-f]{15}$')"
+      message: only in the namespaces of OpenClaw Enterprise's teams
+    - expression: "object.subjects.all(s, s.kind == 'ServiceAccount' && s.namespace == 'oce-system')"
+      message: only for OpenClaw Enterprise's own accounts
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: oce-tenants }
+spec: { policyName: oce-tenants, validationActions: [Deny] }
+---
+# oce-svc may start Pods: only sandboxes, without Secrets and without another account.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: oce-sandboxes }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE, DELETE], resources: [pods] }
+      - { apiGroups: [""], apiVersions: [v1], operations: [CONNECT], resources: [pods/exec] }
+  matchConditions:
+    - { name: oce-svc, expression: "request.userInfo.username == 'system:serviceaccount:oce-svc:oce-svc'" }
+  validations:
+    - expression: "request.name.startsWith('oce-run-')"
+      message: oce-svc handles its sandbox Pods only
+    - expression: >-
+        request.operation != 'CREATE' || request.resource.resource != 'pods' || request.subResource != '' ||
+        (object.spec.serviceAccountName == 'oce-sandbox'
+        && !has(object.spec.initContainers)
+        && object.spec.containers.all(c, !has(c.envFrom) && (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
+        && object.spec.?volumes.orValue([]).all(v, has(v.persistentVolumeClaim) || has(v.emptyDir)))
+      message: a sandbox has no Secret and no account of another Pod
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: oce-sandboxes }
+spec: { policyName: oce-sandboxes, validationActions: [Deny] }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: oce-tenants }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: oce-tenants } }
+  policyTypes: [Egress]
+  egress: [{}] # the Kubernetes API, whose address differs per cluster
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: oce-tenants, labels: { app.kubernetes.io/name: oce-tenants } }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app.kubernetes.io/name: oce-tenants } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: oce-tenants } }
+    spec:
+      serviceAccountName: oce-tenants
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 2
+      securityContext:
+        { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: tenants
+          image: oce-svc
+          command:
+            - sh
+            - -c
+            - |
+              give() { # namespace, part, account
+                kubectl create rolebinding "oce-svc-tenant-$2" -n "$1" --clusterrole="oce-openclaw-tenant-$2" \
+                  --serviceaccount="oce-system:$3" 2>&1 | grep -v AlreadyExists
+              }
+              done=" "
+              while :; do
+                for ns in $(kubectl get namespaces -o name | sed -n 's|^namespace/\(oce-[0-9a-f]\{15\}\)$|\1|p'); do
+                  case "$done" in *" $ns "*) continue ;; esac
+                  out="$(give "$ns" worker openclaw-enterprise-worker; give "$ns" api openclaw-enterprise-api
+                         give "$ns" configuration openclaw-enterprise-api)"
+                  echo "$ns: $out"
+                  case "$out" in *rror*) ;; *) done="$done$ns " ;; esac
+                done
+                sleep 3
+              done
+          env: [{ name: HOME, value: /tmp }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: 10m, memory: 32Mi }, limits: { memory: 128Mi } }
+          volumeMounts: [{ name: tmp, mountPath: /tmp }]
+      volumes: [{ name: tmp, emptyDir: {} }]

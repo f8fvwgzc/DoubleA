@@ -393,6 +393,27 @@ Newest first inside each group. Date = when the user asked.
   agents; this changes R88 step 3, where it went through an OCE Agent). An admin ticks "May design new agents" on
   an agent to bring proposals (R32) back. Two new agent tools reach RAG and the knowledge graph.
 
+## oce-svc as a control API for any service (2026-12-20)
+- R91. **Any service can configure and use OpenClaw Enterprise through oce-svc** (user, 2026-12-20: "open claw control
+  plane doing all things external service API through configure able to oce-svc adapters create into oce-svc",
+  "api documents are in one .md file and which api call what type of header, payload require"). oce-svc works without
+  work-svc:
+  1. **Control API** `/v1` (REST, header `x-api-key`): namespaces (teamA, projectA …), the OpenAI key and models,
+     agents, the skill registry, Codex plugins, sandbox profiles, external service adapters, the OCE Console link.
+  2. **Configured at deploy**: a bootstrap file (ConfigMap) is applied at every start, so on Kubernetes the first
+     setup needs no manual step. It can be changed through the API afterwards.
+  3. **Agents ask authz-svc**: an adapter asks a configurable external authorization service before a tool call, a
+     Codex command or file change, and before work starts. Other services can ask through the same adapter.
+  4. **Two ways to use an agent**: ask it (one run, an answer), or assign it tasks (task groups).
+  5. **Task scheduler**: tasks with prerequisites, parallel where possible, retried or sent back "until okay". OCE has
+     only native cron automations (no dependencies between jobs), so oce-svc owns the scheduler.
+  6. **Limits are configuration**: at most 20 tasks per group by default, with a parallel limit per group and
+     namespace.
+  7. **OCE runs from its published images**, the latest channel resolved to a digest; DoubleA builds only oce-svc (the
+     adapters and the API).
+  8. **One document**, `services/oce-svc/docs/OCE-API.md`: every call with headers, payload, answer and errors.
+  work-svc keeps its JSON-RPC (`/rpc`); nothing changes for the DoubleA app.
+
 ## Original brief (2026-12-16, first prompt)
 - Services: work-svc (FastAPI, Postgres, SQLAlchemy, Alembic), context-svc (Neo4j CE + pgvector RAG), oce-svc (OpenClaw, Codex app-server, chat).
   (superseded by R88: OpenClaw Enterprise in place of OpenClaw.)

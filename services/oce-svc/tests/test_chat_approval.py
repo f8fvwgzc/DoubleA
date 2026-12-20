@@ -16,7 +16,7 @@ class Ctx:
     """The parts of RunContext the gate and `_run_tool` use."""
 
     def __init__(self, mode: str | None, actions=("comment.create",)) -> None:
-        self.input = {"approval": mode} if mode else {}
+        self.input, self.trigger = {"approval": mode} if mode else {}, {}
         self.approved_tools: set[str] = set()
         self.redactor = NS(value=lambda v: v)
         self.tools = tools.available({"actions": list(actions), "tools_allow": ["context_read"]})
@@ -149,6 +149,50 @@ def test_ask_records_the_decision(monkeypatch):
     assert ctx.events[-1][0] == "approval.resolved" and statuses == ["waiting", "running"]
     row = next(iter(FakeSession.rows.values()))
     assert (row.status, row.decision, row.kind) == ("decided", "accept", "tool")
+
+
+def test_a_person_hears_of_an_approval_also_after_redis_was_away(monkeypatch):
+    ctx, statuses = _ask_ctx(monkeypatch)
+    monkeypatch.setattr(approval, "TELL_AGAIN_S", 0)
+    emit, lost = ctx.emit, []
+
+    async def away_first(kind, data):
+        if kind == "approval.needed" and len(lost) < 2:
+            lost.append(data)
+            return False
+        return await emit(kind, data)
+
+    ctx.emit = away_first
+
+    async def go():
+        task = asyncio.create_task(approval.ask(ctx, "tool", {"tool": "issues_comment"}, "Post"))
+        await ctx.emitted.wait()
+        ctx.control.dispatch(
+            {"type": "approval", "approval_id": lost[0]["approval_id"], "decision": "accept"}
+        )
+        return await task
+
+    assert asyncio.run(go()) == "accept" and len(lost) == 2 and statuses == ["waiting", "running"]
+    assert ctx.events[0] == ("approval.needed", lost[0])
+
+
+def test_a_stop_ends_the_wait_while_redis_is_away(monkeypatch):
+    ctx, _ = _ask_ctx(monkeypatch)
+    monkeypatch.setattr(approval, "TELL_AGAIN_S", 0)
+
+    async def away(_kind, _data):
+        return False
+
+    ctx.emit = away
+
+    async def go():
+        task = asyncio.create_task(approval.ask(ctx, "tool", {"tool": "issues_comment"}, "Post"))
+        await asyncio.sleep(0.01)
+        ctx.control.dispatch({"type": "stop"})
+        return await asyncio.wait_for(task, 2)
+
+    with pytest.raises(Stopped):
+        asyncio.run(go())
 
 
 def test_stop_while_waiting_ends_the_run(monkeypatch):

@@ -47,9 +47,9 @@ def test_seed_adds_the_harness_profiles_and_skills_when_missing(monkeypatch):
     db = run_seed(monkeypatch)
     harness = {r.key: r for r in db.added if isinstance(r, HarnessProfile)}
     skills = {r.key: r for r in db.added if isinstance(r, Skill)}
-    assert set(harness) == {"chat-safe", "plan-safe", "code-sandboxed"}
+    assert set(harness) == {"chat-safe", "plan-safe", "code-sandboxed", "ask-default", "code-auto"}
     assert set(skills) == {"task-breakdown", "estimation", "code-review", "agent-design"}
-    assert len(db.added) == 7 and db.commits == 1
+    assert len(db.added) == 9 and db.commits == 1
     assert (harness["code-sandboxed"].runner, harness["plan-safe"].output) == ("codex", "json")
     assert all(s.version == 1 and s.body for s in skills.values())
 

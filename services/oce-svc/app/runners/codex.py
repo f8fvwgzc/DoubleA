@@ -1,11 +1,11 @@
 """Codex runner: code runs in a per-run sandbox container (R44/R54, docs/codex.md, docs/runs.md#code-runs).
 
 1. Clone the repo on the host into <runs>/<id>/repo (token stays here), write <runs>/<id>/.codex/config.toml.
-2. `docker run -i --rm` the sandbox image with only that folder mounted → `codex app-server` over stdio.
+2. Start the sandbox with only that folder (runners/sandbox.py: container or Pod) → `codex app-server` over stdio.
 3. initialize → login (workspace OpenAI key) → thread/start (prompt layers 1–6) → turn/start (layer 7).
 4. Stream every item to the run's events; answer approvals with a person's decision.
 5. Live control: stop = interrupt + kill; pause = interrupt, keep the thread; resume = new turn; message =
-   `turn/steer` while a turn runs, else the next turn's input.
+   `turn/steer` while a turn runs, else the next turn's input. An interrupt also closes the open approvals.
 6. Commit, push `agent/<key>/<issue>`, open the PR; save it as an artifact through work-svc.
 
 Task threads (R87): a run with `trigger.thread` (a task or issue id) works in <runs>/threads/<ws>/<thread>, which
@@ -19,15 +19,16 @@ import json
 import logging
 import os
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
 
 from ..config import settings
 from ..db import Session
-from ..models import Approval, Run
-from ..utils import clients
+from ..features import authz
+from ..models import Run
+from ..utils import clients, spaces
+from . import approval, codex_plugins, disk, sandbox, workspace
 from . import repo as git_repo
 from .appserver import AppServer, AppServerError
 from .base import RunContext, Stopped
@@ -35,31 +36,26 @@ from .base import RunContext, Stopped
 log = logging.getLogger("oce.codex")
 APPROVAL = {"every-write": "untrusted", "on-request": "on-request", "never": "never"}
 CAP = 20_000
+OUTPUT_CAP, OUTPUT_MAX = 4_000, 2_000_000  # characters of command output: at once, and of a run
+DIFF_EVERY_S = 1.0
 
 
-def command(run_id: str, run_dir: Path) -> list[str]:
-    s = settings()
-    if s.codex_cmd:  # tests / k8s: JSON list with {run} {dir} {image}
-        return [a.format(run=run_id, dir=run_dir, image=s.sandbox_image) for a in json.loads(s.codex_cmd)]
-    return [
-        "docker", "run", "-i", "--rm", "--name", f"oce-run-{run_id}",
-        "--add-host", "host.docker.internal:host-gateway",
-        "--cpus", s.sandbox_cpus, "--memory", s.sandbox_memory, "--pids-limit", "1024",
-        # The container is the outer wall; Codex's bubblewrap sandbox is the inner one (writes only in the repo,
-        # network per harness). No capabilities, read-only image, seccomp = Docker default + user namespaces.
-        "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--security-opt", f"seccomp={s.seccomp_path}",
-        "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/agent:uid=1000,gid=1000,mode=0755",
-        "-e", "CODEX_HOME=/work/.codex", "-e", "DOUBLEA_MCP_KEY",
-        "-v", f"{run_dir}:/work", "-w", "/work/repo", s.sandbox_image, "codex", "app-server",
-    ]  # fmt: skip
+def provider(base_url: str) -> str:
+    """An own model provider for an address that is not OpenAI's. With `openai_base_url` Codex first tries a
+    WebSocket, five times, and most gateways (and our model proxy) have none: 8 s lost per session."""
+    return (f'model_provider = "oce"\n[model_providers.oce]\nname = "OpenAI"\nbase_url = {json.dumps(base_url)}\n'
+            'wire_api = "responses"\nrequires_openai_auth = true\nsupports_websockets = false\n')  # fmt: skip
 
 
-def write_config(run_dir: Path, base_url: str | None = None) -> None:
+def write_config(run_dir: Path, base_url: str | None = None, own_provider: bool = False) -> None:
     home = run_dir / ".codex"
     home.mkdir(parents=True, exist_ok=True)
+    fresh = home / f".config-{uuid.uuid4().hex}"
     # Codex 0.177 reads the base URL from config only (the OPENAI_BASE_URL env is ignored): checked 2026-12-17
     base = f"openai_base_url = {json.dumps(base_url)}\n" if base_url else ""
-    (home / "config.toml").write_text(
+    if base_url and own_provider:
+        base = provider(base_url)
+    fresh.write_text(
         "# Written by oce-svc per run. The bridge key comes from env DOUBLEA_MCP_KEY.\n"
         "# The OpenAI key is held in memory only (never auth.json on the thread folder).\n"
         'cli_auth_credentials_store = "ephemeral"\n'
@@ -68,17 +64,13 @@ def write_config(run_dir: Path, base_url: str | None = None) -> None:
         "[mcp_servers.doublea]\n"
         f'url = "{settings().oce_mcp_url}"\n'
         'bearer_token_env_var = "DOUBLEA_MCP_KEY"\n'
+        f"tool_timeout_sec = {settings().approval_timeout_s + 120}\n"  # a call can wait for a person's approval
+        # /mcp checks every call itself (the agent's tools, Cedar or authz-svc, a person when one must be asked).
+        # Without this Codex refuses them all when the approval policy is `never` (checked 2026-12-20)
+        'default_tools_approval_mode = "approve"\n'
     )
-
-
-def sandbox_policy(h: dict) -> dict:
-    if h.get("sandbox") == "read-only":
-        return {"type": "readOnly"}
-    return {
-        "type": "workspaceWrite",
-        "writableRoots": ["/work/repo"],
-        "networkAccess": h.get("network") == "on",
-    }
+    # replaced, never written through: an agent may have put a link there in an earlier run on this thread
+    os.replace(fresh, home / "config.toml")
 
 
 def thread_key(ctx: RunContext) -> str | None:
@@ -109,6 +101,18 @@ async def previous_thread(ctx: RunContext, key: str) -> str | None:
         )  # fmt: skip
 
 
+def worked(it: dict) -> bool:
+    """Did this tool call do what it should? Codex calls a refusal of our tools a success: they say it as
+    `{"error": …}` in the text."""
+    if it.get("error") or it.get("status") == "failed":
+        return False
+    try:
+        said = json.loads(it["result"]["content"][0]["text"])
+    except KeyError, IndexError, TypeError, ValueError:
+        return True
+    return not (isinstance(said, dict) and said.get("error"))
+
+
 class CodexRun:
     def __init__(self, ctx: RunContext):
         self.ctx, self.h = ctx, ctx.harness
@@ -118,7 +122,16 @@ class CodexRun:
         self.turn_error: str | None = None
         self.paused = False
         self.queued: list[str] = []
+        self.shown = 0  # characters of command output that were sent live
+        self.diff_at = 0.0
+        self.diff: str | None = None  # not sent yet
         self.server: AppServer | None = None
+        self.box: sandbox.Docker | None = None
+        self._set_status, ctx.set_status = ctx.set_status, self.set_status  # approval.ask sets it too
+
+    async def set_status(self, status: str) -> None:
+        """A paused run is not `running` again because an approval was closed, only when a person resumes it."""
+        await self._set_status("paused" if self.paused and status == "running" else status)
 
     # ---------- stream → events ----------
     async def on_notify(self, method: str, p: dict) -> None:
@@ -128,7 +141,7 @@ class CodexRun:
                 self.ctx.output.append(p.get("delta", ""))
                 await emit("delta", {"text": p.get("delta", ""), "item_id": p.get("itemId")})
             case "item/commandExecution/outputDelta":
-                await emit("command.output", {"item_id": p.get("itemId"), "text": p.get("delta", "")})
+                await self._output(p.get("itemId"), str(p.get("delta") or ""))
             case "item/started" | "item/completed":
                 await self._item(method.endswith("completed"), item)
             case "turn/started":
@@ -138,16 +151,40 @@ class CodexRun:
                 turn = p.get("turn") or {}
                 self.turn_status = turn.get("status", "completed")
                 self.turn_error = ((turn.get("error") or {}).get("message")) if turn.get("error") else None
-                await emit("turn.finished", {"turn_id": turn.get("id"), "status": self.turn_status,
-                                             "error": self.turn_error})  # fmt: skip
-                self.turn_done.set()
+                try:
+                    await self._last_diff()
+                    await emit("turn.finished", {"turn_id": turn.get("id"), "status": self.turn_status,
+                                                 "error": self.turn_error})  # fmt: skip
+                finally:  # the work is done, also when its event could not be written
+                    self.turn_done.set()
             case "turn/diff/updated":
-                await emit("diff", {"diff": str(p.get("diff", ""))[-CAP:]})
+                self.diff = str(p.get("diff", ""))[-CAP:]
+                if (now := asyncio.get_running_loop().time()) - self.diff_at > DIFF_EVERY_S:
+                    self.diff_at = now
+                    await self._last_diff()
             case "thread/tokenUsage/updated":
                 await emit("usage", {k: v for k, v in p.items() if k != "threadId"})
             case "error":
                 err = p.get("error") or {}
                 await emit("error", {"message": err.get("message"), "will_retry": p.get("willRetry")})
+
+    async def _output(self, item_id: str | None, text: str) -> None:
+        """What a command prints, live: Redis holds it for all runs, and `yes` prints a gigabyte a minute. The `command`
+        event has the end of it."""
+        for at in range(0, len(text), OUTPUT_CAP):
+            if self.shown > OUTPUT_MAX:
+                return
+            part = text[at : at + OUTPUT_CAP]
+            self.shown += len(part)
+            if self.shown > OUTPUT_MAX:
+                part = "\n… (no more command output of this run is shown live)\n"
+            await self.ctx.emit("command.output", {"item_id": item_id, "text": part})
+
+    async def _last_diff(self) -> None:
+        """The newest diff, when it was not sent yet."""
+        diff, self.diff = self.diff, None
+        if diff is not None:
+            await self.ctx.emit("diff", {"diff": diff})
 
     async def _item(self, done: bool, it: dict) -> None:
         t, iid, emit = it.get("type"), it.get("id"), self.ctx.emit
@@ -165,7 +202,7 @@ class CodexRun:
         elif t == "mcpToolCall":
             await emit("tool.result" if done else "tool.call",
                        {"item_id": iid, "name": it.get("tool"), "arguments": it.get("arguments"),
-                        "ok": done and not it.get("error"), "result": it.get("result") or it.get("error")})  # fmt: skip
+                        "ok": done and worked(it), "result": it.get("result") or it.get("error")})  # fmt: skip
         elif t == "reasoning" and done:
             summary = it.get("summary")
             if summary:
@@ -180,22 +217,21 @@ class CodexRun:
         if method not in kinds:
             raise AppServerError(-32601, f"{method} is not supported by DoubleA")
         req = {k: p.get(k) for k in ("itemId", "turnId", "reason", "command", "cwd", "grantRoot")}
-        async with Session() as db:
-            row = Approval(run_id=self.ctx.run_id, kind=kinds[method], request=self.ctx.redactor.value(req))
-            db.add(row)
-            await db.commit()
-            aid = str(row.id)
-        await self.ctx.set_status("waiting")
-        await self.ctx.emit("approval.needed", {"approval_id": aid, "kind": kinds[method], **req})
-        decision = await self.ctx.control.wait_approval(aid, settings().approval_timeout_s)
-        if decision not in ("accept", "acceptForSession", "decline", "cancel"):
-            decision = "decline"
-        async with Session() as db:
-            row = await db.get(Approval, row.id)
-            row.status, row.decision, row.decided_at = "decided", decision, datetime.now(UTC)
-            await db.commit()
-        await self.ctx.emit("approval.resolved", {"approval_id": aid, "decision": decision})
-        await self.ctx.set_status("paused" if self.paused else "running")
+        req = self.ctx.redactor.value(req)
+        if self.ctx.space is not None:  # a control namespace's authz-svc decides first (R91)
+            said = await authz.codex_decision(self.ctx.space, self.ctx, kinds[method], req)
+            if said:
+                await self.ctx.emit(
+                    "approval.resolved", {"kind": kinds[method], "decision": said, "by": "authz-svc"}
+                )
+                return {"decision": said}
+        if self.paused:  # the turn was interrupted in the meantime: nobody needs to decide
+            return {"decision": "cancel"}
+        try:
+            text = str(req["command"] or req["reason"] or "Change files")[:240]
+            decision = await approval.ask(self.ctx, kinds[method], req, text)
+        except Stopped:  # the loop ends the run; Codex still gets an answer
+            return {"decision": "cancel"}
         return {"decision": decision}
 
     # ---------- turns + live control ----------
@@ -203,7 +239,7 @@ class CodexRun:
         self.turn_done.clear()
         res = await self.server.request("turn/start", {
             "threadId": self.ctx.thread_id, "input": [{"type": "text", "text": text}],
-            "sandboxPolicy": sandbox_policy(self.h), "effort": self.ctx.route.effort if self.ctx.route else self.h.get("reasoning_effort", "medium"),
+            "sandboxPolicy": self.box.policy(), "effort": self.ctx.route.effort if self.ctx.route else self.h.get("reasoning_effort", "medium"),
         })  # fmt: skip
         self.turn_id = (res.get("turn") or {}).get("id")
 
@@ -213,8 +249,15 @@ class CodexRun:
                 await self.server.request(
                     "turn/interrupt", {"threadId": self.ctx.thread_id, "turnId": self.turn_id}, 15
                 )
+            self.close_approvals()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.turn_done.wait(), 15)
+
+    def close_approvals(self) -> None:
+        """Nobody needs the answers for an interrupted turn any more: its commands and tool calls (/mcp) are over."""
+        for answer in self.ctx.control.approvals.values():
+            if not answer.done():
+                answer.set_result("cancel")
 
     async def on_control(self, msg: dict) -> None:
         t, ctx = msg["type"], self.ctx
@@ -227,6 +270,7 @@ class CodexRun:
             await ctx.set_status("paused")
             await ctx.emit("run.paused", {"by": msg.get("by")})
         elif t == "resume" and self.paused:
+            self.close_approvals()  # one that opened while the turn was interrupted
             self.paused = False
             await ctx.set_status("running")
             await ctx.emit("run.resumed", {"by": msg.get("by")})
@@ -268,76 +312,94 @@ class CodexRun:
                 p.cancel()
             if ctl in done:
                 await self.on_control(ctl.result())
-            elif self.server.closed.is_set() and not self.turn_done.is_set():
+            elif self.server.closed.is_set() and (self.paused or not self.turn_done.is_set()):
                 raise RuntimeError("sandbox exited: " + " | ".join(list(self.server.stderr)[-5:]))
 
 
-async def execute(ctx: RunContext) -> None:
-    h, rid, thread = ctx.harness, str(ctx.run_id), thread_key(ctx)
-    run_dir = run_dir_for(ctx)
-    gh = ctx.secrets.get("github")
+async def _prepare(ctx: RunContext, run_dir: Path, gh: dict | None) -> dict:
+    """The checkout: a control namespace's task (R91, runners/workspace.py), or a DoubleA task."""
     label = ctx.trigger.get("thread_label") or ctx.trigger.get("issue_identifier")
-    info = await git_repo.prepare(
-        run_dir, gh, git_repo.branch_name(ctx.agent["key"], label, rid), ctx.redactor
-    )
+    key = ctx.agent["key"] if ctx.space is None else spaces.shown(ctx.space.id, ctx.agent["key"])
+    branch = git_repo.branch_name(key, label, str(ctx.run_id))
+    if ctx.space is not None:
+        return await workspace.prepare(ctx, run_dir, gh, branch)
+    return await git_repo.prepare(run_dir, gh, branch, ctx.redactor)
+
+
+async def _open_thread(ctx: RunContext, run: CodexRun, prev: str | None, thread: str | None) -> bool:
+    """Resume the task's Codex session, or start one → was it resumed."""
+    h = ctx.harness
+    model = ctx.route.model if ctx.route else (h.get("model") or "").removeprefix("openai/") or None
+    common = {"cwd": "/work/repo", "model": model, "approvalPolicy": APPROVAL.get(h.get("approval"), "untrusted"),
+              "sandbox": run.box.mode(), "developerInstructions": ctx.prompt.system}  # fmt: skip
+    th = None
+    if prev:
+        try:
+            th = await run.server.request("thread/resume", {"threadId": prev, **common}, 60)
+        except AppServerError as e:  # session files gone or unreadable: a new thread on the same branch
+            await ctx.emit(
+                "error", {"message": f"could not resume the Codex thread, starting a new one: {e}"}
+            )
+    if th is None:
+        th = await run.server.request(
+            "thread/start", {**common, "ephemeral": thread is None, "serviceName": "doublea"}
+        )
+    ctx.thread_id = (th.get("thread") or {}).get("id")
+    resumed = prev is not None and ctx.thread_id == prev
+    await ctx.emit("thread.started", {"thread_id": ctx.thread_id, "model": model, "resumed": resumed})
+    return resumed
+
+
+async def execute(ctx: RunContext) -> None:
+    rid, thread, run_dir = str(ctx.run_id), thread_key(ctx), run_dir_for(ctx)
+    gh = ctx.secrets.get("github")
+    disk.room()
+    info = await _prepare(ctx, run_dir, gh)
     prev = await previous_thread(ctx, thread) if thread and info.get("reused") else None
     await ctx.emit("workspace.ready", {"branch": info["branch"], "base": info["base"], "repo": (gh or {}).get("repo"),
-                                       "thread": thread, "reused": bool(info.get("reused"))})  # fmt: skip
-    custom = ctx.route and ctx.route.base_url.rstrip("/") != "https://api.openai.com/v1"
-    write_config(run_dir, ctx.route.base_url if custom else None)
+                                       "thread": thread, "reused": bool(info.get("reused")),
+                                       "conflicts": info.get("conflicts") or []})  # fmt: skip
+    plugins = await codex_plugins.fetch(ctx, run_dir)
     run = CodexRun(ctx)
-    env = {**os.environ, "DOUBLEA_MCP_KEY": ctx.secrets["mcp_key"]}
-    run.server = AppServer(command(rid, run_dir), env, run.on_notify, run.on_request)
-    await run.server.start()
+    run.box = sandbox.box(rid, run_dir, ctx.harness, ctx.secrets["mcp_key"])
+    api_key = ctx.route.api_key if ctx.route else None
+    custom = ctx.route and ctx.route.base_url.rstrip("/") != "https://api.openai.com/v1"
+    base_url = ctx.route.base_url if custom else None
+    if run.box.model_proxy and api_key:  # the sandbox gets the run's key, never the real one
+        base_url, api_key = settings().model_proxy_url, ctx.secrets["mcp_key"]
+    await asyncio.to_thread(write_config, run_dir, base_url, ctx.space is not None or run.box.model_proxy)
     try:
+        env = {**os.environ, "DOUBLEA_MCP_KEY": ctx.secrets["mcp_key"]}
+        run.server = AppServer(
+            await ctx.control.unless_stopped(run.box.open()),
+            env,
+            run.on_notify,
+            run.on_request,
+            run.box.preamble,
+        )
+        await run.server.start()
         await run.server.request("initialize", {"clientInfo": {"name": "doublea_oce", "title": "DoubleA oce-svc",
                                                                "version": "0.2.0"}}, 60)  # fmt: skip
         await run.server.notify("initialized", {})
-        if api_key := (ctx.route.api_key if ctx.route else None):
+        if api_key:
             await run.server.request("account/login/start", {"type": "apiKey", "apiKey": api_key}, 60)
-        model = ctx.route.model if ctx.route else (h.get("model") or "").removeprefix("openai/") or None
-        common = {"cwd": "/work/repo", "model": model, "approvalPolicy": APPROVAL.get(h.get("approval"), "untrusted"),
-                  "sandbox": h.get("sandbox") or "workspace-write", "developerInstructions": ctx.prompt.system}  # fmt: skip
-        th = None
-        if prev:
-            try:
-                th = await run.server.request("thread/resume", {"threadId": prev, **common}, 60)
-            except AppServerError as e:  # session files gone or unreadable: a new thread on the same branch
-                await ctx.emit(
-                    "error", {"message": f"could not resume the Codex thread, starting a new one: {e}"}
-                )
-        if th is None:
-            th = await run.server.request(
-                "thread/start", {**common, "ephemeral": thread is None, "serviceName": "doublea"}
-            )
-        ctx.thread_id = (th.get("thread") or {}).get("id")
-        resumed = prev is not None and ctx.thread_id == prev
-        await ctx.emit("thread.started", {"thread_id": ctx.thread_id, "model": model, "resumed": resumed})
+        await codex_plugins.install(ctx, run.server, plugins)
+        resumed = await _open_thread(ctx, run, prev, thread)
         if thread:
-            ctx.result["thread"] = {
-                "key": thread,
-                "thread_id": ctx.thread_id,
-                "branch": info["branch"],
-                "resumed": resumed,
-            }
+            ctx.result["thread"] = {"key": thread, "thread_id": ctx.thread_id, "branch": info["branch"],
+                                    "resumed": resumed}  # fmt: skip
         # A resumed thread already holds the task: send only what the person said now
-        await run.start_turn(
-            str(ctx.input.get("message") or ctx.prompt.input) if resumed else ctx.prompt.input
-        )
-        await run.loop()
+        first = str(ctx.input.get("message") or ctx.prompt.input) if resumed else ctx.prompt.input
+        # DoubleA on a person's computer: a checkout stays as long as its issue, and the disk is theirs
+        limited = ctx.space is not None or disk.own_volume()
+        most = await ctx.control.unless_stopped(disk.allowed(run_dir)) if limited else 0
+        await run.start_turn(first + workspace.conflict_note(info.get("conflicts") or []))
+        await disk.within(run_dir, most, run.loop())
     finally:
-        await run.server.close()
-        await _kill(rid)
+        if run.server is not None:
+            await run.server.close()
+        await run.box.close()
     await _deliver(ctx, run_dir, gh, info)
-
-
-async def _kill(rid: str) -> None:
-    if settings().codex_cmd:
-        return
-    with contextlib.suppress(Exception):
-        p = await asyncio.create_subprocess_exec("docker", "rm", "-f", f"oce-run-{rid}",
-                                                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)  # fmt: skip
-        await p.wait()
 
 
 async def _deliver(ctx: RunContext, run_dir: Path, gh: dict | None, info: dict) -> None:
@@ -345,8 +407,13 @@ async def _deliver(ctx: RunContext, run_dir: Path, gh: dict | None, info: dict) 
     body = (
         f"{ctx.text.strip()[:6000]}\n\n---\nOpened by DoubleA agent `{ctx.agent['key']}` (run {ctx.run_id})."
     )
-    author = (ctx.agent.get("name") or ctx.agent["key"], f"{ctx.agent['key']}@agents.doublea.local")
-    out = await git_repo.finish(run_dir, gh, info, title, body, author, ctx.redactor)
+    if ctx.space is not None:
+        out = await workspace.finish(ctx, run_dir, gh, info, title, body)
+        if "patch" in out:
+            ctx.result["patch"] = out["patch"]
+    else:
+        author = (ctx.agent.get("name") or ctx.agent["key"], f"{ctx.agent['key']}@agents.doublea.local")
+        out = await git_repo.finish(run_dir, gh, info, title, body, author, ctx.redactor)
     ctx.result["git"] = {k: v for k, v in out.items() if k != "patch"}
     if not out.get("changed"):
         return

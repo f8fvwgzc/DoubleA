@@ -19,6 +19,12 @@ HARNESS = [
     dict(key="code-sandboxed", runner="codex", sandbox="workspace-write", approval="every-write", network="off",
          reasoning_effort="medium", max_output_tokens=8000, timeout_s=1800, max_tool_calls=60, max_concurrent=1,
          description="Codex app-server in a per-run sandbox container (any language). Writes ask a person first."),
+    # R91: the control API's defaults. Many runs at once, and nobody is there to approve: the sandbox is the limit.
+    dict(key="ask-default", runner="oce", output="text", max_output_tokens=8000, timeout_s=900, max_tool_calls=60,
+         max_concurrent=20, description="Agents of control namespaces, through OpenClaw Enterprise."),
+    dict(key="code-auto", runner="codex", sandbox="workspace-write", approval="never", network="off", model="",
+         reasoning_effort="medium", max_output_tokens=8000, timeout_s=3600, max_tool_calls=200, max_concurrent=20,
+         description="Codex tasks of control namespaces: writes only in the checkout, commands have no network."),
 ]  # fmt: skip
 
 SKILLS = [

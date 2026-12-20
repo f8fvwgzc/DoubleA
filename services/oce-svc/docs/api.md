@@ -1,5 +1,7 @@
 # oce-svc API
 
+> For DoubleA's own services (`/rpc`). **Another project uses `/v1`: [OCE-API.md](OCE-API.md).**
+
 Only work-svc calls oce-svc (and Codex calls `/mcp` from its sandbox). Port **8102** locally. Every route refuses
 when `NON_AGENTIC=TRUE` (JSON-RPC `-32003`, HTTP 403). With `SERVICE_RPC_TOKEN` set, `/rpc` and the event stream
 need header `x-service-token`.

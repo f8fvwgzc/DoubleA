@@ -1,8 +1,9 @@
 """oce-svc: the agent runtime adapter (specs/oce-svc.md, docs/).
 
 Chat, propose and plan runs go to OpenClaw Enterprise (R88: utils/occ*.py, runners/oce.py); Codex app-server
-runs code in a per-run sandbox container. oce-svc owns the agent registry, prompt assembly, the run scheduler, live run control and the
-event stream. Only work-svc calls it: JSON-RPC on /rpc, SSE on /v1/runs/{id}/events. Codex calls /mcp.
+runs code in a per-run sandbox container. oce-svc owns the agent registry, prompt assembly, the run scheduler, live
+run control and the event stream. work-svc calls it with JSON-RPC on /rpc and SSE on /v1/runs/{id}/events, Codex
+calls /mcp, and every other service uses the control API on /v1 (R91: app/control/, docs/OCE-API.md).
 
 With OCC configured, two loops keep OpenClaw Enterprise in line with the agents and the OpenAI settings (R90):
 reconcile (utils/occ_sync.py) and idle stop (utils/occ_agents.py). At start, deploys that a process before this one
@@ -16,10 +17,12 @@ import logging
 from contextlib import asynccontextmanager
 
 from doublea_common import non_agentic
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 from . import scheduler  # importing .features registers their RPC methods
-from .features import mcp, model_sync, proposals, registry, runs, stream  # noqa: F401  # fmt: skip
+from .control import bootstrap, oce
+from .control import router as control
+from .features import mcp, model_proxy, model_sync, proposals, registry, runs, stream, task_engine  # noqa: F401  # fmt: skip
 from .features.rpc import router as rpc_router
 from .utils import occ, occ_agents, occ_deploy, occ_sync
 
@@ -53,7 +56,9 @@ async def lifespan(_: FastAPI):
                 asyncio.create_task(occ_sync.reconcile_loop()),
                 asyncio.create_task(occ_agents.idle_loop()),
             ]
-    log.info("oce-svc ready (NON_AGENTIC=%s, OCE loops: %d)", not agentic, len(loops))
+        if control.on():  # R91: the task scheduler and the bootstrap file belong to the control API
+            loops += [asyncio.create_task(task_engine.loop()), asyncio.create_task(bootstrap.loop())]
+    log.info("oce-svc ready (NON_AGENTIC=%s, background loops: %d)", not agentic, len(loops))
     yield
     if agentic:
         for t in loops:
@@ -71,12 +76,21 @@ def create_app() -> FastAPI:
     app = FastAPI(title="DoubleA oce-svc", version="0.2.0", lifespan=lifespan)
     app.include_router(rpc_router)
     app.include_router(mcp.router)
+    app.include_router(model_proxy.router)
     app.include_router(stream.router)
 
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"ok": True, "non_agentic": non_agentic()}
 
+    @app.get("/readyz")
+    async def readyz(response: Response) -> dict:
+        """Ready to take work: Postgres (with the tables) and Redis answer. OpenClaw Enterprise may be down."""
+        found = await oce.parts(own=True)
+        response.status_code = 200 if all(v == "ok" for v in found.values()) else 503
+        return {"ok": response.status_code == 200, "parts": found}
+
+    app.mount("/v1", control.create())  # after the stream router: /v1/runs/{id}/events is work-svc's
     return app
 
 

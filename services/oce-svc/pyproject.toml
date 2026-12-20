@@ -13,4 +13,6 @@ dependencies = [
   "alembic>=1.20",
   "redis>=7.0",
   "httpx>=0.28",
+  "cryptography>=46",
+  "pyyaml>=6.0.5",
 ]

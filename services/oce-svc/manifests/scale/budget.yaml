@@ -1,0 +1,7 @@
+# A node drain takes one replica at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: oce-svc, namespace: oce-svc }
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app.kubernetes.io/name: oce-svc } }

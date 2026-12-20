@@ -17,9 +17,9 @@ Regenerate the schema after an upgrade:
 - Per run: oce-svc makes the run folder on the host (`.data/oce-runs/<run_id>`, or a task thread's folder, below),
   clones the repo into `repo/` there (on the host: the GitHub token never enters the container) and writes
   `.codex/config.toml`, then starts `docker run -i --rm --name oce-run-<run_id> … doublea-sandbox:<codex version>
-  codex app-server` with only that folder mounted at `/work` (`runners/codex.py` `command()`). Secrets travel as
-  `-e NAME` (value from oce-svc's env, never on the command line). `CODEX_CMD` in settings swaps the command (tests,
-  k8s).
+  codex app-server` (`runners/sandbox.py`). The container sees four parts of that folder, like a sandbox Pod: `repo` and
+  `.codex` (writable), `repo/.git` and `.marketplaces` (read-only). Secrets travel as `-e NAME` (value from oce-svc's
+  env, never on the command line). `CODEX_CMD` in settings swaps the command (tests).
 - Image `doublea-sandbox` (`infra/local/sandbox/Dockerfile`, `make sandbox-image`): Codex from npm
   `@openai/codex@$(CODEX_VERSION)` (R88) **plus the bubblewrap it ships** (`/usr/local/bin/codex-resources/bwrap`;
   Codex looks for it next to its own binary), Debian toolchains, user `agent` (uid 1000).
@@ -36,6 +36,32 @@ kexec, module loading, perf, userfaultfd, io_uring, open_by_handle_at, the new m
 bubblewrap needs (`clone`/`unshare` with namespaces, `mount`, `umount2`, `pivot_root`, `setns`); `clone3` → ENOSYS
 like Docker. Checked live on Docker Desktop (linuxkit 6.12): `Seccomp: 2`, `bpf` refused, a write in the repo works,
 a write in `$HOME` is refused, network is closed.
+
+A command that a person approved runs outside Codex's own sandbox, and oce-svc runs git in the checkout afterwards.
+So `.git` is a read-only mount, and for a control namespace's task (`runners/workspace.py`) oce-svc writes
+`.git/config` anew from `checkout.json` (beside the checkout, not mounted) before each use: a filter or a push address
+in it would be a command on the host. Checked live with 0.177.4 on 2026-12-20: Codex starts and works with these mounts,
+`git log` and `git status` work, `git add` and `git commit` are refused (oce-svc commits).
+
+### What one run may take (R91)
+| Limit | Where |
+|---|---|
+| CPU and memory: the sandbox's, at most `SANDBOX_MAX_CPUS`, `SANDBOX_MAX_MEMORY` | `control/catalog.py` (422 above it) |
+| Its folder, in a control namespace: `SANDBOX_DISK` (5g), looked at every 20 s; a run that makes it grow above ends as `failed` | `runners/disk.py` |
+| Live command output: in pieces of 4,000 characters; after 2,000,000 per run no more is sent, the command goes on | `runners/codex.py` |
+| The live `diff`: once per second, and the last one at the end of the turn | `runners/codex.py` |
+| Tool calls: 8 at once, the next gets 429 | `features/mcp.py` |
+
+On Kubernetes all checkouts share one volume. When less than 15 % of it is free (bytes or
+inodes) and the checkouts are a part of that worth deleting, finished work is deleted before its `OCE_TASK_KEEP_DAYS`, failed groups last; below 3 % nothing new
+starts. All sandboxes of a node together may have 16,384 processes.
+
+### The model proxy (sandbox Pods)
+A Pod calls `/sandbox/openai/v1` with its run's key (`features/model_proxy.py`). oce-svc lets through the run's own model
+only, tools of the types `function`, `custom`, `local_shell`, `namespace` (of these) and `tool_search` with
+`execution: client`, `web_search` only for an agent that has that tool, and images and files as `data:` URLs only;
+anything else is 400. Codex 0.177.4 puts tools in `tools`, or for `gpt-5.6-terra` in an `additional_tools` item of `input`:
+both are checked (recorded from the image, 2026-12-20).
 
 ### Per-run `config.toml`
 ```toml

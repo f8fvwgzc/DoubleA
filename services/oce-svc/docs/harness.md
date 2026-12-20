@@ -14,12 +14,17 @@ harness's. Table `oce.harness_profiles`; RPC `harness.list` / `harness.upsert`; 
 | `max_output_tokens`, `timeout_s`, `max_tool_calls` | limits. The timeout ends the run as `failed`; it counts only while the run is `running`, not while it waits for a person ([runs.md](runs.md#timeouts)). Past `max_tool_calls` the model gets one more answer, then the run fails ([runs.md](runs.md#tools)) |
 | `max_concurrent` | running runs per agent per workspace (scheduler slot) |
 
+In the control API (R91) a Codex harness is called a **sandbox** ([OCE-API.md](OCE-API.md#sandboxes)). It belongs to a
+task, not to an agent, and has its own `image`, `cpus` and `memory` within the installation's limits.
+
 ## Seeded (`app/seeds.py`, written only when missing)
 | Key | Runner | Use |
 |---|---|---|
 | `chat-safe` | oce, text, 300 s, 4 at a time | chat |
 | `plan-safe` | oce, json, 600 s | task proposals, plans |
 | `code-sandboxed` | codex, workspace-write, network off, every-write, 1800 s, 1 at a time | code runs |
+| `ask-default` | oce, text, 900 s, 20 at a time | `ask` in the control API (R91) |
+| `code-auto` | codex, workspace-write, network off, approval never | tasks of the control API that name no sandbox (R91) |
 
 `kind=code` always uses `code-sandboxed` (or another codex harness); a chat or plan run for an agent with a codex
 harness swaps to `chat-safe` / `plan-safe`.

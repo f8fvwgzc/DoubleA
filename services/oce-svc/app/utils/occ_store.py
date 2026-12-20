@@ -15,6 +15,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from ..db import Session
+from ..models.control import Space
 from ..models.occ import OccAgent, OccNamespace
 from ..models.registry import Agent
 
@@ -204,3 +205,11 @@ async def agent_workspaces() -> list[str]:
     q = select(Agent.workspace_id).where(Agent.status == "active", Agent.workspace_id.is_not(None)).distinct()
     async with Session() as db:
         return sorted(str(w) for w in (await db.scalars(q)).all())
+
+
+async def managed_workspaces() -> list[str]:
+    """The control namespaces (R91): work-svc knows nothing of them, so it never decides about their agents."""
+    async with Session() as db:
+        return sorted(
+            str(i) for i in (await db.scalars(select(Space.id).where(Space.status == "active"))).all()
+        )

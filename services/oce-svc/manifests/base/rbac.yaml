@@ -1,0 +1,26 @@
+# oce-svc starts one Pod per coding task, in its own namespace only. The task Pods have no rights and no token.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: oce-svc }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: oce-sandbox }
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: oce-svc-sandboxes }
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: oce-svc-sandboxes }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: oce-svc-sandboxes }
+subjects: [{ kind: ServiceAccount, name: oce-svc }]

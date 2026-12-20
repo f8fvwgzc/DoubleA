@@ -1,0 +1,17 @@
+# What exists after the first start: nobody has to set up anything by hand. The fields are those of the API
+# (services/oce-svc/docs/OCE-API.md#bootstrap). ${NAME} comes from the Secret oce-svc. Change the file and apply it
+# again: new and changed items are applied, nothing is deleted.
+version: 1
+namespaces:
+  - key: team-a
+    name: Team A
+    labels: { team: a }
+    limits: { max_tasks_per_group: 20, max_parallel_tasks: 4 }
+    openai: { api_key: "${OPENAI_API_KEY}" }
+    agents:
+      - key: assistant # answers questions: POST /v1/namespaces/team-a/agents/assistant/ask
+        name: Assistant
+        instructions: You answer questions about our systems. Say so when you do not know.
+      - key: coder # does tasks: POST /v1/namespaces/team-a/task-groups
+        name: Coder
+        instructions: You change code as the task says, run its tests and say what you changed.

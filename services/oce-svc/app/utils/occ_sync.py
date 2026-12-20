@@ -302,15 +302,18 @@ async def _clear(ws_key: str, requeue: bool = True) -> tuple[dict, bool]:
     return _out(ns_id, changed), not deferred and not cs
 
 
-async def align(homes: list[dict]) -> int:
+async def align(homes: list[dict], managed: frozenset[str] | set[str] = frozenset()) -> int:
     """Make the registry follow work-svc, which says whether an agent exists and is active (`agents.home`: {key,
     workspace_id, is_active}). Rows older than GRACE_S only: missing or inactive there → `disabled` here; active
     there but disabled here → `active`; a row without a workspace gets it. Only these two fields change and
-    nothing is deleted. Returns how many rows changed."""
+    nothing is deleted. Agents of `managed` workspaces (control namespaces, R91) are not work-svc's: they are left
+    alone. Returns how many rows changed."""
     home = {h["key"]: h for h in homes if isinstance(h, dict) and h.get("key")}
     changed = 0
     for r in await store.registry_rows():
         if r["age_s"] is not None and r["age_s"] < GRACE_S:  # by the database's clock, which wrote updated_at
+            continue
+        if r["workspace_id"] in managed:
             continue
         h = home.get(r["key"]) or {}
         active = bool(h.get("is_active"))
@@ -342,22 +345,36 @@ async def _drop_env() -> bool:
     return False
 
 
-async def reconcile() -> bool:
-    """One pass: ask work-svc once which agents exist (`agents.home`), `align` the registry to it, clear the old
-    `dw-env` Namespace, then sync every workspace that has a Namespace row or an active agent. work-svc does not
-    answer → nothing is changed. True when OCC or work-svc was down (the loop then retries sooner). One workspace
-    whose settings cannot be read does not stop the others."""
+async def _homes() -> list[dict] | None:
+    """Which agents exist, by work-svc (`agents.home`). None: it did not answer. Without a work-svc there are none."""
+    if settings().standalone:
+        return []
     try:
         homes = await clients.work().call("agents.home", {})
     except Exception as e:  # noqa: BLE001  (work-svc down or restarting)
         log.warning("reconcile: work-svc did not answer agents.home: %s", type(e).__name__)
+        return None
+    return homes if isinstance(homes, list) else None
+
+
+async def reconcile() -> bool:
+    """One pass: ask work-svc once which agents exist (`agents.home`), `align` the registry to it, clear the old
+    `dw-env` Namespace, then sync every workspace that has a Namespace row or an active agent. work-svc does not
+    answer → only the control namespaces (R91) are synced, they do not depend on it. True when OCC or work-svc was
+    down (the loop then retries sooner). One workspace whose settings cannot be read does not stop the others.
+    """
+    managed = set(await store.managed_workspaces())
+    homes = await _homes()
+    if homes is None and not managed:
         return True
-    if not isinstance(homes, list):
-        return True
-    await align(homes)
-    if await _drop_env():
-        return True
+    if homes is not None:
+        if not settings().standalone:  # nobody to follow: an empty answer would disable every agent
+            await align(homes, managed)
+        if await _drop_env():
+            return True
     keys = (set(await store.all_ws_keys()) | set(await store.agent_workspaces())) - {ENV_ROW}
+    if homes is None:
+        keys &= managed
     unread = 0
     for wk in sorted(keys):
         res = await sync_workspace(wk, wait_s=0)
@@ -366,7 +383,7 @@ async def reconcile() -> bool:
         if res.get("down"):
             log.warning("reconcile: the OpenAI settings of %s could not be read", wk)
             unread += 1
-    return bool(keys) and unread == len(keys)
+    return homes is None or (bool(keys) and unread == len(keys))
 
 
 async def reconcile_loop() -> None:

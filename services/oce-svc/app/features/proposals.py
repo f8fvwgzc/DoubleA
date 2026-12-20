@@ -28,6 +28,7 @@ from sqlalchemy import select
 from ..db import Session
 from ..models import AgentProposal, HarnessProfile, Skill
 from ..prompts.assemble import render_profile
+from ..utils import spaces
 from ..utils.events import emit
 from .execute import as_dict
 from .rpc import not_found, rpc
@@ -75,8 +76,8 @@ def harness_of(v: Any, known: set[str]) -> str:
 
 
 async def _known(db) -> tuple[set[str], set[str]]:
-    """The skill keys and the harness keys that exist now."""
-    skills = set((await db.execute(select(Skill.key))).scalars())
+    """The skill keys (without those of control namespaces) and the harness keys that exist now."""
+    skills = await spaces.shared(db, (await db.execute(select(Skill.key))).scalars())
     return skills, set((await db.execute(select(HarnessProfile.key))).scalars())
 
 

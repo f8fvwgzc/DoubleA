@@ -12,5 +12,5 @@ What each side does with it: [oce-svc.md](oce-svc.md#non_agentic-r39).
 | `FALSE` | All agentic flows on. |
 
 - Backend: `doublea_common.non_agentic()`; routers use `Depends(agentic_enabled)`. work-svc agent-tool RPCs
-  (run token) and every oce-svc route (`/rpc`, `/mcp`, run streams) refuse too; oce-svc starts no workers.
+  (run token) and every oce-svc route (`/rpc`, `/mcp`, `/v1` (R91), run streams) refuse too; oce-svc starts no workers.
 - Frontend: `GET /api/v1/config` → `non_agentic`; wrap UI in `<Agentic>` (custom component).

@@ -35,6 +35,10 @@ class Agent(Base, Stamped):
     workspace_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True)
     model: Mapped[str | None] = mapped_column(String(120))
     effort: Mapped[str | None] = mapped_column(String(20))
+    # R91, agents of a control namespace: the tools they may use ("web_search", "billing.*") and the Codex plugins
+    # (keys of the namespace's plugins) that are installed for their code tasks.
+    tools: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    plugins: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
 
 
 class PromptVersion(Base):
@@ -80,3 +84,7 @@ class HarnessProfile(Base, Stamped):
     timeout_s: Mapped[int] = mapped_column(Integer, default=600)
     max_tool_calls: Mapped[int] = mapped_column(Integer, default=20)
     max_concurrent: Mapped[int] = mapped_column(Integer, default=2)  # per agent per workspace
+    # R91: the sandbox container of a Codex run. None: SANDBOX_IMAGE, SANDBOX_CPUS, SANDBOX_MEMORY
+    image: Mapped[str | None] = mapped_column(String(300))
+    cpus: Mapped[str | None] = mapped_column(String(10))
+    memory: Mapped[str | None] = mapped_column(String(10))

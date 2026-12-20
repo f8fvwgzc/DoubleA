@@ -1,0 +1,48 @@
+# The run queue, leases and live events. Postgres has the truth: a lost Redis costs the runs that were under way.
+apiVersion: v1
+kind: Service
+metadata: { name: oce-redis }
+spec:
+  selector: { app.kubernetes.io/name: oce-redis }
+  ports: [{ name: redis, port: 6379, targetPort: 6379 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: oce-redis }
+spec:
+  serviceName: oce-redis
+  selector: { matchLabels: { app.kubernetes.io/name: oce-redis } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: oce-redis } }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        { runAsNonRoot: true, runAsUser: 999, runAsGroup: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: redis
+          image: redis:8-alpine
+          # the password goes in over stdin: an argument could be read in the Pod's spec and process list
+          command: [sh, -c, 'printf "requirepass %s\nappendonly yes\ndir /data\nmaxmemory 400mb\nmaxmemory-policy noeviction\n" "$REDIS_PASSWORD" | exec redis-server -']
+          env: [{ name: REDIS_PASSWORD, valueFrom: { secretKeyRef: { name: oce-redis, key: password } } }]
+          ports: [{ containerPort: 6379 }]
+          readinessProbe: { tcpSocket: { port: 6379 }, periodSeconds: 5 }
+          securityContext:
+            { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 512Mi } }
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 2Gi } } }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: oce-redis }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: oce-redis } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: oce-svc } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: oce-svc } }
+      ports: [{ protocol: TCP, port: 6379 }]

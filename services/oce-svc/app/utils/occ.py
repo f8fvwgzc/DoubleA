@@ -26,7 +26,7 @@ from .redact import Redactor
 
 log = logging.getLogger("oce.occ")
 
-NOT_REACHABLE = "OpenClaw Enterprise is not reachable (make oce-up)"
+NOT_REACHABLE = "OpenClaw Enterprise is not reachable: try again in a minute (development: make oce-up)"
 RESTART = "then stop and start oce-svc"  # a new key in .env reaches a running process only this way
 NOT_CONFIGURED = f"OpenClaw Enterprise is not configured: OCC_URL and OCC_API_KEY (make oce-key, {RESTART})"
 KEY_REFUSED = f"OCC_API_KEY refused (make oce-key, {RESTART})"
@@ -154,6 +154,21 @@ class Occ:
         except ValueError:
             raise OccError(502, "BAD_RESPONSE", "OCC_URL did not answer like OpenClaw Enterprise") from None
         return doc["data"] if isinstance(doc, dict) and "data" in doc else doc
+
+    async def raw(self, method: str, path: str, *, query: str = "", body: bytes = b"") -> httpx.Response:
+        """One OCC call with OCC's own answer, for the admin's pass-through (control/oce.py). Only the body and the
+        query come from the caller, no header."""
+        http = self._open()
+        head = {"Content-Type": "application/json"} if body else {}
+        try:
+            return await http.request(method, path + (f"?{query}" if query else ""), content=body or None,
+                                      headers=head, timeout=_timeout(630.0))  # fmt: skip
+        except httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol:
+            raise NotConnected() from None
+        except httpx.TimeoutException:
+            raise OccError(504, "TIMEOUT", "OpenClaw Enterprise did not answer in time") from None
+        except httpx.TransportError:
+            raise OccError(502, "CONNECTION_LOST", "the connection to OpenClaw Enterprise was lost") from None
 
     async def get(self, path: str) -> Any:
         return await self.request("GET", path)

@@ -11,12 +11,14 @@ with the run token. A decline, a stop or the timeout (`APPROVAL_TIMEOUT_S`) refu
 import asyncio
 import contextlib
 import json
+import uuid
 from datetime import UTC, datetime
 
 from ..config import settings
 from ..db import Session
 from ..features import platform_tools
 from ..models import Approval
+from ..utils import events
 from .base import RunContext, Stopped
 
 ASK_FIRST = {
@@ -25,6 +27,7 @@ ASK_FIRST = {
     *platform_tools.WRITES,  # create / change teams, projects, issues, tasks (R86)
 }  # tools that change shared work (proposals wait for a person anyway)
 ACCEPT = ("accept", "acceptForSession")
+TELL_AGAIN_S = 1.0  # Redis is away: the person has not heard of the approval yet
 
 
 def summary(tool: str, args: dict) -> str:
@@ -79,11 +82,22 @@ async def ask(ctx: RunContext, kind: str, request: dict, text: str) -> str:
         row_id, aid = row.id, str(row.id)
     waiter = stop = None
     try:
-        await ctx.set_status("waiting")
         waiter = asyncio.create_task(ctx.control.wait_approval(aid, settings().approval_timeout_s))
         stop = asyncio.create_task(ctx.control.stopped.wait())
-        await asyncio.sleep(0)  # the waiter registers first, so no answer can arrive before anyone listens
-        await ctx.emit("approval.needed", {"approval_id": aid, "kind": kind, "summary": text, **request})
+        # the waiter registers first: no answer can arrive before anyone listens, and the end of another approval
+        # cannot set the run back to `running` any more (RunContext.set_status)
+        await asyncio.sleep(0)
+        await ctx.set_status("waiting")
+        needed = {"approval_id": aid, "kind": kind, "summary": text, **request}
+        while await ctx.emit("approval.needed", needed) is False:
+            if waiter.done() or stop.done():
+                break
+            await asyncio.sleep(TELL_AGAIN_S)
+        if group := (ctx.trigger or {}).get(
+            "task_group"
+        ):  # who follows the group need not follow each run (R91)
+            about = {"task": ctx.trigger.get("task"), "run_id": str(ctx.run_id), "approval_id": aid, "kind": kind, "summary": text}  # fmt: skip
+            await events.emit(uuid.UUID(str(group)), "task.approval_needed", about, ctx.redactor)
         done, _ = await asyncio.wait({waiter, stop}, return_when=asyncio.FIRST_COMPLETED)
     except BaseException:  # the run ends here (timed out or cancelled): nobody can answer this card any more
         for t in (waiter, stop):

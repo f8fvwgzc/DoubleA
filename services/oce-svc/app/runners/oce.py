@@ -470,5 +470,6 @@ async def run_tool(ctx: RunContext, call: dict) -> dict:
         ok, result = False, {"error": "the person did not approve this action", "decision": decision}
     else:
         ok, result = await tool_bridge.call(tc, ctx.tools, name, call.get("arguments"))
-    await ctx.emit("tool.result", {"call_id": call_id, "name": name, "ok": ok, "result": result})
+    worked = ok and not (isinstance(result, dict) and result.get("error"))
+    await ctx.emit("tool.result", {"call_id": call_id, "name": name, "ok": worked, "result": result})
     return {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result, default=str)}

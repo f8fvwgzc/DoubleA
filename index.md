@@ -16,7 +16,7 @@
 | [specs/api.md](specs/api.md) | REST + JSON-RPC conventions, OpenAPI client, realtime (SSE / WebSocket). |
 | [specs/frontend.md](specs/frontend.md) | Solid + shadcn layers, caching, IndexedDB, optimistic UI, tab title. |
 | [specs/feature-flags.md](specs/feature-flags.md) | `NON_AGENTIC`. |
-| [specs/deploy.md](specs/deploy.md) | Later: per-service manifests, k8s local/azure, Terraform on Azure. |
+| [specs/deploy.md](specs/deploy.md) | oce-svc + OpenClaw Enterprise on any Kubernetes (R91, built). Later: the other services, Terraform on Azure. |
 | [specs/work-svc.md](specs/work-svc.md) | Main API. |
 | [specs/work-svc-data.md](specs/work-svc-data.md) | work-svc data layer: decisions D1–D15, schema, indexes, counters, read path, Cedar list scopes, cache, NON_AGENTIC strip, migrations (R47–R52). |
 | [specs/events-outbox.md](specs/events-outbox.md) | Transactional outbox, gapless sequencer, relay roles, realtime hub, notifications observers, idempotency, partitions. |
@@ -25,6 +25,8 @@
 | [specs/work-svc-api.md](specs/work-svc-api.md) | work-svc REST route table, operationIds, IssueCard and shared models, Cedar changes. |
 | [specs/context-svc.md](specs/context-svc.md) | Knowledge graph: typed ontology, work sync, repository code graph + analysis, search, agent context. |
 | [specs/oce-svc.md](specs/oce-svc.md) | Agent runtime: OpenClaw Enterprise (R88; one OCE Agent per DoubleA agent, R90) + Codex, ownership, database decision, NON_AGENTIC. |
+| [specs/oce-control-api.md](specs/oce-control-api.md) | oce-svc's `/v1` for any project (R91): what it must do and how it is built. |
+| [services/oce-svc/docs/OCE-API.md](services/oce-svc/docs/OCE-API.md) | **The one API document for other projects**: deploy on Kubernetes, configure, ask agents, assign dependent tasks, every call with headers and payload. |
 | [specs/agent-runs.md](specs/agent-runs.md) | Agent create / edit / disable flow (no built-in agents, R89; in OpenClaw Enterprise too, R90), proposals, runs, tools + Cedar, harness, prompts. |
 | [specs/github-app.md](specs/github-app.md) | GitHub App per workspace: UI → work-svc, installation tokens. |
 | [specs/docs-site.md](specs/docs-site.md) | Docs site: Fumadocs on :4000, EN + JA, API reference, docs:check (R67). |

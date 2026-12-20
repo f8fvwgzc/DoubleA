@@ -51,9 +51,13 @@ def template(name: str) -> str:
     return (TEMPLATES / name).read_text().strip()
 
 
-def base(kind: str) -> str:
+def base(kind: str, space: bool = False) -> str:
+    """`space`: an agent of a control namespace (R91) works for any service, not inside DoubleA."""
     if kind not in KINDS:
         raise ValueError(f"unknown run kind {kind!r}")
+    if space:
+        kind_ = "code" if kind == "code" else "chat"
+        return template("base-space.md") + "\n\n" + template(f"kinds/{kind_}-space.md")
     return template("base.md") + "\n\n" + template(f"kinds/{kind}.md")
 
 
@@ -92,7 +96,10 @@ def harness_text(h: dict) -> str:
     return "\n".join(lines)
 
 
-def rules_text(rules: dict, tool_names: list[str]) -> str:
+def rules_text(rules: dict, tool_names: list[str], space: bool = False) -> str:
+    if space:
+        return (f"## Tools\n- Tools you have: {', '.join(tool_names) or 'none'}.\n"
+                "- Each tool call is checked again; a refused call is final.")  # fmt: skip
     acts = ", ".join(rules.get("actions") or []) or "none"
     return (
         "## Rules (Cedar, decided by work-svc for you as principal)\n"
@@ -124,13 +131,14 @@ def assemble(
     tool_names: list[str],
     context_pack: dict | None,
     input_text: str,
+    space: bool = False,
 ) -> Assembled:
     layers = [
-        Layer("base", base(kind)),
+        Layer("base", base(kind, space)),
         Layer("profile", profile_body.strip() or f"# You are {agent_name}"),
         Layer("skills", skills_text(skills)),
         Layer("harness", harness_text(harness)),
-        Layer("rules", rules_text(rules, tool_names)),
+        Layer("rules", rules_text(rules, tool_names, space)),
         Layer("context", context_text(context_pack)),
         Layer("input", input_text.strip()),
     ]

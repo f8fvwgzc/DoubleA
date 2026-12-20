@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 from app.runners.appserver import AppServer, AppServerError
-from app.runners.codex import APPROVAL, command, sandbox_policy
+from app.runners.codex import APPROVAL
+from app.runners.sandbox import Docker
 
 FAKE = Path(__file__).parent / "fake_appserver.py"
 
@@ -71,22 +72,39 @@ async def _noop(*_):
 
 def test_harness_maps_to_codex():
     assert APPROVAL == {"every-write": "untrusted", "on-request": "on-request", "never": "never"}
-    p = sandbox_policy({"sandbox": "workspace-write", "network": "off"})
+    p = Docker("r", Path("/r"), {"sandbox": "workspace-write", "network": "off"}).policy()
     assert p["type"] == "workspaceWrite" and p["networkAccess"] is False
-    assert sandbox_policy({"sandbox": "read-only", "network": "off"})["type"] == "readOnly"
+    assert Docker("r", Path("/r"), {"sandbox": "read-only", "network": "off"}).policy()["type"] == "readOnly"
 
 
 def test_sandbox_command_is_locked_down(tmp_path):
-    argv = command("r1", tmp_path)
+    argv = Docker("r1", tmp_path, {}).argv()
     joined = " ".join(argv)
     assert argv[:3] == ["docker", "run", "-i"] and "--rm" in argv
     assert "--security-opt no-new-privileges" in joined and "--pids-limit" in joined
-    assert f"{tmp_path}:/work" in joined and argv[-2:] == ["codex", "app-server"]
+    assert argv[-2:] == ["codex", "app-server"]
     envs = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
     assert all(
         "=" not in e or e.startswith("CODEX_HOME=") for e in envs
     ), "secrets pass by name, never by value"
     assert "GITHUB" not in joined, "the GitHub token never enters the sandbox"
+
+
+def test_sandbox_sees_only_what_codex_needs_and_git_read_only(tmp_path):
+    """oce-svc runs git in the checkout afterwards: no command in the container may write its settings (R91)."""
+
+    def mounts() -> dict[str, str]:
+        argv = Docker("r1", tmp_path, {}).argv()
+        return dict(argv[i + 1].split(":", 1) for i, a in enumerate(argv) if a == "-v")
+
+    own = {
+        f"{tmp_path}/repo": "/work/repo",
+        f"{tmp_path}/repo/.git": "/work/repo/.git:ro",
+        f"{tmp_path}/.codex": "/work/.codex",
+    }
+    assert mounts() == own
+    (tmp_path / ".marketplaces").mkdir()
+    assert mounts() == own | {f"{tmp_path}/.marketplaces": "/work/.marketplaces:ro"}
 
 
 def test_sandbox_lets_codex_sandbox_start_but_nothing_else(tmp_path):
@@ -96,7 +114,7 @@ def test_sandbox_lets_codex_sandbox_start_but_nothing_else(tmp_path):
 
     from app.config import settings
 
-    argv = command("r1", tmp_path)
+    argv = Docker("r1", tmp_path, {}).argv()
     joined = " ".join(argv)
     assert "--cap-drop ALL" in joined and "--read-only" in argv
     prof_path = settings().seccomp_path

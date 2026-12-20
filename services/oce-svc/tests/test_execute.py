@@ -78,6 +78,7 @@ def env(monkeypatch):
 
     async def _set(_rid, **values):
         e.sets.append(values)
+        return True
 
     async def _claim(_rid):
         return e.claimed
@@ -287,14 +288,10 @@ def test_stopping_a_queued_run_is_one_conditional_write(monkeypatch):
         sent.append(msg)
         return 1
 
-    async def srem(*_):
-        return 1
-
     monkeypatch.setattr(runs, "Session", Db)
     monkeypatch.setattr(runs, "_run", _run)
     monkeypatch.setattr(runs.events, "emit", emit)
     monkeypatch.setattr(runs, "publish", publish)
-    monkeypatch.setattr(runs, "redis", lambda: NS(srem=srem))
     assert asyncio.run(runs.runs_control(str(rid), "stop", "u1")) == {
         "run_id": str(rid),
         "status": "canceled",

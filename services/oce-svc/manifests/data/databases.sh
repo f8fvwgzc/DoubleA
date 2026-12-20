@@ -1,0 +1,24 @@
+#!/bin/bash
+# Runs once, when the volume is empty: the roles and databases with the rights each service needs and no more.
+set -euo pipefail
+psql -v ON_ERROR_STOP=1 -U postgres -d postgres <<'SQL'
+\getenv svc OCE_DB_PASSWORD
+\getenv app OCC_APP_PASSWORD
+\getenv mig OCC_MIGRATOR_PASSWORD
+CREATE ROLE oce LOGIN PASSWORD :'svc';
+CREATE ROLE occ_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'app';
+CREATE ROLE occ_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'mig';
+CREATE DATABASE oce;
+CREATE DATABASE occ;
+REVOKE CONNECT ON DATABASE oce, occ FROM PUBLIC;
+GRANT CONNECT ON DATABASE oce TO oce;
+GRANT CONNECT ON DATABASE occ TO occ_migrator, occ_app;
+GRANT CREATE ON DATABASE occ TO occ_migrator;
+\connect oce
+CREATE SCHEMA oce AUTHORIZATION oce;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+\connect occ
+CREATE SCHEMA occ AUTHORIZATION occ_migrator;
+CREATE SCHEMA drizzle AUTHORIZATION occ_migrator;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+SQL

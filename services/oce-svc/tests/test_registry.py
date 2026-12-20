@@ -26,7 +26,7 @@ CONF = {"api_key": "sk-test-workspace-key-0000", "base_url": "https://api.openai
         "models": [{"id": "gpt-a", "efforts": ["low", "medium"], "default_effort": "medium"},
                    {"id": "gpt-b", "efforts": ["low", "high"], "default_effort": "low"}]}  # fmt: skip
 PLANNER = {"key": "planner", "name": "Planner", "description": "Plans the work."}
-NOT_REACHABLE = "OpenClaw Enterprise is not reachable (make oce-up)"
+NOT_REACHABLE = "OpenClaw Enterprise is not reachable: try again in a minute (development: make oce-up)"
 REFUSED = "OCC 500 INTERNAL: boom"  # what a sync says for one agent OCC refused (its `errors`)
 
 

@@ -1480,7 +1480,7 @@ Tells every oce-svc process that a workspace's OpenAI settings changed, and push
   the Agents, Configurations and the Source (the Namespace stays). It waits 10 s at most. It deploys nothing by
   itself: only running Agents on old values are redeployed, in the background (`deploying`).
 - It always answers `ok: true` once the generation moved. When OpenClaw Enterprise could not be synced, `oce` says why
-  instead of the sync fields (for example "OpenClaw Enterprise is not reachable (make oce-up)", "still syncing in the
+  instead of the sync fields (for example "OpenClaw Enterprise is not reachable: try again in a minute (development: make oce-up)", "still syncing in the
   background", "not synced: it is retried later"); the reconcile loop retries. The key is never in the answer.
 
 <RpcParams service="oce-svc" method="models.sync" />

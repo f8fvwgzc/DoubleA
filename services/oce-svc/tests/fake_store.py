@@ -5,7 +5,7 @@
   empty, a second row with the same (ws_key, agent_key) or the same agent_id. Registry agents live in
   `store.registry`; add one with `store.add(key, ws, ...)`.
 - FakeRedis: the commands the sync, the slots, the model router and the run scheduler use (SET NX EX/PX, INCR,
-  zsets, TTLs, the queue's list and set, and the two slot scripts of utils/redis.py through `eval`).
+  zsets, TTLs, the queue's list, and the scripts of utils/redis.py through `eval`).
 - `occ_env(monkeypatch, conf)`: all of it installed with FakeOcc and fast timings. work-svc answers `conf` to
   `secrets.openai_key` and `env.homes` to `agents.home` (None: every registry agent, as it is).
 
@@ -14,6 +14,7 @@
 """
 
 import asyncio
+import fnmatch
 import time
 import uuid
 from datetime import UTC, datetime
@@ -30,7 +31,7 @@ DEFAULTS = {"agent_id": None, "deployed_revision_id": None, "deployed_fp": None,
 NOT_NULL = ("ws_key", "agent_key", "model", "effort", "configuration_id", "conf_fp", "state")
 FUNCTIONS = ("get_ns", "save_ns", "delete_ns", "all_ws_keys", "list_agents", "get_agent", "find_agent",
              "save_agent", "update_agent", "update_agent_if", "touch", "delete_agent", "registry_agents",
-             "registry_rows", "set_registry", "agent_workspaces")  # fmt: skip
+             "registry_rows", "set_registry", "agent_workspaces", "managed_workspaces")  # fmt: skip
 
 
 class Refused(Exception):
@@ -42,6 +43,7 @@ class FakeStore:
         self.ns: dict[str, dict] = {}
         self.agents: dict[uuid.UUID, dict] = {}
         self.registry: dict[str, dict] = {}  # oce.agents by key
+        self.managed: list[str] = []  # control namespaces (R91)
         self.down = False
 
     def install(self, monkeypatch) -> FakeStore:
@@ -189,6 +191,10 @@ class FakeStore:
         return sorted({a["workspace_id"] for a in self.registry.values()
                        if a["status"] == "active" and a["workspace_id"]})  # fmt: skip
 
+    async def managed_workspaces(self) -> list[str]:
+        self._up()
+        return sorted(self.managed)
+
 
 class FakeRedis:
     """Strings with TTLs and sorted sets; `down` fails every command."""
@@ -242,17 +248,18 @@ class FakeRedis:
     async def exists(self, key):
         return int(self._live(key) is not None)
 
-    async def sadd(self, key, member):
-        members = self.data.setdefault(key, set())
-        new = member not in members
-        members.add(member)
-        return int(new)
-
-    async def srem(self, key, member):
-        self.data.get(key, set()).discard(member)
-
     async def rpush(self, key, value):
+        self._live(key)
         self.data.setdefault(key, []).append(value)
+
+    async def lpos(self, key, value):
+        line = self._live(key) or []
+        return line.index(value) if value in line else None
+
+    async def scan_iter(self, match, **_count):
+        for key in [x for x in self.data if fnmatch.fnmatch(x, match)]:
+            if self._live(key) is not None:
+                yield key
 
     async def blpop(self, keys, **_wait):
         """The next queued item, or None after one turn of the event loop (never blocks a test)."""
@@ -263,24 +270,57 @@ class FakeRedis:
         return None
 
     async def eval(self, script, numkeys, *args):
-        """The run-slot scripts of utils/redis.py, by what they do."""
-        keys, argv = args[:numkeys], [float(a) for a in args[numkeys:]]
-        counts = [int(self._live(key) or 0) for key in keys]
-        if script == redis_keys.TAKE_SLOT:
-            if counts[0] >= argv[0] or counts[1] >= argv[1]:
+        """The scripts of utils/redis.py, by what they do (tests/control/test_queue.py runs the real ones)."""
+        keys, argv = args[:numkeys], args[numkeys:]
+        self._live(keys[0])
+        line = self.data.setdefault(keys[0], [])
+        if script == redis_keys.ENQUEUE:
+            if argv[0] in line or any(argv[0] in self._z(key) for key in keys[1:3]):
                 return 0
-            for key in keys:
-                await self.incr(key)
-                await self.expire(key, argv[2])
+            line.append(argv[0])
+        elif script == redis_keys.WAKE:
+            self._wake(line, keys)
+        elif script == redis_keys.UNPARK:
+            line.extend(x for x, _ in sorted(self._z(keys[1]).items(), key=lambda x: x[1]))
+            del self.data[keys[1]]
         elif script == redis_keys.GIVE_SLOT:
-            for key, n in zip(keys, counts, strict=True):
-                if n <= 1:
+            if not await self.delete(keys[6]):
+                return 0
+            for key in keys[4:6]:
+                if await self.incr(key) <= 2:  # it was 1
                     await self.delete(key)
                 else:
-                    self.data[key] = n - 1
+                    self.data[key] -= 2
+            self._wake(line, keys)
+        elif script == redis_keys.TAKE_SLOT:
+            run, age, ws_limit, agent_limit, ttl, holder, lease_s = argv
+            if self._live(keys[6]) is not None:
+                return -1
+            room = int(self._live(keys[4]) or 0) < ws_limit
+            if int(self._live(keys[5]) or 0) >= agent_limit:
+                self._z(keys[2])[run], self._z(keys[3])[run] = age, agent_limit
+                if room:
+                    self._wake(line, keys)
+                return 0
+            if not room:
+                self._z(keys[1])[run] = age
+                return 0
+            for key in keys[4:6]:
+                await self.incr(key)
+                await self.expire(key, ttl)
+            await self.set(keys[6], "1", ex=ttl)
+            await self.set(keys[7], holder, ex=lease_s)
         else:
             raise NotImplementedError("an unknown script")
         return 1
+
+    def _wake(self, line: list, keys) -> None:
+        running, limits = int(self._live(keys[5]) or 0), self._z(keys[3])
+        able = [x for x in self._z(keys[2]) if running < limits[x]]
+        for z, waiting in ((self._z(keys[1]), self._z(keys[1])), (self._z(keys[2]), able)):
+            if waiting:
+                line.insert(0, oldest := min(waiting, key=z.get))
+                del z[oldest]
 
     def _z(self, key) -> dict:
         z = self._live(key)
@@ -297,6 +337,9 @@ class FakeRedis:
     async def zrem(self, key, *members):
         z = self._z(key)
         return sum(z.pop(m, None) is not None for m in members)
+
+    async def zscore(self, key, member):
+        return self._z(key).get(member)
 
     async def zcard(self, key):
         return len(self._z(key))

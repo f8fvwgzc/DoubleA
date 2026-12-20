@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from doublea_common.jsonrpc import RpcError
 
 from ..config import settings
-from . import clients
+from . import clients, spaces
 from .redis import k, redis
 lazy from . import occ_agents, occ_resources
 
@@ -99,6 +99,15 @@ def env_conf() -> dict:
             "models": models, "default_model": models[0]["id"] if models else None, "env": True}  # fmt: skip
 
 
+async def _read(workspace_id: str) -> dict:
+    """The settings as their owner has them: a control namespace's are ours (R91), a workspace's are work-svc's."""
+    if (space := await spaces.get(workspace_id)) is not None:
+        return spaces.openai_conf(space, env_conf())
+    if settings().standalone:
+        return {}
+    return await clients.work().call("secrets.openai_key", {"workspace_id": workspace_id}) or {}
+
+
 async def workspace_conf(workspace_id: str | None) -> dict:
     """The workspace's settings with `_gen`, cached CACHE_S while the shared generation is unchanged. work-svc (or
     Redis) not answering → {"unknown": True}, not cached: runs are refused, never moved to the .env key. An answer
@@ -111,7 +120,7 @@ async def workspace_conf(workspace_id: str | None) -> dict:
         if hit and hit[0] > time.monotonic() and hit[1].get("_gen") == gen:
             return hit[1]
         for _ in range(3):
-            conf = await clients.work().call("secrets.openai_key", {"workspace_id": workspace_id}) or {}
+            conf = await _read(workspace_id)
             now = await generation(workspace_id)
             if now == gen:
                 break
@@ -121,16 +130,24 @@ async def workspace_conf(workspace_id: str | None) -> dict:
     except Exception as e:  # noqa: BLE001  (logged without details: they could hold the URL)
         log.warning("reading the OpenAI settings of %s failed: %s", workspace_id, type(e).__name__)
         return {"unknown": True}
-    conf = {**(conf if conf.get("api_key") else env_conf()), "_gen": gen}
+    ours = conf.get("api_key") or conf.get("namespace")  # a control namespace took the fallback already
+    conf = {**(conf if ours else env_conf()), "_gen": gen}
     _cache[workspace_id] = (time.monotonic() + CACHE_S, conf)
     return conf
+
+
+def where(conf: dict) -> str:
+    """Where a person changes these settings: a control namespace (R91) has no Organization settings."""
+    if key := conf.get("namespace"):
+        return f"with PUT /v1/namespaces/{key}/openai"
+    return "in Organization settings → OpenAI"
 
 
 def require_key(conf: dict) -> None:
     if conf.get("unknown"):
         raise ModelUnavailable()
     if not conf.get("api_key"):
-        raise ModelError("OpenAI is not configured: configure OpenAI in Organization settings")
+        raise ModelError(f"OpenAI is not configured: configure OpenAI {where(conf)}")
 
 
 def pick(conf: dict, want_model: str | None, want_effort: str | None) -> tuple[str, str | None]:
@@ -139,7 +156,7 @@ def pick(conf: dict, want_model: str | None, want_effort: str | None) -> tuple[s
     default. Never returns a model outside `conf.models`."""
     enabled = {m["id"]: m for m in conf.get("models") or [] if m.get("id")}
     if not enabled:
-        raise ModelError("no model is enabled: enable one in Organization settings → OpenAI")
+        raise ModelError(f"no model is enabled: enable one {where(conf)}")
     want = (want_model or "").removeprefix("openai/")
     if want in enabled:
         m = enabled[want]

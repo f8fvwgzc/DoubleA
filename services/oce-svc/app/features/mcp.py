@@ -10,23 +10,35 @@ on every call. `tools/list` shows only the tools this run's rules allow (feature
 import json
 import logging
 import uuid
+from collections import Counter
 from typing import Any
 
 from doublea_common import non_agentic
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic_core import from_json
 
 from ..db import Session
 from ..models import Agent, HarnessProfile, Run
 from ..runners import approval
+from ..runners.base import Stopped
+from ..utils import body, spaces
 from ..utils.redis import k, redis
 from . import tools as tool_bridge
 from .execute import LIVE
+from .model_proxy import crowded
 
 log = logging.getLogger("oce.mcp")
 router = APIRouter()
 SERVER = {"name": "doublea", "version": "0.2.0"}
 PROTOCOL = "2025-06-18"
+MAX_BODY = 4 * 1024 * 1024  # the agent's own commands can call this too
+MAX_VALUES = 50_000  # in one body: the arguments stay here while a person decides or a service works
+MAX_CALLS = 8  # of one run at once; Codex makes a few, its commands could make thousands
+MAX_BATCH = 50  # each small `tools/list` in it gets the whole list as its answer
+
+
+BUSY: Counter[str] = Counter()  # run id → its calls that are here now
 
 
 def _err(mid: Any, code: int, message: str) -> dict:
@@ -40,7 +52,9 @@ async def _context(run_id: str) -> tuple[tool_bridge.ToolCtx, list[tool_bridge.T
     token = await redis().hget(k("run", run_id, "secrets"), "run_token")
     async with Session() as db:
         run = await db.get(Run, uuid.UUID(run_id))
-        if run is None or run.status not in ("running", "waiting") or not token:
+        managed = run is not None and await spaces.get(run.workspace_id) is not None
+        # a control namespace's run (R91) may need a person's answer, which only its own instance can wait for
+        if run is None or run.status not in ("running", "waiting") or not token or managed:
             return None
         agent = await db.get(Agent, run.agent_key)
         harness = await db.get(HarnessProfile, run.harness_key)
@@ -85,8 +99,11 @@ async def _one(msg: dict, run_id: str) -> dict | None:
     if method == "tools/call":
         name = str(params.get("name", ""))
         args = params.get("arguments")
-        refused = await _ask_first(run_id, name, args)
-        ok, out = (False, refused) if refused else await tool_bridge.call(tctx, allowed, name, args)
+        try:
+            refused = await _ask_first(run_id, name, args)
+            ok, out = (False, refused) if refused else await tool_bridge.call(tctx, allowed, name, args)
+        except Stopped:  # the run ends now; Codex still gets an answer to this call
+            ok, out = False, {"error": "the run was stopped"}
         text = json.dumps(out, default=str)
         return {
             "jsonrpc": "2.0",
@@ -105,16 +122,35 @@ async def mcp(request: Request) -> Response:
     run_id = await redis().get(k("mcp", key)) if key else None
     if not run_id:
         return JSONResponse({"detail": "unknown or expired run key"}, status_code=401)
+    if BUSY[run_id] >= MAX_CALLS:
+        return JSONResponse({"detail": f"this run has {MAX_CALLS} calls open already"}, status_code=429)
+    BUSY[run_id] += 1
     try:
-        body = await request.json()
+        return await _answer(request, run_id)
+    finally:
+        BUSY[run_id] -= 1
+        if not BUSY[run_id]:
+            del BUSY[run_id]
+
+
+async def _answer(request: Request, run_id: str) -> Response:
+    raw = await body.read(request, MAX_BODY)
+    if raw is None:
+        return JSONResponse({"detail": "the request is larger than 4 MB"}, status_code=413)
+    if crowded(raw, MAX_VALUES):
+        return JSONResponse({"detail": f"the request has more than {MAX_VALUES} values"}, status_code=413)
+    try:
+        msg = from_json(raw)
     except ValueError:
         return JSONResponse(_err(None, -32700, "Parse error"), status_code=400)
-    if isinstance(body, list):
-        out = [r for r in [await _one(m, run_id) for m in body if isinstance(m, dict)] if r is not None]
+    if isinstance(msg, list) and len(msg) > MAX_BATCH:
+        return JSONResponse(_err(None, -32600, f"more than {MAX_BATCH} messages"), status_code=400)
+    if isinstance(msg, list):
+        out = [r for r in [await _one(m, run_id) for m in msg if isinstance(m, dict)] if r is not None]
         return JSONResponse(out) if out else Response(status_code=202)
-    if not isinstance(body, dict):
+    if not isinstance(msg, dict):
         return JSONResponse(_err(None, -32600, "Invalid Request"), status_code=400)
-    res = await _one(body, run_id)
+    res = await _one(msg, run_id)
     return JSONResponse(res) if res is not None else Response(status_code=202)
 
 

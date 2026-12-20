@@ -1,11 +1,13 @@
 """Git for code runs (R34). Runs on the oce-svc host, never inside the sandbox: the GitHub installation token stays
-in this process (env-based git config, not argv, not a file), so Codex never sees it.
+in this process (env-based git config, not argv, not a file), so Codex never sees it. An agent wrote the checkout, so
+git runs as in safe_git.py: nothing in it, like a nested repository with a filter, may run a command here.
 
 Agents only ever push `agent/<agent-key>/<issue>`; the default branch is refused here (and by branch protection).
 """
 
 import asyncio
 import base64
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -13,10 +15,18 @@ from pathlib import Path
 lazy import httpx
 
 from ..utils.redact import Redactor
+from .safe_git import RepoError, TooLarge, environment, git, staged, unnest
 
-
-class RepoError(Exception):
-    pass
+# how this host reaches the internet: for a clone and a push only
+NETWORK = (
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "GIT_SSL_CAINFO",
+)
 
 
 def branch_name(agent_key: str, issue: str | None, run_id: str) -> str:
@@ -25,23 +35,12 @@ def branch_name(agent_key: str, issue: str | None, run_id: str) -> str:
 
 
 def auth_env(token: str | None, host: str = "github.com") -> dict[str, str]:
-    env = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true"}
+    """The environment of a clone or push: the token, for this host alone."""
+    conf = {}
     if token:
         basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-        env |= {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
-                "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}"}  # fmt: skip
-    return env
-
-
-async def git(*args: str, cwd: Path, env: dict | None = None, redactor: Redactor | None = None) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        "git", *args, cwd=cwd, env={**os.environ, **(env or {})},
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-    )  # fmt: skip
-    out = (await proc.communicate())[0].decode(errors="replace")
-    if proc.returncode != 0:
-        raise RepoError(f"git {args[0]} failed: {(redactor or Redactor()).text(out)[-800:]}")
-    return out
+        conf[f"http.https://{host}/.extraheader"] = f"AUTHORIZATION: basic {basic}"
+    return environment(conf) | {name: os.environ[name] for name in NETWORK if name in os.environ}
 
 
 def check_push(branch: str, default_branch: str | None) -> None:
@@ -58,7 +57,6 @@ async def prepare(run_dir: Path, gh: dict | None, branch: str, redactor: Redacto
         base = (await git("config", "--default", "main", "--get", "doublea.base", cwd=repo)).strip()
         return {"branch": current, "base": base, "path": str(repo), "reused": True}
     await asyncio.to_thread(run_dir.mkdir, parents=True, exist_ok=True)
-    ident = ["-c", "user.name=DoubleA agent", "-c", "user.email=agent@agents.doublea.local"]
     if gh:
         host = gh.get("host") or "github.com"
         url = f"https://{host}/{gh['repo']}.git"
@@ -69,7 +67,7 @@ async def prepare(run_dir: Path, gh: dict | None, branch: str, redactor: Redacto
         base = "main"
         repo.mkdir(exist_ok=True)
         await git("init", "-b", base, cwd=repo)
-        await git(*ident, "commit", "--allow-empty", "-m", "start", cwd=repo)
+        await git("commit", "--allow-empty", "-m", "start", cwd=repo)
     await git("checkout", "-b", branch, cwd=repo)
     await git("config", "doublea.base", base, cwd=repo)
     return {"branch": branch, "base": base, "path": str(repo)}
@@ -79,16 +77,17 @@ async def finish(run_dir: Path, gh: dict | None, info: dict, title: str, body: s
                  redactor: Redactor) -> dict:  # fmt: skip
     """Commit what Codex changed; with a GitHub repo push the agent branch and open a PR."""
     repo = run_dir / "repo"
-    if not (await git("status", "--porcelain", cwd=repo)).strip():
-        return {"changed": False}
-    name, email = author
+    await asyncio.to_thread(unnest, repo)
     await git("add", "-A", cwd=repo)
-    await git("-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-m", title, cwd=repo)
+    if not await staged(repo):
+        return {"changed": False}
+    await git("commit", "-m", title, cwd=repo, env=environment(who=author))
     stat = await git("show", "--stat", "--format=%H", "HEAD", cwd=repo)
     out = {"changed": True, "commit": stat.split("\n", 1)[0].strip(), "stat": stat.split("\n", 1)[-1][-4000:],
            "branch": info["branch"]}  # fmt: skip
     if not gh:
-        out["patch"] = (await git("format-patch", "-1", "--stdout", "HEAD", cwd=repo))[-200_000:]
+        with contextlib.suppress(TooLarge):  # the commit is in the run's folder all the same
+            out["patch"] = (await git("format-patch", "-1", "--stdout", "HEAD", cwd=repo))[-200_000:]
         return out
     check_push(info["branch"], info["base"])
     host = gh.get("host") or "github.com"

@@ -1474,7 +1474,7 @@ Codex の code ランは変わりません。
   Configuration (新しいベース URL や既定のモデル) です。キーかモデルがなければ、Agent、Configuration、Source を削除します (Namespace は残ります)。
   待つのは最大 10 秒です。これだけでは何もデプロイしません。古い値で動いている Agent だけを、バックグラウンドで再デプロイします (`deploying`)。
 - 世代を上げたあとは常に `ok: true` を返します。OpenClaw Enterprise に反映できなかったときは、同期の項目の代わりに `oce` が理由を示します
-  (例:「OpenClaw Enterprise is not reachable (make oce-up)」「still syncing in the background」「not synced: it is retried later」)。
+  (例:「OpenClaw Enterprise is not reachable: try again in a minute (development: make oce-up)」「still syncing in the background」「not synced: it is retried later」)。
   reconcile ループが再試行します。キーが応答に含まれることはありません。
 
 <RpcParams service="oce-svc" method="models.sync" />

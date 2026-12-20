@@ -8,6 +8,7 @@ WORK := cd services/work-svc &&
 .PHONY: env infra-up infra-down infra-ps setup migrate migrate-new seed test test-graph work context oce frontend \
         agentic-on agentic-off oce-db oce-migrate oce-migrate-new sandbox-image ingress-up \
         oce-tools oce-src oce-up oce-key oce-down oce-destroy oce-console oce-pods oce-check \
+        oce-svc-image oce-k8s oce-itest oce-api-doc \
         openapi fmt lint check lines docs docs-build docs-check
 
 env:
@@ -45,7 +46,7 @@ context:
 	cd services/context-svc && $(SVC_RUN) uvicorn app.main:app --reload --port 8101
 
 oce:
-	cd services/oce-svc && $(SVC_RUN) uvicorn app.main:app --reload --port 8102
+	cd services/oce-svc && $(SVC_RUN) uvicorn app.main:app --reload --port 8102 --timeout-graceful-shutdown 2
 
 # --host 127.0.0.1: the ingress container reaches host ports over IPv4 only (Vite's default is [::1] on macOS).
 frontend:
@@ -71,7 +72,7 @@ oce-migrate-new:
 
 # Code sandbox image: one container per Codex run (R54). Codex comes from npm @openai/codex@CODEX_VERSION (R88).
 sandbox-image: env
-	$(COMPOSE) --profile sandbox build sandbox
+	$(if $(PLATFORM),DOCKER_DEFAULT_PLATFORM=$(PLATFORM)) $(COMPOSE) --profile sandbox build sandbox
 
 # Local ingress (R41), also started by infra-up: the app on one port.
 ingress-up: env
@@ -117,6 +118,27 @@ oce-pods:
 # Console over HTTPS, admin password sign-in (then sign-out), OCC API with OCC_API_KEY. Prints no secrets.
 oce-check:
 	./scripts/oce-check.sh
+
+# ---------- oce-svc for other projects, on any Kubernetes (R91; services/oce-svc/docs/OCE-API.md) ----------
+# make oce-svc-image IMAGE=registry.example.com/oce-svc:1 PLATFORM=linux/amd64   (push it yourself)
+IMAGE ?= doublea/oce-svc:r91
+oce-svc-image:
+	docker build $(if $(PLATFORM),--platform $(PLATFORM)) -f services/oce-svc/Dockerfile -t $(IMAGE) .
+
+# make oce-k8s CMD=up|upgrade|check|key|ca|render — inputs: oce-k8s.env (git-ignored) or the environment
+CMD ?= help
+oce-k8s:
+	@uv run --no-project --python 3.15.2 python scripts/oce_k8s $(CMD)
+
+# The /v1 tests against a real service process: their own database and an empty Redis, never the dev ones.
+# make oce-itest OCE_TEST_DATABASE_URL=postgresql://user:password@host/db OCE_TEST_REDIS_URL=redis://host:port
+oce-itest:
+	@test -n "$(OCE_TEST_DATABASE_URL)" -a -n "$(OCE_TEST_REDIS_URL)" || { echo "set OCE_TEST_DATABASE_URL and OCE_TEST_REDIS_URL"; exit 1; }
+	$(OCE) NON_AGENTIC=FALSE OCE_TEST_DATABASE_URL="$(OCE_TEST_DATABASE_URL)" OCE_TEST_REDIS_URL="$(OCE_TEST_REDIS_URL)" uv run pytest -q tests/control
+
+# Write the generated part of OCE-API.md (every call of /v1) again after a change of the API.
+oce-api-doc:
+	$(OCE) uv run python -m scripts.api_doc
 
 # The one switch (R39). Restart work-svc, oce-svc and context-svc after changing it (.env is read at start).
 # agentic-off also pauses OpenClaw Enterprise if its cluster exists (R88); agentic-on leaves it to `make oce-up`.

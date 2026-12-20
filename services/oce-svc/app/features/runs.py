@@ -101,6 +101,7 @@ async def runs_start(body: RunStart) -> dict:
             # one Codex session per task thread (R87): work-svc sends the message into that run instead
             if busy:
                 raise RpcError(-32009, "this task's Codex thread is busy", {"run_id": str(busy)})
+        await db.commit()  # gives the connection back: the next line may need one, and all may be waiting for a second
         conf = await models.workspace_conf(str(body.workspace_id))  # refuse now, not in the queue (R59)
         models.require_key(conf)
         # a model must be enabled; which one runs is decided at run time (runner oce: the agent's own, R90)
@@ -114,7 +115,7 @@ async def runs_start(body: RunStart) -> dict:
     await redis().hset(k("run", run.id, "secrets"), mapping={"run_token": body.run_token})
     await redis().expire(k("run", run.id, "secrets"), settings().run_token_ttl_s)
     await events.emit(run.id, "run.queued", {"agent": agent.key, "kind": body.kind, "runner": harness.runner})
-    await scheduler.enqueue(run.id)
+    await scheduler.enqueue(run)
     return {"run_id": str(run.id), "number": run.number, "status": "queued", "runner": harness.runner}
 
 
@@ -179,7 +180,7 @@ async def _finish_queued(run: Run, by: str | None) -> dict | None:
         await db.commit()
     if not res.rowcount:
         return None
-    await redis().srem(k("queued"), str(run.id))
+    # it stays in the queue: the worker that gets it sees that it is over, and wakes the next one
     await events.emit(
         run.id, "run.finished", {"status": "canceled", "error": "canceled before start", "by": by}
     )
@@ -225,7 +226,8 @@ async def runs_message(run_id: str, text: str, by: str | None = None) -> dict:
 @rpc.method("runs.approve")
 async def runs_approve(run_id: str, approval_id: str,
                        decision: Literal["accept", "acceptForSession", "decline", "cancel"],
-                       by: str | None = None) -> dict:  # fmt: skip
+                       by: str | None = None, ends: bool = False) -> dict:  # fmt: skip
+    """`ends`: the run ends with this decision. In one message, or a quick run goes on before the stop comes."""
     async with Session() as db:
         a = await db.get(Approval, uuid.UUID(approval_id))
         if a is None or str(a.run_id) != run_id:
@@ -235,7 +237,7 @@ async def runs_approve(run_id: str, approval_id: str,
         a.decided_by = by
         await db.commit()
     if not await publish(
-        run_id, {"type": "approval", "approval_id": approval_id, "decision": decision, "by": by}
+        run_id, {"type": "approval", "approval_id": approval_id, "decision": decision, "by": by, "ends": ends}
     ):
         raise RpcError(-32010, "no oce-svc instance is running this run (lost lease)")
     return {"approval_id": approval_id, "decision": decision}

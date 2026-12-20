@@ -27,20 +27,16 @@ def upgrade() -> None:
         schema="oce",
     )
     op.add_column("runs", sa.Column("number", sa.Integer(), nullable=True), schema="oce")
-    op.execute(
-        """
+    op.execute("""
         UPDATE oce.runs r SET number = n.rn
         FROM (SELECT id, row_number() OVER (PARTITION BY workspace_id ORDER BY created_at, id) AS rn
               FROM oce.runs) n
         WHERE r.id = n.id
-        """
-    )
-    op.execute(
-        """
+        """)
+    op.execute("""
         INSERT INTO oce.run_counters (workspace_id, last_number)
         SELECT workspace_id, max(number) FROM oce.runs GROUP BY workspace_id
-        """
-    )
+        """)
     op.alter_column("runs", "number", nullable=False, schema="oce")
     op.create_index("ix_runs_ws_number", "runs", ["workspace_id", "number"], unique=True, schema="oce")
 

@@ -127,6 +127,11 @@ All four share `SEED_PASSWORD`. The seed creates no agents.
 Day to day: `make infra-up`, then the services. To stop: Ctrl-C each service, then `make infra-down`
 (stops containers, keeps volumes).
 
+### Use only oce-svc, from your own project
+
+Other projects need none of the above. One document: [OCE-API.md](services/oce-svc/docs/OCE-API.md). On Kubernetes,
+`make oce-k8s CMD=up` installs OpenClaw Enterprise and oce-svc completely configured.
+
 ## 4. Path B: agentic mode (sandbox image + OpenClaw Enterprise on k3d)
 
 There is no `agentic` Compose profile. Agentic mode is three parts:
@@ -285,7 +290,8 @@ context-svc never reads an OpenAI key or GitHub key from `.env`: it asks work-sv
 | `OCE_MCP_URL` | http://host.docker.internal:8102/mcp | no | no | How Codex in the sandbox reaches oce-svc. |
 | `SANDBOX_CPUS`, `SANDBOX_MEMORY`, `SANDBOX_SECCOMP` | 2, 4g, infra/local/sandbox/seccomp.json | no | no | Sandbox limits. |
 | `CODEX_CMD` | unset | no | no | JSON list that replaces the sandbox command. |
-| `OCE_WORKERS`, `MAX_RUNS_PER_WORKSPACE` | 4, 4 | no | no | Scheduler. |
+| `OCE_WORKERS`, `MAX_RUNS_PER_WORKSPACE` | 4, 4 | no | no | Scheduler. At least 9 workers start with the default limits. |
+| `OCE_ADMIN_KEY`, `OCE_BOOTSTRAP_FILE`, `OCE_EGRESS_ALLOW_HOSTS` | filled by `make env`, empty, empty | no | first: yes | oce-svc's `/v1` for other projects: [all its settings](services/oce-svc/docs/OCE-API.md#settings). |
 | `APPROVAL_TIMEOUT_S`, `RUN_TOKEN_TTL_S` | 900, 1800 | no | no | Approval wait; Redis TTL of run secrets. |
 
 ### frontend

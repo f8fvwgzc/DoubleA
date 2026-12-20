@@ -1,0 +1,15 @@
+# oce-svc. Its databases: ../data, or your own. scripts/oce_k8s adds this installation's settings and installs all of it
+# together with OpenClaw Enterprise (`make oce-k8s CMD=render` prints the result).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: oce-svc
+resources: [namespace.yaml, rbac.yaml, tenants.yaml, storage.yaml, networkpolicy.yaml, deployment.yaml]
+configMapGenerator:
+  - name: oce-svc
+    envs: [settings.properties]
+  - name: oce-svc-bootstrap
+    files: [bootstrap.yaml]
+images:
+  - name: oce-svc
+    newName: doublea/oce-svc
+    newTag: r91

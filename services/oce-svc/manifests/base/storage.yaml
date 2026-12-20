@@ -1,0 +1,8 @@
+# The checkouts of the tasks: oce-svc and each sandbox Pod mount it. ReadWriteOnce works everywhere and keeps all of
+# them on one node; ../scale switches to ReadWriteMany for several replicas and nodes.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: oce-runs }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 20Gi } }

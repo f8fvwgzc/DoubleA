@@ -36,3 +36,7 @@ test-results/
 *.log
 .next/
 docs-site/out/
+
+# Kubernetes installer (scripts/oce_k8s)
+oce-ca.crt
+services/oce-svc/manifests/.render-*/

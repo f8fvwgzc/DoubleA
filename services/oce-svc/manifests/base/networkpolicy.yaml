@@ -1,0 +1,65 @@
+# Nothing talks to anything here unless a rule below says so.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: default-deny }
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Callers: the sandboxes, and the namespaces with the label `oce-svc/client: "true"`. oce-svc itself may go out (OpenAI,
+# git hosts, your services, the Kubernetes API); it checks every configured address on its own.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: oce-svc }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: oce-svc } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app.kubernetes.io/name: oce-sandbox } }
+        - namespaceSelector: { matchLabels: { oce-svc/client: "true" } }
+      ports: [{ protocol: TCP, port: 8102 }]
+  egress: [{}]
+---
+# A task Pod reaches oce-svc only: its tools and its model calls go through it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: oce-sandbox }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: oce-sandbox } }
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: oce-svc } } }]
+      ports: [{ protocol: TCP, port: 8102 }]
+---
+# A sandbox with `network: on` also reaches the internet (packages), never a private address of the cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: oce-sandbox-internet }
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: oce-sandbox, oce-svc/network: "on" } }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: # private, local and reserved ranges, and Azure's platform address; the installer adds the cluster's own
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 168.63.129.16/32
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: node-local-dns } }
+        - ipBlock: { cidr: 169.254.20.10/32 } # the DNS cache of each node, where there is one
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]

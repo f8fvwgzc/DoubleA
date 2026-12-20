@@ -1,43 +1,51 @@
 """Run scheduler (R54): a Redis queue, N workers per oce-svc instance, concurrency slots, leases, recovery.
 
-- Queue: `oce:queue` (FIFO) + `oce:queued` (dedupe). Postgres `runs.status = queued` is the source of truth;
-  on startup every queued run is put back on the queue.
-- Slots: at most `MAX_RUNS_PER_WORKSPACE` running runs per workspace and the harness `max_concurrent` per agent per
-  workspace (atomic Lua in utils/redis.py). A run that cannot get a slot goes to the back of the queue. The
-  counters live `timeout_s + 900` s and the run's heartbeat pushes that out, so a run held for a person keeps
-  its slot. `oce:slot:<id>` says that the run holds one: whoever deletes it (the worker when the run ends, or
-  `recover` for a lost run) gives the slot back, so it is given back exactly once.
-- Leases: `oce:lease:<id>` (30 s, heartbeat 10 s) names the instance running it, written before the run starts.
+- Queue: `oce:queue` (FIFO). Postgres `runs.status = queued` is the source of truth, and the lists in Redis say
+  which of those runs wait: one that is in none of them is put back, at startup and by `watch`.
+- Slots: at most `MAX_RUNS_PER_WORKSPACE` running runs per workspace (a control namespace: its `max_running_runs`)
+  and the harness `max_concurrent` per agent per workspace (atomic Lua in utils/redis.py). A run that cannot get a
+  slot is parked beside the queue and costs nothing there; a slot that is given back wakes the next one that its
+  own limit lets start. The counters live `timeout_s + 900` s and the run's heartbeat pushes that out, so a run held
+  for a person keeps its slot. `oce:slot:<id>` says that the run holds one: whoever deletes it (the worker when the
+  run ends, `recover` for a lost run, or `watch` for one that ended while Redis was away) gives the slot back,
+  exactly once.
+- Leases: `oce:lease:<id>` (30 s, heartbeat 10 s) names the instance running it, written together with the slot.
   A run whose lease is gone after a crash is marked failed at the next startup, and once more LEASE_S + BEAT_S
   later (a quick restart finds the dead process's leases still alive); control messages to it reach nobody.
-- Workers: OCE_WORKERS, but at least MAX_RUNS_PER_WORKSPACE + 1. A run that waits for an OCE Agent slot keeps its
-  worker for up to OCE_DEPLOY_WAIT_S, so the runs of one workspace alone can never take every worker.
+- Workers: OCE_WORKERS, but more than the runs of one workspace, or of one control namespace at the default limit,
+  can hold. A run that waits for an OCE Agent slot keeps its worker for up to OCE_DEPLOY_WAIT_S, a paused one for an
+  hour, so a control namespace never holds the last worker, whatever its limit is.
 """
 
 import asyncio
+import contextlib
 import logging
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .config import settings
 from .db import Session
-from .models import HarnessProfile, Run
+from .models import ACTIVE, Approval, HarnessProfile, Run, Space
+from .utils import redis as queue
+from .utils import spaces
 from .utils.events import emit
-from .utils.redis import give_slot, k, redis, slot_keys, take_slot
+from .utils.redis import k, redis, slot_keys
+lazy from .runners import sandbox
 
 log = logging.getLogger("oce.scheduler")
 LEASE_S, BEAT_S = 30, 10
+WATCH_S = 60
 STOP_WAIT_S = 20  # how long a stop waits for the cancelled workers to clean up
+HELD = ("running", "waiting", "paused")  # a worker has the run
+LOST = "oce-svc restarted during the run"
 _tasks: list[asyncio.Task] = []
 _stop = asyncio.Event()
 
 
-async def enqueue(run_id: uuid.UUID | str) -> None:
-    r = redis()
-    if await r.sadd(k("queued"), str(run_id)):
-        await r.rpush(k("queue"), str(run_id))
+async def enqueue(run: Run) -> None:
+    await queue.enqueue(run.id, run.workspace_id, run.agent_key)
 
 
 async def _heartbeat(run_id: str, ws: str, agent_key: str, ttl: int) -> None:
@@ -56,56 +64,58 @@ async def _heartbeat(run_id: str, ws: str, agent_key: str, ttl: int) -> None:
         await asyncio.sleep(BEAT_S)
 
 
-async def _take(run_id: str) -> tuple[Run | None, bool, int]:
-    """The queued run, whether it got its slot, and how long the slot counters live without a heartbeat."""
+async def _take(run_id: str) -> tuple[Run, int] | None:
+    """The run and how long its slot counters live without a heartbeat. None: it does not start now, because it is
+    not queued any more or was parked."""
     async with Session() as db:
         run = await db.get(Run, uuid.UUID(run_id))
-        if run is None or run.status != "queued":
-            return None, False, 0
-        h = await db.get(HarnessProfile, run.harness_key)
+        h = await db.get(HarnessProfile, run.harness_key) if run else None
+    if run is None:
+        return None
+    if run.status != "queued":
+        await queue.wake(run.workspace_id, run.agent_key)
+        return None
     limit = h.max_concurrent if h else 1
     ttl = (h.timeout_s if h else 600) + 900
-    ok = await take_slot(str(run.workspace_id), run.agent_key, settings().max_runs_per_workspace, limit, ttl)
-    if ok:
-        await redis().set(k("slot", run_id), "1", ex=ttl)
-    return run, ok, ttl
+    space = await spaces.get(run.workspace_id)  # a control namespace (R91) has its own limit
+    most = settings().max_runs_per_workspace
+    if space:
+        most = min(spaces.limits(space)["max_running_runs"], workers() - 1)
+    took = await queue.take_slot(
+        run_id, run.workspace_id, run.agent_key, age=run.created_at.timestamp(), ws_limit=most, agent_limit=limit,
+        ttl_s=ttl, holder=settings().instance, lease_s=LEASE_S)  # fmt: skip
+    return (run, ttl) if took == 1 else None
 
 
-async def _give(run_id: object, ws: str, agent_key: str) -> None:
-    """Give the run's slot back, once: only the caller that removes the run's slot mark does it."""
-    if await redis().delete(k("slot", run_id)):
-        await give_slot(ws, agent_key)
+async def _work(run: Run, ttl: int) -> None:
+    """Execute a run that has its slot and its lease."""
+    from .features.execute import execute  # lazy: runners pull in httpx etc.
+
+    rid, ws = str(run.id), str(run.workspace_id)
+    beat = asyncio.create_task(_heartbeat(rid, ws, run.agent_key, ttl))
+    try:
+        await execute(run.id)
+    finally:
+        beat.cancel()
+        with contextlib.suppress(Exception):  # it ends by itself
+            await redis().delete(k("lease", rid))
+        await queue.give_slot(rid, ws, run.agent_key)
 
 
 async def worker(n: int) -> None:
-    from .features.execute import execute  # lazy: runners pull in httpx etc.
-
     r = redis()
     while not _stop.is_set():
         try:
             got = await r.blpop([k("queue")], timeout=5)
             if not got:
                 continue
-            run_id = got[1]
-            await r.srem(k("queued"), run_id)
-            run, ok, ttl = await _take(run_id)
-            if run is None:
-                continue
-            if not ok:  # limits reached: back of the queue
-                await enqueue(run_id)
-                await asyncio.sleep(0.5)
-                continue
-            ws, beat = str(run.workspace_id), None
             try:
-                # the lease first: `recover` never takes a run that a worker has just started for a lost one
-                await r.set(k("lease", run_id), settings().instance, ex=LEASE_S)
-                beat = asyncio.create_task(_heartbeat(run_id, ws, run.agent_key, ttl))
-                await execute(run.id)
-            finally:
-                if beat is not None:
-                    beat.cancel()
-                await r.delete(k("lease", run_id))
-                await _give(run_id, ws, run.agent_key)
+                taken = await _take(got[1])
+            except Exception:  # Postgres is away: nobody looked at the run yet
+                await r.rpush(k("queue"), got[1])
+                raise
+            if taken:
+                await _work(*taken)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001  (a worker never dies)
@@ -113,38 +123,97 @@ async def worker(n: int) -> None:
             await asyncio.sleep(1)
 
 
-async def recover(requeue: bool = True) -> None:
+async def _close_box(run: Run) -> None:
+    """Remove the sandbox of a lost run: a command that goes on there would write into the next attempt's checkout."""
+    if run.runner != "codex":
+        return
+    try:
+        await sandbox.box(str(run.id), settings().runs_dir / str(run.id), {}, "").close()
+    except Exception as e:  # noqa: BLE001  (its own deadline ends it)
+        log.warning("sandbox of lost run %s: %s", run.id, type(e).__name__)
+
+
+async def _mark_lost(run_id: uuid.UUID) -> bool:
+    """False: the run ended in this moment, and its own worker wrote how."""
+    async with Session() as db:
+        res = await db.execute(
+            update(Run).where(Run.id == run_id, Run.status.in_(HELD))
+            .values(status="failed", error=LOST, finished_at=datetime.now(UTC))
+        )  # fmt: skip
+        if res.rowcount:
+            await db.execute(update(Approval).where(Approval.run_id == run_id, Approval.status == "pending")
+                             .values(status="expired"))  # fmt: skip
+        await db.commit()
+        return bool(res.rowcount)
+
+
+async def recover(requeue: bool = True, only: set[uuid.UUID] | None = None) -> None:
     """After a restart: requeue queued runs (`requeue`); fail active runs nobody holds a lease for, and give back
-    the slot of each one that still holds it (its process was killed before it could)."""
+    the slot of each one that still holds it (its process was killed before it could). `only`: just these runs.
+    """
     r = redis()
     async with Session() as db:
-        rows = list(
-            (
-                await db.execute(
-                    select(Run).where(Run.status.in_(("queued", "running", "waiting", "paused")))
-                )
-            ).scalars()
-        )
-        lost, slots = [], []
-        for run in rows:
-            if run.status == "queued":
-                if requeue:
-                    await enqueue(run.id)
-            elif not await r.exists(k("lease", run.id)):
-                run.status, run.error, run.finished_at = (
-                    "failed",
-                    "oce-svc restarted during the run",
-                    datetime.now(UTC),
-                )
-                lost.append(run.id)
-                slots.append((run.id, str(run.workspace_id), run.agent_key))
-        await db.commit()
-    for rid, ws, agent_key in slots:
-        await _give(rid, ws, agent_key)
-    for rid in lost:
-        await emit(rid, "run.finished", {"status": "failed", "error": "oce-svc restarted during the run"})
-    if rows:
-        log.info("recover: %d active runs, %d failed as lost", len(rows), len(lost))
+        rows = list((await db.execute(select(Run).where(Run.status.in_(ACTIVE)))).scalars())
+    lost = []
+    for run in (r_ for r_ in rows if only is None or r_.id in only):
+        if run.status == "queued":
+            if requeue:
+                await enqueue(run)
+        elif not await r.exists(k("lease", run.id)):
+            lost.append(run)
+    await asyncio.gather(*(_close_box(run) for run in lost))
+    failed = 0
+    for run in lost:
+        if await _mark_lost(run.id):
+            failed += 1
+            await queue.give_slot(run.id, run.workspace_id, run.agent_key)
+            await emit(run.id, "run.finished", {"status": "failed", "error": LOST})
+    if lost or (rows and only is None):
+        log.info("recover: %d active runs, %d failed as lost", len(rows), failed)
+
+
+async def _odd() -> set[uuid.UUID]:
+    """Runs that look lost: queued but in no list of the queue, or running without a lease."""
+    r = redis()
+    async with Session() as db:
+        q = select(Run.id, Run.status, Run.workspace_id, Run.agent_key).where(Run.status.in_(ACTIVE))
+        rows = (await db.execute(q)).all()
+    return {i for i, status, ws, agent_key in rows
+            if not (await queue.is_queued(i, ws, agent_key) if status == "queued" else await r.exists(k("lease", i)))}  # fmt: skip
+
+
+async def _free_slots() -> None:
+    """Give back the slots of runs that are over (Redis was away when they ended) or that a worker took and did not
+    start (it died in between)."""
+    r, ids = redis(), {}
+    async for key in r.scan_iter(match=k("slot", "*"), count=1000):
+        ids[uuid.UUID(key.rsplit(":", 1)[1])] = key
+    if not ids:
+        return
+    async with Session() as db:
+        q = select(Run.id, Run.workspace_id, Run.agent_key).where(Run.id.in_(ids), Run.status.not_in(HELD))
+        rows = (await db.execute(q)).all()
+    for run_id, ws, agent_key in rows:
+        if not await r.exists(k("lease", run_id)) and await queue.give_slot(run_id, ws, agent_key):
+            log.info("run %s: its slot was given back late", run_id)
+
+
+async def watch() -> None:
+    """Another instance can die without a restart (a smaller Deployment), and Redis can lose the queue. A run that
+    looks lost twice in a row, WATCH_S apart, is lost: a moment between two steps never looks so twice."""
+    before: set[uuid.UUID] = set()
+    while True:
+        await asyncio.sleep(WATCH_S)
+        try:
+            await _free_slots()
+            await queue.unpark()  # a limit was raised, or a run that was woken got lost
+            now = await _odd()
+            if twice := now & before:
+                await recover(only=twice)
+            before = now - twice
+        except Exception as e:  # noqa: BLE001  (Postgres or Redis down: look again later)
+            log.warning("watch: %s", type(e).__name__)
+            before = set()
 
 
 async def _recover_again() -> None:
@@ -158,16 +227,19 @@ async def _recover_again() -> None:
 
 
 def workers() -> int:
-    """How many workers this instance runs: OCE_WORKERS, but more than one workspace's runs can hold."""
+    """How many workers this instance runs: OCE_WORKERS, but more than one workspace's runs can hold, or those of one
+    control namespace at the default limit. For a higher limit of a namespace set a higher OCE_WORKERS."""
     s = settings()
-    return max(s.oce_workers, s.max_runs_per_workspace + 1)
+    return max(s.oce_workers, s.max_runs_per_workspace + 1, spaces.limits(Space())["max_running_runs"] + 1)
 
 
 async def start() -> None:
     _stop.clear()
+    await _free_slots()
     await recover()
     _tasks.extend(asyncio.create_task(worker(i)) for i in range(workers()))
     _tasks.append(asyncio.create_task(_recover_again()))
+    _tasks.append(asyncio.create_task(watch()))
     log.info("scheduler: %d workers (OCE_WORKERS=%d)", workers(), settings().oce_workers)
 
 

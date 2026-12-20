@@ -1,0 +1,11 @@
+# One Postgres (database `oce` for oce-svc, database `occ` for OpenClaw Enterprise) and one Redis, in a namespace of
+# their own: oce-svc may start Pods in its namespace, and none of them may come near these Secrets. One replica each:
+# for production take a managed Postgres 17+ and Redis (OCE_DATA=external).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: oce-data
+resources: [namespace.yaml, network.yaml, postgres.yaml, redis.yaml]
+configMapGenerator:
+  - name: oce-postgres-init
+    files: [databases.sh]
+generatorOptions: { disableNameSuffixHash: true }

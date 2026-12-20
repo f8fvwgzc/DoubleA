@@ -1,6 +1,7 @@
 # Local development
 
-No Kubernetes for dev, except OpenClaw Enterprise on a local k3d cluster (R88, see below). Infra runs in Docker
+No Kubernetes for dev, except OpenClaw Enterprise on a local k3d cluster (R88, see below).
+`make oce-k8s` (R91) is not for dev: it installs oce-svc and OCE on a cluster you name ([deploy.md](deploy.md)). Infra runs in Docker
 Compose; services run on the host.
 `k8s/` is parked for a later deploy phase ([deploy.md](deploy.md)).
 

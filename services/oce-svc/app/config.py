@@ -8,7 +8,10 @@ from doublea_common import non_agentic
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT = Path(__file__).resolve().parents[3]  # repo root
+_HERE = Path(__file__).resolve()
+ROOT = (
+    _HERE.parents[3] if len(_HERE.parents) > 4 else _HERE.parents[1]
+)  # the repository's root; /srv in the image
 
 
 class Settings(BaseSettings):
@@ -24,6 +27,9 @@ class Settings(BaseSettings):
 
     redis_host: str = "127.0.0.1"
     redis_port: int = 6389
+    redis_url_override: str | None = Field(
+        default=None, alias="OCE_REDIS_URL"
+    )  # with a password or TLS (rediss://)
 
     work_svc_url: str = "http://127.0.0.1:8100"
     context_svc_url: str = "http://127.0.0.1:8101"
@@ -56,10 +62,48 @@ class Settings(BaseSettings):
     oce_mcp_url: str = "http://host.docker.internal:8102/mcp"
     sandbox_cpus: str = "2"
     sandbox_memory: str = "4g"
+    sandbox_max_cpus: str = ""  # the most a control namespace's sandbox may ask for; empty = the two above
+    sandbox_max_memory: str = ""
+    sandbox_disk: str = "5g"  # a run's folder with its checkout; a larger one ends the run. Empty: no limit
     # Docker default + user namespaces, so Codex's own sandbox (bubblewrap) can start inside (R87)
     sandbox_seccomp: str = "infra/local/sandbox/seccomp.json"
     # Full command override (JSON list) for tests or k8s; placeholders {run} {dir} {image}.
     codex_cmd: str | None = None
+
+    # Where a code run's sandbox starts (docs/codex.md): `docker` on this host, or `kubernetes`: one Pod per run in
+    # SANDBOX_NAMESPACE that mounts the claim SANDBOX_CLAIM, which is also this service's OCE_RUNS_DIR (R91).
+    sandbox_driver: str = Field(default="docker", pattern="^(docker|kubernetes)$")
+    sandbox_images: str = (
+        ""  # images (patterns, comma list) a namespace's sandbox may name besides SANDBOX_IMAGE
+    )
+    sandbox_namespace: str = "oce-svc"  # the namespace of oce-svc itself: a claim belongs to one namespace
+    sandbox_claim: str = "oce-runs"
+    sandbox_service_account: str = "oce-sandbox"
+    sandbox_pull_secret: str = ""  # imagePullSecret of the sandbox Pods
+    sandbox_colocate: bool = False  # TRUE: on the node of oce-svc, for a ReadWriteOnce claim
+    sandbox_request_cpu: str = "250m"
+    sandbox_request_memory: str = "512Mi"
+    oce_model_proxy_url: str = ""  # oce-svc as a sandbox Pod reaches it; default: the origin of OCE_MCP_URL
+
+    # Control API /v1 (R91, docs/OCE-API.md). Empty OCE_ADMIN_KEY = the API is off.
+    oce_admin_key: str = ""  # secret, 32+ characters: the installation admin's x-api-key
+    oce_secrets_key: str = Field(  # secret, a Fernet key: encrypts the secrets saved through the API
+        default="", validation_alias=AliasChoices("OCE_SECRETS_KEY", "SECRETS_KEY")
+    )
+    oce_bootstrap_file: str = ""  # YAML applied at start (docs/OCE-API.md#bootstrap)
+    # Hosts that configured URLs may name although they are private or plain http, e.g. `*.svc.cluster.local`
+    oce_egress_allow_hosts: str = ""
+    authz_url: str = ""  # the installation's authz-svc; a namespace can have its own
+    authz_token: str = ""  # secret: sent to it as a bearer token
+    authz_on_error: str = Field(default="deny", pattern="^(deny|ask)$")
+    # Limits a namespace gets when it sets none
+    oce_max_tasks_per_group: int = 20
+    oce_max_parallel_tasks: int = 4
+    oce_max_active_groups: int = 20
+    oce_max_queued_runs: int = 200  # runs of a namespace that wait for their start; above it `ask` gets 429
+    oce_max_streams: int = 200  # open event streams of this instance; above it a new one gets 429
+    oce_task_tick_s: float = 2.0  # how often the task scheduler looks at the live groups
+    oce_task_keep_days: int = 7  # the checkouts of a finished task group are deleted after this
 
     # Scheduler (R54)
     oce_workers: int = 4
@@ -78,6 +122,8 @@ class Settings(BaseSettings):
 
     @property
     def redis_url(self) -> str:
+        if self.redis_url_override:
+            return self.redis_url_override
         return f"redis://{self.redis_host}:{self.redis_port}/0"
 
     @property
@@ -86,9 +132,20 @@ class Settings(BaseSettings):
         return p if p.is_absolute() else ROOT / p
 
     @property
+    def model_proxy_url(self) -> str:
+        return (self.oce_model_proxy_url or self.oce_mcp_url.removesuffix("/mcp")).rstrip(
+            "/"
+        ) + "/sandbox/openai/v1"
+
+    @property
     def seccomp_path(self) -> Path:
         p = Path(self.sandbox_seccomp)
         return p if p.is_absolute() else ROOT / p
+
+    @property
+    def standalone(self) -> bool:
+        """No work-svc beside this service (WORK_SVC_URL is empty): only control namespaces exist."""
+        return not self.work_svc_url.strip()
 
     @property
     def console_url(self) -> str:
