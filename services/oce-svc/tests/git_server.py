@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -81,6 +82,20 @@ class GitHost:
         self.git("clone", "-q", "--bare", str(work), str(bare))
         self.tokens[f"/{name}.git"] = token
         return f"{self.base}/{name}.git"
+
+    def review(self, name: str, branch: str, files: dict[str, str | None], update: bool = False) -> None:
+        """Somebody pushes a commit to the branch (None: the file goes); `update`: merges main first, like GitHub's
+        "Update branch"."""
+        work = self.root / "review" / uuid.uuid4().hex
+        self.git("clone", "-q", "-b", branch, str(self.root / "bare" / f"{name}.git"), str(work))
+        if update:
+            self.git("merge", "-q", "--no-edit", "origin/main", cwd=work)
+        for path, text in files.items():
+            (work / path).unlink() if text is None else (work / path).write_text(text)
+        self.git("add", "-A", cwd=work)
+        if files:
+            self.git("commit", "-q", "-m", "review", cwd=work)
+        self.git("push", "-q", "origin", branch, cwd=work)
 
     def show(self, name: str, what: str) -> str:
         """`main:a.txt`, or the files of a branch."""

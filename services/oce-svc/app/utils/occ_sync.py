@@ -47,6 +47,10 @@ ENV_ROW = "env"  # the oce.occ_namespaces row of R88's shared `dw-env` Namespace
 _held: ContextVar[Held | None] = ContextVar("occ_sync_lock", default=None)
 
 
+GONE_S = 24 * 3600
+LEAVE_WAITS_S = (0, 1, 3, 6)
+
+
 class Stale(Exception):
     """The settings changed during the sync: read them again."""
 
@@ -122,6 +126,23 @@ async def drop(ws_key: str) -> dict:
         return _out(error=str(e))
 
 
+def _gone(ws_key: str) -> str:
+    return k("occ", "gone", ws_key)
+
+
+async def leave(ws_key: str) -> dict:
+    """`drop` for a workspace that is deleted for good: a sync that is under way, or waits, makes nothing for it any more.
+    An `error` when its model key could not be taken out."""
+    await redis().set(_gone(ws_key), "1", ex=GONE_S)
+    await models.forget(ws_key)  # the sync under way reads the settings again, and then sees it
+    for wait_s in LEAVE_WAITS_S:
+        await asyncio.sleep(wait_s)
+        out, ns = await drop(ws_key), await store.get_ns(ws_key)
+        if out.get("error") or out.get("busy") or not (ns and ns["credential_source_id"]):
+            return out
+    return _out(error="its agents still use the OpenAI key: try again in a minute")
+
+
 async def _wanted(ws_key: str, conf: dict) -> list[dict]:
     """What OCE should hold: the workspace's active agents, each with the model and effort it runs on (its own
     when still enabled, else the workspace default)."""
@@ -135,7 +156,8 @@ async def _wanted(ws_key: str, conf: dict) -> list[dict]:
 async def _apply(ws_key: str, conf: dict) -> dict:
     key = conf.get("api_key")  # the workspace's own key, or the .env fallback: both go into its own Source
     await _check(ws_key, conf)
-    if not key or not any(m.get("id") for m in conf.get("models") or []):
+    over = await redis().exists(_gone(ws_key))
+    if over or not key or not any(m.get("id") for m in conf.get("models") or []):
         return (await _clear(ws_key))[0]  # the key must leave OCC, and a Source in use cannot be deleted
     specs = await _wanted(ws_key, conf)
     base_url = (conf.get("base_url") or DEFAULT_BASE_URL).rstrip("/")

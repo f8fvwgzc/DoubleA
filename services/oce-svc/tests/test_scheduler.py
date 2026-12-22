@@ -214,7 +214,7 @@ def test_recover_gives_a_lost_run_s_slot_back_exactly_once(sched):
 
 
 def test_a_quick_restart_finds_the_lost_runs_on_its_second_look(sched, monkeypatch):
-    """SL-10: the killed process's lease lives LEASE_S more, so the look at start sees nothing lost."""
+    """SL-10: the killed process's lease lives LEASE_S more, so the look at start sees nothing lost: two more."""
     monkeypatch.setattr(scheduler, "LEASE_S", 0.03)
     monkeypatch.setattr(scheduler, "BEAT_S", 0.01)
 
@@ -229,7 +229,7 @@ def test_a_quick_restart_finds_the_lost_runs_on_its_second_look(sched, monkeypat
         await sched.redis.set(k("lease", run.id), "killed-instance", ex=0.03)
         await scheduler.start()
         at_start, tasks = run.status, len(scheduler._tasks)
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.2)
         later = run.status, await counts(sched)
         await scheduler.stop()
         return at_start, tasks, later
@@ -239,6 +239,43 @@ def test_a_quick_restart_finds_the_lost_runs_on_its_second_look(sched, monkeypat
         at_start == "running" and later == ("failed", [0, 0]) and sched.emitted[0][::2] == (run.id, "failed")
     )
     assert tasks == scheduler.workers() + 2 and scheduler._tasks == []  # + the second look, + watch
+
+
+def test_a_start_after_redis_was_away_leaves_the_runs_of_the_others_alone(sched, monkeypatch):
+    """C4: their leases are gone, and written again at their next heartbeat. Only what has none then either is lost."""
+    monkeypatch.setattr(scheduler, "LEASE_S", 0.1)
+    monkeypatch.setattr(scheduler, "BEAT_S", 0.01)
+
+    async def worker(n):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(scheduler, "worker", worker)
+    healthy, dead = sched.db.add("running", runner="codex"), sched.db.add("running")
+    waiting, blink = sched.db.add("queued"), sched.db.add(
+        "running"
+    )  # blink: without a lease at one look only
+
+    async def go():
+        for run in (healthy, dead):
+            await took(sched, run, lease=False)
+        await took(sched, blink, lease=True)
+        await scheduler.start()
+        at_start = healthy.status, dead.status, line(sched)
+        await asyncio.sleep(0.02)
+        await sched.redis.set(k("lease", healthy.id), "the-other-instance", ex=60)
+        await sched.redis.delete(k("lease", blink.id))
+        await asyncio.sleep(0.14)
+        await sched.redis.set(k("lease", blink.id), "the-other-instance", ex=60)
+        await asyncio.sleep(0.12)
+        await scheduler.stop()
+        return at_start
+
+    assert asyncio.run(go()) == ("running", "running", [waiting.id])
+    assert (healthy.status, blink.status, dead.status) == (
+        "running",
+        "running",
+        "failed",
+    ) and sched.boxes == []
 
 
 def test_one_workspace_s_runs_can_never_hold_every_worker(monkeypatch):

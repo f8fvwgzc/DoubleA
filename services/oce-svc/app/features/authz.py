@@ -34,6 +34,7 @@ class Decision:
     decision: str  # allow | deny | ask
     reason: str = ""
     source: str = "none"  # namespace | installation | none
+    answered: bool = True  # False: `on_error` decided
 
     @property
     def allowed(self) -> bool:
@@ -109,8 +110,9 @@ async def check(space: Space, action: str, subject: dict, resource: dict, contex
         got, why = None, "authz-svc did not answer with JSON"
     if got is None:
         log.warning("authz for %s: %s", space.key, why)
-        got = cfg.get("on_error", "deny"), why
-    out = Decision(*got, source)
+        out = Decision(cfg.get("on_error", "deny"), why, source, answered=False)
+    else:
+        out = Decision(*got, source)
     await audit.record(space.id, actor or f"{subject['type']}:{subject['id']}", f"authz.{action}", str(resource.get("id")),
                        out.decision, {"reason": out.reason, "run_id": (context or {}).get("run_id")})  # fmt: skip
     return out

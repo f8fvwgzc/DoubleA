@@ -161,6 +161,24 @@ def test_the_openai_key_is_checked_before_anything_is_stored(service):
     assert service.call("PUT", f"/namespaces/{ns}/openai", unchecked)["key_hint"] == "…wxyz"
 
 
+def test_a_key_without_an_address_is_for_the_installations(service):
+    """A company's gateway in OPENAI_BASE_URL. The address is stored with the key: a later one never moves it."""
+    ns, gateway = service.space(), f"{service.world}/v1"
+    service.stop()
+    service.start(OPENAI_BASE_URL=f"{gateway}/")
+    try:
+        made = service.call(
+            "POST", "/namespaces", {"key": new(), "openai": {"api_key": OPENAI_KEY, "models": MODELS}}, 201
+        )
+        assert made["openai"]["base_url"] == gateway
+        own = {"api_key": OPENAI_KEY, "base_url": "https://api.openai.com/v1", "verify": False}
+        assert service.call("PUT", f"/namespaces/{ns}/openai", own)["base_url"] == own["base_url"]
+    finally:
+        service.stop()
+        service.start()
+    assert service.call("GET", f"/namespaces/{made['key']}")["openai"]["base_url"] == gateway
+
+
 def test_a_stored_openai_key_never_goes_to_another_address(service):
     ns, other = service.space(), f"{service.world}/billing"
     for url in (other, None, "https://api.openai.com/v1"):

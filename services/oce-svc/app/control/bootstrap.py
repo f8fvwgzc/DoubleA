@@ -3,7 +3,8 @@ up anything by hand. OCE_BOOTSTRAP_FILE names a YAML file, in Kubernetes a Confi
 
     version: 1
     clients:    [{name, key: ${SHOP_API_KEY}, scopes, namespaces}]
-    namespaces: [{key, name, labels, limits, openai, authz, repositories, services, plugins, skills, sandboxes, agents}]
+    namespaces: [{key, name, labels, limits, openai, authz, repositories, services, plugins, skills, sandboxes, channels,
+                 agents, schedules}]
 
 The fields are those of the API. `${NAME}` is an environment variable, so secrets stay in a Secret. Each item is
 applied when it is new or has changed; what people change later through the API stays until the file changes that item.
@@ -29,20 +30,22 @@ from ..models import BootstrapItem, Space
 from ..utils import occ, spaces
 from ..utils.redact import Redactor
 from ..utils.redis import k, redis
-from . import agents, catalog, clients, namespaces, schemas
+from . import agents, catalog, channels, clients, namespaces, schedules, schemas, schemas_proactive
 from .errors import convert
 
 log = logging.getLogger("oce.bootstrap")
 ACTOR = "bootstrap"
 ENV = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 RETRY_S = (5, 15, 30, 60, 120, 300)
-KINDS = {  # in this order: an agent names skills, plugins and services, so they come first
+KINDS = {  # in this order: an agent names skills, plugins and services, a schedule names agents and channels
     "repositories": (schemas.RepositoryIn, catalog.put_repository),
     "services": (schemas.ServiceIn, catalog.put_service),
     "plugins": (schemas.PluginIn, catalog.put_plugin),
     "skills": (schemas.SkillIn, catalog.put_skill),
     "sandboxes": (schemas.SandboxIn, catalog.put_sandbox),
+    "channels": (schemas_proactive.ChannelIn, channels.put),
     "agents": (schemas.AgentIn, agents.put),
+    "schedules": (schemas_proactive.ScheduleIn, schedules.put),
 }
 STATE: dict[str, Any] = {"file": None, "state": "off", "errors": {}}
 

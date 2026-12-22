@@ -26,6 +26,7 @@ from ..utils import events, models
 from ..utils.redis import k, redis
 from .execute import as_dict
 from .rpc import not_found, rpc
+lazy from . import notices
 
 KINDS = ("chat", "propose", "plan", "code")
 CODE_HARNESS = "code-sandboxed"
@@ -177,9 +178,12 @@ async def _finish_queued(run: Run, by: str | None) -> dict | None:
             update(Run).where(Run.id == run.id, Run.status == "queued")
             .values(status="canceled", error="canceled before start", finished_at=datetime.now(UTC))
         )  # fmt: skip
+        if res.rowcount:
+            await notices.run_ended(db, run.id)
         await db.commit()
     if not res.rowcount:
         return None
+    notices.wake()
     # it stays in the queue: the worker that gets it sees that it is over, and wakes the next one
     await events.emit(
         run.id, "run.finished", {"status": "canceled", "error": "canceled before start", "by": by}

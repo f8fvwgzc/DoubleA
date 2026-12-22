@@ -85,7 +85,7 @@ def test_sandbox_command_is_locked_down(tmp_path):
     assert argv[-2:] == ["codex", "app-server"]
     envs = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
     assert all(
-        "=" not in e or e.startswith("CODEX_HOME=") for e in envs
+        "=" not in e or e.startswith(("CODEX_HOME=", "HOME=")) for e in envs
     ), "secrets pass by name, never by value"
     assert "GITHUB" not in joined, "the GitHub token never enters the sandbox"
 

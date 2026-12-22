@@ -237,6 +237,28 @@ def test_what_fails_is_reported_and_tried_again_and_the_rest_goes_on(service, bo
         assert service.call("GET", f"/{some}/agents/coder")["name"] == "C"
 
 
+def test_a_namespace_that_was_made_again_gets_everything_from_the_file(service, boot):
+    """Also its channels and schedules, and also when somebody made it again through the API."""
+    key, w = "boot-again", service.world
+    doc = {"version": 1, "namespaces": [{"key": key, "name": "Again",
+        "openai": {"api_key": "${BOOT_OPENAI_KEY}", "base_url": f"{w}/v1"},
+        "schedules": [{"key": "daily", "agent": "helper", "message": "Look", "cron": "0 9 * * *", "channels": ["own"]}],
+        "agents": [{"key": "helper", "name": "Helper", "tools": ["notify"]}],
+        "channels": [{"key": "own", "kind": "webhook", "url": f"{w}/hook", "secret": "${CRM_TOKEN}"}]}]}  # fmt: skip
+    ns = f"/namespaces/{key}"
+    boot.write(doc)
+    with started(service, **boot.env()):
+        for again_ in (False, True):
+            if again_:
+                service.call("DELETE", ns, want=204)
+                service.call("POST", "/namespaces", {"key": key, "name": "Again"}, 201)
+                again(service, **boot.env())
+            assert boot.state()["errors"] == {}
+            s = service.call("GET", f"{ns}/schedules/daily")
+            assert s["next_at"] and s["channels"] == ["own"]
+            assert service.call("GET", f"{ns}/channels/own")["secret_set"]
+
+
 def test_a_file_that_cannot_be_read_does_not_stop_the_service(service, boot):
     with started(service, **boot.env()):
         got = boot.state()  # there is no file yet

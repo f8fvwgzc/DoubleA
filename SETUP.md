@@ -130,7 +130,8 @@ Day to day: `make infra-up`, then the services. To stop: Ctrl-C each service, th
 ### Use only oce-svc, from your own project
 
 Other projects need none of the above. One document: [OCE-API.md](services/oce-svc/docs/OCE-API.md). On Kubernetes,
-`make oce-k8s CMD=up` installs OpenClaw Enterprise and oce-svc completely configured.
+`make oce-k8s CMD=up` installs OpenClaw Enterprise and oce-svc completely configured; `make oce-one CMD=up` does it on this
+computer alone, in a cluster of its own. `make oce-setup` prepares only oce-svc, without the rest of DoubleA.
 
 ## 4. Path B: agentic mode (sandbox image + OpenClaw Enterprise on k3d)
 
@@ -426,9 +427,8 @@ When signed in, `GET /api/v1/agentic/status` (agentic mode) shows OCE health, sl
 | `doublea.localhost` does not resolve (Safari, old curl) | No `*.localhost` support | Use `curl -H 'Host: doublea.localhost' http://127.0.0.1:8080/`, or add a hosts line (system file: ask first). |
 | `make docs` fails on the Node version | Node below 22.18 | Use Node 24.18.0 (nvm). |
 
-Linux notes: `make agentic-on` and `make agentic-off` use BSD `sed -i ''`; on GNU sed edit `.env` by hand
-(`scripts/dev-env.sh` is portable). The ingress and the Codex sandbox reach host services through
-`host.docker.internal`; with services bound to 127.0.0.1 this is untested on Linux Docker.
+Linux notes: the ingress and the Codex sandbox reach host services through
+`host.docker.internal`; with services bound to 127.0.0.1 they cannot be reached there. For the sandbox run `make oce OCE_HOST=172.17.0.1`.
 
 ## 11. Prompt for Codex
 

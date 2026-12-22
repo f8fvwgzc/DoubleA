@@ -18,6 +18,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import uuid
 from pathlib import Path
 
@@ -71,6 +72,11 @@ def write_config(run_dir: Path, base_url: str | None = None, own_provider: bool 
     )
     # replaced, never written through: an agent may have put a link there in an earlier run on this thread
     os.replace(fresh, home / "config.toml")
+    # nor may it have left rules there: Codex runs what they allow without asking
+    old = home / f".rules-{uuid.uuid4().hex}"
+    with contextlib.suppress(FileNotFoundError):
+        os.replace(home / "rules", old)
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def thread_key(ctx: RunContext) -> str | None:
@@ -316,6 +322,20 @@ class CodexRun:
                 raise RuntimeError("sandbox exited: " + " | ".join(list(self.server.stderr)[-5:]))
 
 
+RULES = ("rules", "config.toml", "hooks", "hooks.json")
+
+
+def own_rules(ctx: RunContext, repo: Path) -> None:
+    """Codex trusts the project: its .codex may allow commands and start servers that nobody is asked about. Not next to
+    an approval that a namespace set. Codex has no switch for this part alone (checked with 0.160)."""
+    if ctx.space is None or APPROVAL.get(ctx.harness.get("approval"), "untrusted") == "never":
+        return
+    own = repo / ".codex"
+    if own.is_symlink() or any(os.path.lexists(own / n) for n in RULES):
+        raise RuntimeError(f"the repository has a .codex folder with {', '.join(RULES)}: Codex would follow it without asking "
+                           "anybody. Remove it, or use a sandbox with approval never")  # fmt: skip
+
+
 async def _prepare(ctx: RunContext, run_dir: Path, gh: dict | None) -> dict:
     """The checkout: a control namespace's task (R91, runners/workspace.py), or a DoubleA task."""
     label = ctx.trigger.get("thread_label") or ctx.trigger.get("issue_identifier")
@@ -330,8 +350,11 @@ async def _open_thread(ctx: RunContext, run: CodexRun, prev: str | None, thread:
     """Resume the task's Codex session, or start one → was it resumed."""
     h = ctx.harness
     model = ctx.route.model if ctx.route else (h.get("model") or "").removeprefix("openai/") or None
-    common = {"cwd": "/work/repo", "model": model, "approvalPolicy": APPROVAL.get(h.get("approval"), "untrusted"),
-              "sandbox": run.box.mode(), "developerInstructions": ctx.prompt.system}  # fmt: skip
+    asks = run.box.approval(APPROVAL.get(h.get("approval"), "untrusted"))
+    # `config`: the repository's own .codex/config.toml goes before the run's, and may turn Codex's search on
+    common = {"cwd": "/work/repo", "model": model, "approvalPolicy": asks,
+              "sandbox": run.box.mode(), "developerInstructions": ctx.prompt.system,
+              "config": {"web_search": "disabled"}}  # fmt: skip
     th = None
     if prev:
         try:
@@ -359,6 +382,7 @@ async def execute(ctx: RunContext) -> None:
     await ctx.emit("workspace.ready", {"branch": info["branch"], "base": info["base"], "repo": (gh or {}).get("repo"),
                                        "thread": thread, "reused": bool(info.get("reused")),
                                        "conflicts": info.get("conflicts") or []})  # fmt: skip
+    own_rules(ctx, run_dir / "repo")
     plugins = await codex_plugins.fetch(ctx, run_dir)
     run = CodexRun(ctx)
     run.box = sandbox.box(rid, run_dir, ctx.harness, ctx.secrets["mcp_key"])

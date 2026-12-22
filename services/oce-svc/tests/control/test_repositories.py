@@ -98,6 +98,26 @@ def test_work_is_pushed_as_branches_with_pull_requests(service, host):
         assert files and all(hidden.encode() not in p.read_bytes() for p in files)
 
 
+def test_a_reviewers_commit_reaches_the_rework_and_the_next_task(service, host):
+    ns, name = connect(service, host, {"app.py": "1\n"})
+    g = service.group(ns, [
+        code("api", "RUN: echo a > api.txt", review="person", max_attempts=1),
+        code("web", "RUN: ls", depends_on=["api"]),
+    ])  # fmt: skip
+    branch = next(t for t in service.ended(ns, g)["tasks"] if t["key"] == "api")["result"]["git"]["branch"]
+    at = f"/namespaces/{ns}/task-groups/{g['id']}/tasks/api/review"
+    host.review(name, branch, {"fix1.txt": "1\n"})
+    service.call("POST", at, {"decision": "rework", "feedback": "RUN: ls; echo more >> api.txt"})
+    service.ended(ns, g)
+    api = one(service, ns, g, "api")
+    assert api["status"] == "in_review" and "fix1.txt" in api["output"], api
+    host.review(name, branch, {"fix2.txt": "2\n"})
+    service.call("POST", at, {"decision": "approve"})
+    done = service.ended(ns, g)
+    assert done["status"] == "succeeded", done
+    assert one(service, ns, g, "web")["output"].split() == ["api.txt", "app.py", "fix1.txt", "fix2.txt"]
+
+
 def test_a_conflict_is_solved_by_the_task_that_joins(service, host):
     ns, name = connect(service, host, {"same.txt": "start\n"}, pull_requests=False)
     g = service.group(

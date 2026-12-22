@@ -1,5 +1,5 @@
 """Outgoing calls to addresses that were configured through `/v1` (R91): service adapters, an authz-svc, an OpenAI
-base URL, plugin marketplaces and repositories.
+base URL, plugin marketplaces, repositories and channels (R92).
 
 Whoever may configure a namespace must not be able to read the cluster's inside through oce-svc. So an address must
 be https and resolve to public addresses only, unless its host matches OCE_EGRESS_ALLOW_HOSTS (`billing.team-a.svc`,
@@ -89,7 +89,7 @@ async def check(url: str) -> str | None:
 
 
 async def request(method: str, url: str, *, headers: dict | None = None, json: Any = None,
-                  params: dict | None = None, timeout_s: float = 30.0) -> httpx.Response:  # fmt: skip
+                  params: dict | None = None, content: bytes | None = None, timeout_s: float = 30.0) -> httpx.Response:  # fmt: skip
     """One call to a configured address. Raises EgressError when it is refused, too slow, or gives too much."""
     ip = await check(url) if TRANSPORT is None else (parse(url) and None)
     try:
@@ -106,7 +106,7 @@ async def request(method: str, url: str, *, headers: dict | None = None, json: A
                                      trust_env=False) as c:  # fmt: skip
             async with asyncio.timeout(timeout_s):
                 async with c.stream(
-                    method, target, headers=head, json=json, params=params, extensions=ext
+                    method, target, headers=head, json=json, params=params, content=content, extensions=ext
                 ) as r:
                     body = bytearray()
                     async for part in r.aiter_bytes():

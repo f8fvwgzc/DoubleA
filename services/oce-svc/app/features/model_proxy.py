@@ -53,10 +53,10 @@ def refused(status: int, message: str) -> JSONResponse:
     return JSONResponse({"error": {"message": message, "type": "invalid_request_error"}}, status)
 
 
-def screened(raw: bytes, model: str, search: bool) -> bytes:
+def screened(raw: bytes, model: str) -> bytes:
     """The request to send on, or ValueError. Not `raw`: another parser may read a doubled key differently."""
     data = parse(raw)
-    check(data, model, search)
+    check(data, model)
     return to_json(data)
 
 
@@ -84,8 +84,9 @@ def parse(raw: bytes) -> dict:
     return data
 
 
-def check(data: dict, model: str, search: bool) -> None:
-    """ValueError when a sandbox may not send this. `search`: the run's agent has the tool web_search."""
+def check(data: dict, model: str) -> None:
+    """ValueError when a sandbox may not send this. No web_search either, whatever tools the agent has: its own goes
+    through /mcp, where the authz-svc is asked and the call is counted."""
     if data.get("model") != model:
         raise ValueError(f"this run may use the model {model} only")
     # some models get their tools as items of `input` (additional_tools, tool_search_output)
@@ -108,8 +109,7 @@ def check(data: dict, model: str, search: bool) -> None:
             kind = t.get("type")
             if kind == "namespace":
                 tools.append(t.get("tools"))
-            elif not (kind in LOCAL or kind == "web_search" and search
-                      or kind == "tool_search" and t.get("execution") == "client"):  # fmt: skip
+            elif not (kind in LOCAL or kind == "tool_search" and t.get("execution") == "client"):
                 raise ValueError(f"tools of the type {kind} are not available in a sandbox")
 
 
@@ -133,11 +133,9 @@ async def proxy(path: str, request: Request) -> Response:
             raw = await body.read(request, MAX_BODY)
             if raw is None:
                 return refused(413, "the request is too large")
-            search = any(t.name == "web_search" for t in ctx.tools)
             try:
-                raw = await asyncio.get_running_loop().run_in_executor(
-                    SCREENING, screened, raw, ctx.route.model, search
-                )
+                loop = asyncio.get_running_loop()
+                raw = await loop.run_in_executor(SCREENING, screened, raw, ctx.route.model)
             except ValueError as e:
                 return refused(400, str(e))
             head["Content-Length"], content = str(len(raw)), pieces(raw)

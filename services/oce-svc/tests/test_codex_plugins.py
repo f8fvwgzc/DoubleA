@@ -20,7 +20,7 @@ from .git_server import GitHost, basic
 TOKEN = "market-token-" + "5" * 24
 MARKET = ".agents/plugins/marketplace.json"
 # Reads the marketplace file like Codex does: /work is the run's folder. A folder without one, or with one
-# that is not JSON, is added but not listed.
+# that is not JSON, is added but not listed. A name that another folder has is refused (checked with 0.160.0).
 CODEX = """
 import json, sys
 from pathlib import Path
@@ -37,8 +37,11 @@ for line in sys.stdin:
         else:
             try:
                 market = json.loads((root / ".agents/plugins/marketplace.json").read_text())
-                markets[market["name"]] = (str(root / ".agents/plugins/marketplace.json"), market["plugins"])
-                out = {"result": {"marketplaceName": market["name"]}}
+                name, file = market["name"], str(root / ".agents/plugins/marketplace.json")
+                out = {"result": {"marketplaceName": name}}
+                if markets.setdefault(name, (file, market["plugins"]))[0] != file:
+                    said = f"marketplace '{name}' is already added from a different source"
+                    out = {"error": {"code": -32600, "message": said}}
             except (OSError, ValueError):
                 out = {"result": {"marketplaceName": "unreadable"}}
     elif m["method"] == "plugin/list":
@@ -137,6 +140,45 @@ def test_plugins_are_fetched_and_installed(box):
     ), "the event names what was installed"
 
 
+def test_plugins_of_one_marketplace_share_its_clone(box):
+    url = box.host.repo("acme/market", market("acme-market", "lint", "format"))
+    box.put("lint", url, "lint")
+    box.put("format", url, "format")
+    asked = box.run("lint", "format")
+    assert [m for m, _ in asked] == ["marketplace/add", "plugin/list", "plugin/install", "plugin/install"]
+    assert [p["pluginName"] for m, p in asked if m == "plugin/install"] == ["lint", "format"]
+    ready = dict(box.events)["plugins.ready"]["plugins"]
+    assert [p["key"] for p in ready] == ["lint", "format"] and ready[0]["commit"] == ready[1]["commit"]
+    assert [p.name for p in (box.dir / ".marketplaces").iterdir()] == ["lint"]
+
+
+@pytest.mark.parametrize("other", ["address", "ref", "file"])
+def test_two_sources_with_one_marketplace_name_are_refused_by_name(box, other):
+    url = box.host.repo("acme/market", market("same", "lint"))
+    box.put("lint", url, "lint")
+    if other == "address":
+        box.put("format", box.host.repo("acme/more", market("same", "format")), "format")
+    elif other == "file":  # another of the places where Codex looks
+        moved = {".cursor-plugin/marketplace.json": market("same", "format")[MARKET]}
+        box.put("format", box.host.repo("acme/more", moved), "format")
+    else:
+        box.put("format", url, "lint", ref="main")
+    with pytest.raises(PluginError, match="plugins 'lint' and 'format' come from different sources .*'same'"):
+        box.fetch("lint", "format")
+
+
+def test_a_marketplace_file_that_is_a_link_is_not_followed_here(box):
+    url = box.host.repo("acme/market", market("m", "lint"))
+    work = box.host.root / "work/acme/market"
+    (work / MARKET).unlink()
+    (work / MARKET).symlink_to("/dev/zero")
+    box.host.git("add", "-A", cwd=work)
+    box.host.git("commit", "-q", "-m", "link", cwd=work)
+    box.host.git("push", "-q", str(box.host.root / "bare/acme/market.git"), "main", cwd=work)
+    box.put("lint", url, "lint")
+    assert [p["key"] for p in box.fetch("lint")] == ["lint"]
+
+
 def test_the_token_goes_to_its_host_only(box):
     box.put("docs", box.host.repo("acme/private", market("m", "docs"), TOKEN), "docs", TOKEN)
     box.put("open", box.host.repo("acme/open", market("o", "open")), "open")
@@ -160,7 +202,7 @@ def test_a_ref_pins_the_version(box):
     box.host.git("push", "-q", str(bare), "main", "v1", cwd=work)
     for key, ref in {"latest": None, "branch": "main", "tag": "v1", "commit": first}.items():
         box.put(key, url, "lint", ref=ref)
-    got = {p["key"]: p["commit"] == first for p in box.fetch("latest", "branch", "tag", "commit")}
+    got = {key: box.fetch(key)[0]["commit"] == first for key in ("latest", "branch", "tag", "commit")}
     assert got == {"latest": False, "branch": False, "tag": True, "commit": True}
 
 

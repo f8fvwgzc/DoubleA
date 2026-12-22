@@ -19,8 +19,8 @@ A run talks to its DoubleA agent's OCE Agent (`ctx.route.agent_id`, picked by ut
   re-sent (they apply per request). Past the harness's `max_tool_calls` the model gets one more answer; if that
   one asks for tools again the run ends with an error. A call the person declined counts as a call too.
 - Live control (R55): stop and pause cancel the open request (the tools are ours, so nothing runs half-way) and
-  hold the tool calls that have not started; resume sends the queued messages or "Continue where you stopped.";
-  a message sent mid-answer is queued for the next turn (no steering over HTTP).
+  hold the tool calls that have not started; a pause closes an open approval (its call is gated again later). Resume
+  sends the queued messages or "Continue where you stopped."; a message mid-answer waits for the next turn.
 """
 
 import asyncio
@@ -44,12 +44,15 @@ from ..utils import occ, occ_locks
 from ..utils.openai_text import BILLING, CREDITS, KEY, RATE, RATE_LIMITED, WRONG_KEY
 from ..utils.redis import k, redis
 from . import approval
-from .base import RunContext, Stopped
+from .base import Paused, RunContext, Stopped
 lazy from ..utils import occ_agents
 
 log = logging.getLogger("oce.runner.oce")
 NotConnected = occ.NotConnected  # execute.py logs it in one line, no traceback
-WIRE = {"web_search": "doublea_web_search"}  # DoubleA tools named like an OpenClaw tool (400 on a clash)
+WIRE = {
+    "web_search": "doublea_web_search",
+    "notify": "doublea_notify",
+}  # DoubleA tools named like an OpenClaw tool (400 on a clash)
 LOCAL = {v: key for key, v in WIRE.items()}
 CONTINUE = "Continue where you stopped."
 GAP = "\n\n"  # between two answers of one run (before and after a tool round, or two queued messages)
@@ -363,15 +366,31 @@ class OceRun:
                 sent.append(
                     {"id": cid, "type": "function", "function": {"name": c["name"], "arguments": args}}
                 )
-                out = await run_tool(
-                    self.ctx, {"name": local_name(c["name"]), "call_id": cid, "arguments": args}
-                )
+                out = await self.tool({"name": local_name(c["name"]), "call_id": cid, "arguments": args})
                 results.append(tool_message(out))
         finally:
             self.in_round = False
         self.over = self.ctx.tool_ctx.over_limit  # a call was answered with the limit error: it has been told
         self.gap = True
         return [{"role": "assistant", "content": text, "tool_calls": sent}, *results]
+
+    async def tool(self, call: dict) -> dict:
+        """One tool call while the control queue is watched. A pause waits for a tool that already works."""
+        control, out, again = self.ctx.control, None, False
+        while out is None:
+            job = asyncio.create_task(run_tool(self.ctx, call, again))
+            try:
+                msg = await control.watch(job, self.on_control)
+                with contextlib.suppress(Paused):
+                    out = await job
+            finally:
+                control.watching = control.pausing = False
+                await _cancel(job)
+            if msg:
+                await self.on_control(msg)
+            await self.hold()
+            again = True
+        return out
 
     # ---------- live control ----------
     async def on_control(self, msg: dict) -> None:
@@ -430,10 +449,8 @@ class OceRun:
 
 def _resync(route: Any, agent_id: str) -> None:
     """The Agent is gone or stopped outside DoubleA: sync its workspace once this run's lease has ended, so the
-    next run finds the Agent made again or deploys it. Without this every run fails until the next reconcile.
-    """
-    ws_key = getattr(route, "ws_key", None)
-    if not ws_key:
+    next run finds or deploys it. Without this every run fails until the next reconcile."""
+    if not (ws_key := getattr(route, "ws_key", None)):
         return
     try:
         occ_agents.schedule(ws_key, wait_for=[agent_id])
@@ -448,28 +465,36 @@ async def execute(ctx: RunContext) -> None:
     try:
         await run.loop()
     except occ.NotConnected:
-        raise  # execute.py logs it in one line
+        raise
     except occ.OccError as e:
         if e.status in (404, 503):
             _resync(ctx.route, run.agent_id)
+            if not run.answered and explain(e) == BY_STATUS[e.status]:  # nothing was asked yet: a task waits
+                raise occ_agents.away(e.status) from None
         raise RuntimeError(ctx.redactor.text(explain(e))) from None
 
 
-async def run_tool(ctx: RunContext, call: dict) -> dict:
+async def run_tool(ctx: RunContext, call: dict, again: bool = False) -> dict:
     """`call`: {"name", "call_id", "arguments" (JSON text)} → {"type": "function_call_output", "call_id", "output"}.
 
     A call the person declined counts against the tool call limit like every other call. Once the limit is used
-    up nobody is asked any more: the call will not run, and `tools.call` answers it with the limit error."""
+    up nobody is asked any more: the call will not run, and `tools.call` answers it with the limit error.
+    `Paused`: it did not run and does not count; `again` is for the same call after the pause."""
     name, call_id, tc = call.get("name", ""), call.get("call_id", ""), ctx.tool_ctx
-    await ctx.emit("tool.call", {"call_id": call_id, "name": name, "arguments": call.get("arguments")})
-    decision = None
+    if not again:
+        await ctx.emit("tool.call", {"call_id": call_id, "name": name, "arguments": call.get("arguments")})
+    decision, calls = None, tc.calls
     if tc.calls < tc.max_calls:
         decision = await approval.gate(ctx, name, call.get("arguments"))  # "Ask before actions" (R82)
     if decision is not None and decision not in approval.ACCEPT:
         tc.calls += 1
         ok, result = False, {"error": "the person did not approve this action", "decision": decision}
     else:
-        ok, result = await tool_bridge.call(tc, ctx.tools, name, call.get("arguments"))
+        try:
+            ok, result = await tool_bridge.call(tc, ctx.tools, name, call.get("arguments"))
+        except Paused:
+            tc.calls = calls
+            raise
     worked = ok and not (isinstance(result, dict) and result.get("error"))
     await ctx.emit("tool.result", {"call_id": call_id, "name": name, "ok": worked, "result": result})
     return {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result, default=str)}

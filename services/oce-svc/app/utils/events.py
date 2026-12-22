@@ -23,7 +23,7 @@ from ..db import Session
 from ..models import ACTIVE, Run, RunEvent, Task, TaskGroup
 from ..models.control import GROUP_DONE
 from .redact import Redactor
-from .redis import STREAM_DONE_S, STREAM_MAXLEN, STREAM_TTL_S, k, redis, streams
+from .redis import APPEND, STREAM_DONE_S, STREAM_MAXLEN, STREAM_TTL_S, k, redis, streams
 
 log = logging.getLogger("oce.events")
 LIVE_ONLY = {"delta", "command.output", "reasoning.delta", "diff", "usage"}
@@ -70,17 +70,11 @@ class Emitter:
         return seq is not None
 
 
-async def _next(source: uuid.UUID, last: int | None) -> int:
-    """The next number of a run or a task group, always above `last` (None: the highest one in Postgres): Redis may
-    have lost its data, and then counts from 1 again. Readers skip a number they had, and Postgres refuses it.
-    """
-    if last is None:
-        async with Session() as db:
-            q = select(func.max(RunEvent.seq)).where(RunEvent.run_id == source)
-            last = await db.scalar(q) or 0
-    key = k("run", source, "seq")
-    seq = await redis().incr(key)
-    return seq if seq > last else await redis().incrby(key, last)
+async def _last(source: uuid.UUID) -> int:
+    """The highest number in Postgres. The next one must be above it: Redis may have lost its data, and then counts from
+    1 again. Readers skip a number they had, and Postgres refuses it."""
+    async with Session() as db:
+        return await db.scalar(select(func.max(RunEvent.seq)).where(RunEvent.run_id == source)) or 0
 
 
 async def emit(run_id: uuid.UUID, type_: str, data: dict, redactor: Redactor | None = None,
@@ -89,9 +83,9 @@ async def emit(run_id: uuid.UUID, type_: str, data: dict, redactor: Redactor | N
     data = (redactor or Redactor()).value(data)
     r, key = redis(), k("run", run_id, "events")
     try:
-        seq = await _next(run_id, last)
-        await r.xadd(key, {"seq": seq, "type": type_, "data": json.dumps(data, default=str)},
-                     maxlen=STREAM_MAXLEN, approximate=True)  # fmt: skip
+        last = await _last(run_id) if last is None else last
+        keys, text = (k("run", run_id, "seq"), key), json.dumps(data, default=str)
+        seq = int(await r.eval(APPEND, 2, *keys, last, STREAM_MAXLEN, type_, text))
         if type_ in TERMINAL:
             await r.expire(key, STREAM_DONE_S)
             await r.expire(k("run", run_id, "seq"), STREAM_TTL_S)

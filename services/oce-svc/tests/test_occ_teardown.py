@@ -157,3 +157,20 @@ def test_create_does_not_post_twice_for_a_name_that_stays_taken(env, monkeypatch
         and (e.status, e.code) == (409, "RESOURCE_CONFLICT")
     )
     assert posts(env) == 1
+
+
+# ---- a control namespace that is deleted ----
+def test_a_sync_under_way_leaves_no_key_behind_for_a_deleted_workspace(env):
+    """Made and deleted at once: the sync was still waiting for the new Namespace, then stored the key in it."""
+
+    async def scenario():
+        making = asyncio.create_task(occ_sync.sync_workspace(WS))
+        while not env.occ.calls("POST", "/namespaces"):  # noqa: ASYNC110
+            await asyncio.sleep(0)
+        left = await occ_sync.leave(WS)
+        await making
+        return left, await occ_sync.sync_workspace(WS)  # one that waited for the lock all the time
+
+    left, later = run(scenario)
+    assert not left.get("error") and not left.get("busy") and not later.get("error")
+    assert env.occ.sources == {} and env.occ.agents == {}

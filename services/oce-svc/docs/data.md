@@ -23,7 +23,9 @@ new `agents` columns; `occ_agents` emptied and re-keyed by agent).
 |---|---|
 | `spaces` | namespaces: key, labels, limits, OpenAI and authz settings, their secrets encrypted. Its `id` is the `workspace_id` of the namespace's runs, agents and OCE Namespace |
 | `api_clients` | who may call `/v1`: hash of the key, scopes, namespaces |
-| `resources` | Codex plugins, service adapters, repositories: `kind`, `key`, `spec`, secret encrypted |
+| `resources` | Codex plugins, service adapters, repositories, channels (R92): `kind`, `key`, `spec`, secret encrypted |
+| `schedules` | R92: what an agent is asked at set times (`cron`, `every_s` or `at`), for which channels; `next_at` is the time that is due, `try_at` when to try it, `open_run` the run that goes on |
+| `deliveries` | R92: one message to one channel: `type`, `data`, `status` pending, sent or failed, tries, reason. Kept for 30 days |
 | `task_groups`, `tasks` | mode 2: the tasks with prerequisites, state, attempt, result |
 | `audit_events` | every change and every decision of an authz-svc |
 | `bootstrap_items` | what of the bootstrap file was applied (keyed hash) |

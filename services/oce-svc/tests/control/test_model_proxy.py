@@ -181,7 +181,8 @@ def test_a_sandbox_gets_the_runs_model_and_no_hosted_tools(service):
         assert model(service, key, content=twice).status_code == 200
         assert service.seen("openai")[-1]["body"] == of(input="x"), "what was checked is what is sent"
     with held(service, ns, "searcher") as (key, _):
-        assert model(service, key, json=search).status_code == 200
+        r = model(service, key, json=search)
+        assert r.status_code == 400 and "web_search" in r.json()["error"]["message"], "/mcp has its own"
 
 
 def test_a_tool_call_has_a_limit_too(service):

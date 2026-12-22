@@ -34,6 +34,10 @@ class Stopped(Exception):
     """The user stopped the run (or it timed out)."""
 
 
+class Paused(Exception):
+    """A pause closed the approval that a tool call waited for (`Control.pause`): nobody decided."""
+
+
 @dataclass
 class RunContext:
     run_id: uuid.UUID
@@ -103,6 +107,8 @@ class Control:
         self.run_id = run_id
         self.queue: asyncio.Queue[dict] = asyncio.Queue()
         self.approvals: dict[str, asyncio.Future] = {}
+        self.watching = False  # a tool call is watched (`watch`): a pause closes its approval at once
+        self.pausing = False  # nobody is asked now (`pause`)
         self.stopped = asyncio.Event()
         self._task: asyncio.Task | None = None
 
@@ -161,6 +167,8 @@ class Control:
             msg = {"type": "stop", "by": msg.get("by")}
         if msg.get("type") == "stop":
             self.stopped.set()
+        elif msg.get("type") == "pause" and self.watching:  # now: an accept right behind it comes too late
+            self.pause()
         self.queue.put_nowait(msg)
 
     async def unless_stopped(self, work: Coroutine) -> Any:
@@ -176,6 +184,34 @@ class Control:
                 t.cancel()
             await asyncio.gather(job, stop, return_exceptions=True)
 
+    async def watch(self, job: asyncio.Task, on_message: Callable[[dict], Awaitable[None]]) -> dict | None:
+        """Until the tool call ended, or a stop or pause came: that one is given back, it counts after the call. A
+        pause also ends the call's wait for a person. Whoever calls this takes `watching` back when the call ended.
+        """
+        self.watching = True
+        while not job.done():
+            ctl = asyncio.create_task(self.queue.get())
+            try:
+                await asyncio.wait({job, ctl}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                ctl.cancel()  # a message that it has not taken stays in the queue
+            if not ctl.done():
+                continue
+            msg = ctl.result()
+            if msg.get("type") == "pause":
+                self.pause()
+            if msg.get("type") in ("stop", "pause"):
+                return msg
+            await on_message(msg)
+        return None
+
+    def pause(self) -> None:
+        """Close the open approvals, and let none open until `pausing` is taken back."""
+        self.pausing = True
+        for f in self.approvals.values():
+            if not f.done():
+                f.set_result("paused")
+
     def pending(self) -> list[dict]:
         out = []
         while not self.queue.empty():
@@ -185,6 +221,8 @@ class Control:
     async def wait_approval(self, approval_id: str, timeout_s: float) -> str:
         f = asyncio.get_running_loop().create_future()
         self.approvals[approval_id] = f
+        if self.pausing:  # it came while the approval was stored
+            f.set_result("paused")
         try:
             return await asyncio.wait_for(f, timeout_s)
         except TimeoutError:

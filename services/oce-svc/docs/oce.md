@@ -61,7 +61,8 @@ to DoubleA: an Agent made by hand in one of them is removed by the next sync.
   no request open. Past the harness `max_tool_calls` the calls get a limit error and the model gets one more answer;
   if that answer asks for tools again the run fails with "tool call limit reached (N)". A call the person declined
   counts too, and once the limit is used up nobody is asked to approve a call ([runs.md](runs.md#tools)).
-- Live control (R55): stop and pause cancel the open request and hold the tool calls that have not started; the
+- Live control (R55): a pause closes an open approval, and its call goes through its gate again after resume (R92).
+  Stop and pause cancel the open request and hold the tool calls that have not started; the
   native turn may still run to its end in OCE, but our tools are client-side, so nothing runs half-way. Resume sends
   the queued messages or "Continue where you stopped.". A message sent mid-answer waits for the next turn (no
   steering over HTTP). Two answers of one run are joined with a blank line.
@@ -195,7 +196,7 @@ Both run only with `OCC_URL` + `OCC_API_KEY` set and `NON_AGENTIC` off.
 - At start `occ_deploy.resume()` follows every deploy a row still says is under way (below).
 
 <a id="slots"></a>
-## Agents at run time (`utils/occ_agents.py`, `occ_deploy.py`, `occ_locks.py`)
+## Agents at run time (`utils/occ_agents.py`, `occ_deploy.py`, `occ_slots.py`, `occ_locks.py`)
 A created or stopped Agent costs nothing: no pod. A running Agent is one Gateway pod (requests 2560Mi), so at most
 `OCE_MAX_RUNNING_AGENTS` run at once, over every workspace (a "slot" each; 2 fits a 12 GiB Docker VM, use 1 at
 7.65 GiB). For a run, `acquire(ws, conf, agent, lease, on_deploy)`:
@@ -204,18 +205,23 @@ A created or stopped Agent costs nothing: no pod. A running Agent is one Gateway
    not deployed yet) and no other run on it → deploy it again first, so the run gets the model it is told.
 3. A free slot → deploy it and wait.
 4. No free slot → stop the running Agent unused longest that has no run in flight, then deploy.
-5. Every slot busy → look again every 2 s.
+5. Every slot busy → look again every 2 s. Whose turn it is (`occ_slots.py`): the next slot goes to the workspace that has
+   the fewest, then to the run that has waited longest. When a run has waited 30 s, one running Agent takes no new runs
+   until it is empty, and is then stopped for it: the one deployed longest ago in the workspace with the most slots. Runs
+   in flight are never cut. The tickets are the Redis zset `oce:occ:busy:waiting` (90 s, renewed like run leases).
 
 Slot wait and deploy wait together last `OCE_DEPLOY_WAIT_S` at most. Then the run is refused: "all agent slots are
 busy: try again", or "the agent is still starting in OpenClaw Enterprise: try again in a minute" (the deploy goes on
-in the background). While it waits the run emits `agent.deploying` with `reason` `starting` or `waiting`, each at
-most once. A Stop during the wait ends the run.
+in the background). These reasons, and OCE being away, are `occ_agents.NOT_NOW`: the run ends with
+`result.refused`, and a task or a schedule tries again later without counting a failure. While it waits the run emits
+`agent.deploying` with `reason` `starting` or `waiting`, each at most once. A Stop during the wait ends the run.
 
 - **Deploys.** `POST …/deploy {"development": true}`, then the deployment is polled every 2 s, at most
   `OCE_DEPLOY_TIMEOUT_S`. Every deploy runs OCE's startup model check: a real model call, which fails while the
   OpenAI account has no credits.
 - **A failed deploy is stopped at once**, so its pod holds no memory that no slot counts. It is retried at most
-  once a minute, counted from the failure; in between, runs fail with its reason. A retry on the same key and values
+  once a minute, counted from the failure; in between, runs fail with its reason (not when OCE was away: that is tried
+  again at once). A retry on the same key and values
   takes a free slot only: it never stops a working Agent. When that stop did not reach OCC the row keeps its slot,
   and the idle loop (every 60 s) and the next sync send the stop again.
 - **Not every `failed` deployment failed.** OCC also says `failed` for one that a newer deploy replaced
@@ -374,6 +380,7 @@ GitHub App stays in DoubleA: Codex code runs and context-svc get short-lived tok
 | `utils/occ_sync.py` | `sync_workspace`, `drop`, `align`, `reconcile`, the reconcile loop |
 | `utils/occ_agents.py` | `acquire`, slots, background redeploys, `status`, the idle loop |
 | `utils/occ_deploy.py` | one deploy from the request to its end; follows deploys after a restart |
+| `utils/occ_slots.py` | whose turn it is when every slot is busy |
 | `utils/occ_locks.py` | Redis locks with an owner token, run leases |
 | `utils/openai_text.py` | the prompt improver's direct OpenAI call, and the shared OpenAI refusal texts |
 

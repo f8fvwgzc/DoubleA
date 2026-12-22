@@ -3,12 +3,14 @@
 import json
 import re
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import yaml
 from app.config import Settings
-from app.control import bootstrap, errors, schemas
+from app.control import bootstrap, errors, schemas, schemas_proactive
 from app.control.router import create
+from app.features.notices import EVENTS
 from app.models.control import GROUP_DONE, GROUP_LIVE, TASK_DONE, TASK_LIVE, TASK_WAITING
 from app.utils.spaces import LIMITS
 from scripts.api_doc import DOC, anchors, calls, put_in, render
@@ -51,7 +53,11 @@ def test_every_example_payload_is_accepted():
 
 
 def test_the_example_bootstrap_files_are_valid():
-    written = yaml.safe_load(re.search(r"```yaml\n(version: 1.*?)```", GUIDE, re.S).group(1))
+    written = yaml.safe_load(
+        re.search(r"```yaml\n(version: 1.*?)```", GUIDE, re.S)
+        .group(1)
+        .replace("${SLACK_BOT_TOKEN}", "xoxb-123456789")
+    )
     for doc in (written, yaml.safe_load((SVC / "manifests/base/bootstrap.yaml").read_text())):
         assert set(doc) <= {"version", "clients", "namespaces"}
         for c in doc.get("clients", []):
@@ -100,8 +106,26 @@ def test_every_input_of_the_installer_is_explained():
         re.findall(r"\b([A-Z][A-Z_]+)=", section("Deploy"))
     )  # `A=b` and ini blocks
     assert used - told - {"OCE_K8S_FILE"} == set()
-    commands = set(re.findall(r"CMD=([a-z]+)`", section("Deploy")))
+    commands = set(re.findall(r"make oce-k8s CMD=([a-z]+)`", section("Deploy")))
     assert commands == {"up", "upgrade", "check", "key", "ca", "render"}
+
+
+def test_the_one_computer_commands_are_the_scripts_own():
+    told = set(re.findall(r"CMD=([a-z]+)", section("One computer")))
+    script = (REPO / "scripts/oce-one.sh").read_text()
+    have = {c for line in re.findall(r"^  ([a-z |]+)\)", script, re.M) for c in line.split(" | ")}
+    assert told == have
+
+
+def test_what_channels_can_hear_is_explained():
+    told = {
+        n
+        for row in section("Channels").splitlines()
+        if row.startswith("| `")
+        for n in named(row.split("|")[1])
+    }
+    assert set(EVENTS) == {n for n in told if "." in n}
+    assert set(EVENTS) == set(get_args(schemas_proactive.Event))
 
 
 def test_states_limits_and_events_are_the_codes_own():

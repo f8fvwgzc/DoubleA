@@ -148,6 +148,34 @@ def test_a_person_approves_a_tool_call_of_an_ask(service, oce, policy):  # noqa:
     assert q["context"]["conversation"] == "c-1" and q["context"]["kind"] == "chat"
 
 
+def test_a_pause_closes_the_open_approval_of_an_ask(service, oce, policy):  # noqa: F811
+    """The tool does not run and the model hears of no refusal; after `resume` the same call is asked about again."""
+    ns = service.space(authz={"url": policy.url, "actions": ["tool.call"]})
+    service.billing(ns)
+    service.agent(ns, tools=["billing.*"])
+    who = f"a-person-{ns}"
+    r = ask(service, ns, f'CALL: {INVOICE} {{"customer": "{who}"}}', 202)
+    path, before = f"/namespaces/{ns}/runs/{r['id']}", len(chats(oce))
+
+    def now(ok) -> dict:
+        return service.until(lambda: service.call("GET", path), ok, 10)
+
+    service.call("POST", f"{path}/control", {"action": "pause"})
+    assert now(lambda x: x["status"] == "paused")["approvals"] == []
+    assert answer(service, ns, r, "accept", 409)["error"]["code"] == "conflict"
+    assert who not in customers(service) and len(chats(oce)) == before
+    service.call("POST", f"{path}/control", {"action": "resume"})
+    again = now(lambda x: x["status"] == "waiting")
+    assert again["approvals"][0]["id"] != r["approvals"][0]["id"]
+    assert len(asked(policy, ns)) == 2 and who not in customers(service)
+    answer(service, ns, again, "accept")
+    done = now(lambda x: x["finished_at"])
+    assert done["status"] == "succeeded" and f"invoices/{who}" in done["output"] and who in customers(service)
+    names = [e[1] for e in frames(service.call("GET", f"{path}/events"))]
+    assert names.index("approval.resolved") < names.index("run.paused") < names.index("run.resumed")
+    assert names.count("tool.call") == names.count("tool.result") == 1
+
+
 def test_a_run_is_paused_told_more_and_stopped(service, oce, ns):
     go.clear()
     r = ask(service, ns, "HOLD", 202, wait_s=0)

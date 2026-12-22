@@ -13,15 +13,15 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 
 from ..db import Session
+from ..features import notices, task_engine, task_rules, task_work
 from ..features import runs as run_api
-from ..features import task_engine, task_rules, task_work
 from ..models import ACTIVE, Run, Space, Task, TaskGroup
 from ..models.control import GROUP_DONE, GROUP_LIVE, TASK_DONE, TASK_WAITING
 from ..utils import audit, events, models, spaces
 from ..utils.crypto import digest
 from .auth import Caller, In, within
 from .errors import ApiError, conflict, invalid, not_found
-from .runs import SSE, Idem, permit, sse, wait
+from .runs import SSE, Idem, Meta, find, pairs, permit, say, sse, wait
 from .schemas import GroupControl, MessageIn, RetryIn, ReviewIn, TaskGroupIn, TasksAdd
 
 router = APIRouter(prefix="/namespaces/{namespace}/task-groups", tags=["tasks"])
@@ -204,7 +204,7 @@ async def create_group(body: TaskGroupIn, response: Response, at: In = Depends(r
 
 # ---- read ----
 @router.get("", summary="List task groups, newest first")
-async def list_groups(at: In = Depends(read), status: str | None = None, limit: int = Query(default=50, ge=1, le=200),
+async def list_groups(at: In = Depends(read), status: str | None = None, metadata: list[str] = Meta, limit: int = Query(default=50, ge=1, le=200),
                       offset: int = Query(default=0, ge=0)) -> dict:  # fmt: skip
     q = (
         select(TaskGroup)
@@ -213,6 +213,8 @@ async def list_groups(at: In = Depends(read), status: str | None = None, limit: 
     )
     if status:
         q = q.where(TaskGroup.status == status)
+    for name, value in pairs(metadata, "metadata"):
+        q = q.where(TaskGroup.metadata_[name].astext == value)
     async with Session() as db:
         groups = (await db.scalars(q.limit(limit).offset(offset))).all()
         n = await db.execute(select(Task.group_id, Task.status, func.count()).where(
@@ -269,6 +271,7 @@ async def _done(
             await events.reopen(group_id)
     for type_, data in said:
         await events.emit(group_id, type_, data)
+    notices.wake()
     await audit.record(at.space.id, at.who.name, action, str(group_id), detail=detail)
     task_engine.wake()
 
@@ -356,7 +359,7 @@ async def review_task(group_id: uuid.UUID, task: str, body: ReviewIn, at: In = D
     if body.decision == "rework":
         await _ask_again(at, group_id, task, body.user, "rework", body.feedback or "")
     async with task_engine.alone(at.space.id) as db:
-        _, tasks = await _open(db, at.space, group_id, lock=True)
+        g, tasks = await _open(db, at.space, group_id, lock=True)
         t = one(tasks, task)
         if t.status != "in_review":
             raise conflict(f"task '{task}' is {t.status}, not in_review")
@@ -372,9 +375,10 @@ async def review_task(group_id: uuid.UUID, task: str, body: ReviewIn, at: In = D
                 )
             case "rework":
                 t.status, t.not_before = "ready", None
+        ended = [finished(t)] if t.status in TASK_DONE else []
+        await notices.group_events(db, g, ended)
         await db.commit()
         what = {"task": task, "decision": body.decision, "user": body.user}
-        ended = [finished(t)] if t.status in TASK_DONE else []
         await _done(at, group_id, "task.review", what, ("task.reviewed", what), *ended)
     return await view_task(at.space, group_id, task)
 
@@ -442,5 +446,5 @@ async def message_task(group_id: uuid.UUID, task: str, body: MessageIn, at: In =
     t = one(tasks, task)
     if t.status != "running":
         raise conflict(f"task '{task}' is {t.status}: use review (rework) or retry to give feedback")
-    await run_api.runs_message(str(t.run_id), body.text, body.user or at.who.name)
+    await say(at, await find(at.space, t.run_id), body)
     return await view_task(at.space, group_id, task)

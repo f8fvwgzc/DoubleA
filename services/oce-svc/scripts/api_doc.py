@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from app.control import agents, catalog, clients, namespaces, oce, runs, tasks
+from app.control import agents, catalog, channels, clients, namespaces, oce, runs, schedules, tasks
 from app.control.router import create
 from fastapi.routing import APIRoute
 
@@ -18,7 +18,8 @@ SECTIONS = [
     ("installation", "Installation"), ("clients", "API keys of services (clients)"), ("namespaces", "Namespaces"),
     ("agents", "Agents"), ("skills", "Skill registry"), ("plugins", "Codex plugins"), ("sandboxes", "Sandboxes"),
     ("services", "Service adapters"), ("repositories", "Repositories"), ("authz", "authz-svc"),
-    ("ask", "Mode 1: ask an agent"), ("runs", "Runs"), ("tasks", "Mode 2: assign tasks"), ("audit", "Audit"),
+    ("ask", "Mode 1: ask an agent"), ("runs", "Runs"), ("tasks", "Mode 2: assign tasks"),
+    ("channels", "Channels and messages"), ("schedules", "Schedules"), ("audit", "Audit"),
     ("openclaw enterprise", "OpenClaw Enterprise's own API"),
 ]  # fmt: skip
 EXAMPLES: dict[str, dict] = {
@@ -67,6 +68,13 @@ EXAMPLES: dict[str, dict] = {
         "decision": "rework", "feedback": "The button must say Refund.", "user": "kim@example.com"},
     "POST /namespaces/{namespace}/task-groups/{group_id}/tasks/{task}/retry": {"feedback": "Use the existing Money type."},
     "POST /namespaces/{namespace}/task-groups/{group_id}/tasks/{task}/message": {"text": "The tests are in tests/refunds"},
+    "PUT /namespaces/{namespace}/channels/{channel}": {
+        "kind": "slack", "secret": "xoxb-your-bot-token", "to": "C0123456789", "events": ["task.review_needed", "approval.needed"],
+        "link": "https://app.example.com/issues/{metadata.issue}"},
+    "PUT /namespaces/{namespace}/schedules/{schedule}": {
+        "agent": "assistant", "message": "Look for invoices that are more than 14 days late. List them.",
+        "cron": "0 9 * * mon-fri", "timezone": "Europe/Berlin", "channels": ["team-slack"], "send": "when_needed"},
+    "POST /namespaces/{namespace}/schedules/{schedule}/control": {"action": "run_now"},
 }  # fmt: skip
 CATALOG = ("skills", "sandboxes", "plugins", "services", "repositories")
 LATER = ", often still as it was: the change takes some seconds"
@@ -101,6 +109,14 @@ ANSWERS = {
     "POST /namespaces/{namespace}/task-groups/{group_id}/tasks": "the [task group](#task-group)",
     **{f"POST /namespaces/{{namespace}}/task-groups/{{group_id}}/tasks/{{task}}/{w}": "the [task](#task)" + more
        for w, more in (("review", ""), ("retry", ""), ("cancel", LATER), ("message", ""))},
+    "GET /namespaces/{namespace}/channels": "a list of [channels](#channel)",
+    **{f"{m} /namespaces/{{namespace}}/channels/{{channel}}": "the [channel](#channel)" for m in ("GET", "PUT")},
+    "POST /namespaces/{namespace}/channels/{channel}/test": '`{"ok": true}`; 502 `channel_failed` with the reason when it did not arrive',
+    "GET /namespaces/{namespace}/deliveries": "a list of [deliveries](#delivery)",
+    "POST /namespaces/{namespace}/deliveries/{delivery_id}/retry": "the [delivery](#delivery)",
+    "GET /namespaces/{namespace}/schedules": "a list of [schedules](#schedule)",
+    **{f"{m} /namespaces/{{namespace}}/schedules/{{schedule}}": "the [schedule](#schedule)" for m in ("GET", "PUT")},
+    "POST /namespaces/{namespace}/schedules/{schedule}/control": "the [schedule](#schedule)",
     "GET /audit": "a list of [audit items](#audit-item)", "GET /namespaces/{namespace}/audit": "a list of [audit items](#audit-item)",
     **{f"{m} /occ/{{path}}": "OpenClaw Enterprise's own answer and status" for m in ("GET", "POST", "PUT", "PATCH", "DELETE")},
 }  # fmt: skip
@@ -142,6 +158,8 @@ class Schemas:
         """(field, type, required, notes) of every field, nested ones as `a.b` and `a[].b`."""
         for name, raw in (s.get("properties") or {}).items():
             f, path = self.open(raw), at + name
+            if "properties" in f:  # its own words, not those of the class
+                f["description"] = raw.get("description", "")
             yield path, self.kind(f), name in s.get("required", []), self.notes(f)
             inner = self.open(f["items"]) if f.get("type") == "array" and "items" in f else f
             if "properties" in inner:
@@ -156,11 +174,7 @@ class Schemas:
         return {"integer": "whole number", "object": "object"}.get(f.get("type", ""), f.get("type", "any"))
 
     def notes(self, f: dict) -> str:
-        out = (
-            [f.get("description", "").replace("\n", " ").rstrip(".")]
-            if f.get("type") != "object" or "properties" not in f
-            else []
-        )
+        out = [f.get("description", "").replace("\n", " ").rstrip(".")]
         low, high = f.get("minimum"), f.get("maximum")
         if low is not None or high is not None:
             out.append(
@@ -245,7 +259,7 @@ def call(route: APIRoute, method: str, op: dict, schemas: Schemas) -> str:
 
 def calls(spec: dict) -> list[tuple[APIRoute, str]]:
     """Every call of the OpenAPI document with its route; a call of a router that is not listed here is an error."""
-    parts = (oce, clients, namespaces, agents, catalog, runs, tasks)
+    parts = (oce, clients, namespaces, agents, catalog, runs, tasks, channels, schedules)
     by_call = {
         (r.path_format, m): r
         for p in parts

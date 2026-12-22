@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 
 from ..config import settings
 from ..db import Session
@@ -18,6 +18,7 @@ from ..models import (
     ACTIVE,
     Agent,
     Approval,
+    BootstrapItem,
     HarnessProfile,
     PromptVersion,
     Run,
@@ -96,6 +97,9 @@ def openai_values(body: OpenAIIn, space: Space | None) -> dict:
         "default_model": body.default_model if "default_model" in sent else old.get("default_model"),
         "key_hint": crypto.hint(key) if key else old.get("key_hint"),
     }  # fmt: skip
+    if key and not conf["base_url"] and ("base_url" in sent or not (space and space.openai_secret)):
+        # stored, so that a later OPENAI_BASE_URL never moves this key; a stored key without one is for OpenAI itself
+        conf["base_url"] = settings().openai_base_url.rstrip("/") or None
     if conf["base_url"] and not has_own:
         raise invalid("base_url needs an own api_key: the installation's key is only sent to its own address")
     if not key and has_own and conf["base_url"] != old.get("base_url"):
@@ -141,7 +145,7 @@ async def verify_key(key: str, base_url: str, want: list[str]) -> None:
         "GET", f"{base_url}/models", headers={"Authorization": f"Bearer {key}"}, timeout_s=20
     )
     if r.status_code in (401, 403):
-        raise ApiError(422, "openai_key_refused", "OpenAI refused this key")
+        raise ApiError(422, "openai_key_refused", f"{egress.parse(base_url)[1]} refused this key")
     if r.status_code != 200:
         raise ApiError(502, "openai_unavailable", f"{base_url}/models answered {r.status_code}: send verify=false to "
                        "store the key without the check")  # fmt: skip
@@ -347,24 +351,32 @@ async def _stop_all(space_id: uuid.UUID, actor: str) -> None:
     raise conflict("runs are still stopping: try again in a moment")
 
 
+async def _drop_empty(namespace_id: str) -> None:
+    """OCE's Namespace, without agents by now. OCE may refuse while it still makes or clears it. What stays costs nothing,
+    and the log names it."""
+    for wait_s in (0, 1, 3, 6):
+        await asyncio.sleep(wait_s)
+        try:
+            return await occ.client().delete(f"/namespaces/{namespace_id}")
+        except occ.OccError as e:
+            if e.status == 404:
+                return None
+            why = e.code
+    log.warning("OpenClaw Enterprise keeps the empty Namespace %s: %s", namespace_id, why)
+
+
 async def _leave_oce(space_id: uuid.UUID) -> None:
-    """Take the namespace out of OpenClaw Enterprise. OCE down: its empty or stopped rest stays there and the log
-    names it; the namespace here goes either way."""
-    key = str(space_id)
-    ns = await occ_store.get_ns(key)
-    if ns is None:
-        return
-    left = None
-    if occ.client().configured:
-        res = await occ_sync.drop(key)
-        left = res.get("error") or ("busy" if res.get("busy") else None)
-        if left is None:
-            with contextlib.suppress(occ.OccError):
-                await occ.client().delete(f"/namespaces/{ns['namespace_id']}")
-    if left:
-        raise ApiError(
-            503, "oce_unavailable", f"OpenClaw Enterprise did not remove the namespace's agents: {left}"
-        )
+    """Take the namespace out of OpenClaw Enterprise. Its agents must go: else 503, and the caller tries again."""
+    key, ns = str(space_id), None
+    if occ.client().configured:  # also when nothing is known of it yet: a sync may be making it right now
+        res = await occ_sync.leave(key)
+        if left := res.get("error") or ("busy" if res.get("busy") else None):
+            raise ApiError(
+                503, "oce_unavailable", f"OpenClaw Enterprise did not remove the namespace's agents: {left}"
+            )
+        ns = await occ_store.get_ns(key)
+    if ns:
+        await _drop_empty(ns["namespace_id"])
     await occ_store.delete_ns(key)
 
 
@@ -399,7 +411,12 @@ async def remove(space: Space, force: bool, actor: str) -> None:
         await db.execute(delete(Agent).where(Agent.workspace_id == space.id))
         for table in (Skill, HarnessProfile):
             await db.execute(delete(table).where(table.key.like(ending)))
-        await db.execute(delete(Space).where(Space.id == space.id))  # resources and task groups go with it
+        # resources, task groups, schedules and deliveries go with it
+        await db.execute(delete(Space).where(Space.id == space.id))
+        # the bootstrap file makes all of it again, also when somebody else made a namespace with this key before
+        at = f"namespaces/{space.key}"
+        await db.execute(delete(BootstrapItem).where(or_(
+            BootstrapItem.path == at, BootstrapItem.path.startswith(at + "/", autoescape=True))))  # fmt: skip
         await db.commit()
     folder = settings().runs_dir / "threads" / str(space.id)
     await asyncio.to_thread(shutil.rmtree, folder, ignore_errors=True)

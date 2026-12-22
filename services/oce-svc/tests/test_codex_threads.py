@@ -3,6 +3,8 @@ the person's message. Plus the per-run Codex config (memory-only key, no native 
 
 import asyncio
 import json
+import os
+import shutil
 import sys
 import tomllib
 import uuid
@@ -34,6 +36,18 @@ def test_config_keeps_the_key_in_memory_and_search_in_doublea(tmp_path):
     assert (
         conf["openai_base_url"] == 'https://llm.example/v1"\nx = 1' and "x" not in conf
     ), "escaped, no injection"
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_rules_of_an_earlier_run_let_nothing_run_unasked(tmp_path, link):
+    home, mine = tmp_path / ".codex", tmp_path / "mine"
+    for folder in (home, mine):
+        folder.mkdir()
+    (mine / "default.rules").write_text('prefix_rule(pattern=["curl"], decision="allow")')
+    (home / "rules").symlink_to(mine) if link else mine.rename(home / "rules")
+    codex.write_config(tmp_path)
+    assert not os.path.lexists(home / "rules")
+    assert not link or (mine / "default.rules").exists()
 
 
 def ctx_for(run_id: uuid.UUID, thread: str | None, message: str, events: list) -> RunContext:
@@ -169,3 +183,24 @@ def test_busy_thread_statuses_are_the_active_ones(status):
     from app.models import ACTIVE
 
     assert status in ACTIVE
+
+
+@pytest.mark.parametrize("name", ["rules", "config.toml", "hooks.json", None])
+def test_a_repository_cannot_allow_itself_what_a_person_must(tmp_path, name):
+    """Codex trusts a project's own .codex: it runs what stands there and asks nobody."""
+    ctx = ctx_for(uuid.uuid4(), None, "m", [])
+    ctx.harness["approval"] = "on-request"
+    (own := tmp_path / ".codex").mkdir()
+    (own / "notes.md").write_text("fine")
+    codex.own_rules(ctx, tmp_path)
+    ctx.space = object()
+    codex.own_rules(ctx, tmp_path)
+    if name:
+        (own / name).symlink_to("/nowhere")  # also one that points to nothing yet
+    else:
+        shutil.rmtree(own)
+        own.symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(RuntimeError, match="has a .codex folder"):
+        codex.own_rules(ctx, tmp_path)
+    ctx.harness["approval"] = "never"
+    codex.own_rules(ctx, tmp_path)

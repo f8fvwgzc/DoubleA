@@ -414,6 +414,21 @@ Newest first inside each group. Date = when the user asked.
   8. **One document**, `services/oce-svc/docs/OCE-API.md`: every call with headers, payload, answer and errors.
   work-svc keeps its JSON-RPC (`/rpc`); nothing changes for the DoubleA app.
 
+## Agents that reach people first (2026-12-22)
+- R92. **Proactive agents in oce-svc** (user, 2026-12-22: "when I configure my channel or slack, or google workspace …
+  agents can work proactive? before I reach Agent, agent will send me the notify things"; "proper independent service").
+  1. **Channels** per namespace: Slack, Google Chat, or a signed webhook to any service. Secrets are write-only.
+  2. **Schedules**: cron with a time zone, an interval, or once. The agent is asked, and its answer goes to the channels:
+     always, or only when it has something to say.
+  3. **The tool `notify`**: an agent sends a message by itself during a question or a task. The authz-svc is asked first.
+  4. **Events to channels**: an approval or review that waits for a person, a task, a task group or a question that ended.
+  5. Nothing is lost by a restart: a message is stored first, then sent, and tried again.
+  6. **One command on one computer** installs all of it for a first test through the API. OCE's version is the tested one, not
+     `latest` (changes R91.7): on 2026-12-22 a new `latest` refused our installation file.
+  7. A product with workspace / team / project / issue / tasks maps on it: project = namespace, issue = task group, task =
+     task. Task groups and runs are found again by their `metadata` (the issue).
+  8. One way: people answer through `/v1`, not in Slack.
+
 ## Original brief (2026-12-16, first prompt)
 - Services: work-svc (FastAPI, Postgres, SQLAlchemy, Alembic), context-svc (Neo4j CE + pgvector RAG), oce-svc (OpenClaw, Codex app-server, chat).
   (superseded by R88: OpenClaw Enterprise in place of OpenClaw.)

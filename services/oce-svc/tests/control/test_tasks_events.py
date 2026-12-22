@@ -173,7 +173,11 @@ def test_a_group_goes_on_after_a_restart_and_nothing_runs_twice(service):
     before = until_states(service, ns, g, look="in_review", cut="running", once="running")
     service.stop()
     service.start()
-    seen = until_states(service, ns, g, look="in_review", first="succeeded", once="failed")
+    # lost at two looks, 40 s apart (app/scheduler.py)
+    seen = service.until(
+        lambda: service.call("GET", base(ns, g)), lambda x: states(x)["once"] == "failed", wait_s=60
+    )
+    assert (states(seen)["look"], states(seen)["first"]) == ("in_review", "succeeded")
     assert by_key(seen)["first"] == by_key(before)["first"]
     assert service.call("GET", base(ns, resting))["status"] == "paused"
     service.call("POST", f"{base(ns, g)}/tasks/look/review", {"decision": "approve"})

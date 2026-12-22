@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from app.config import settings
-from app.utils import models, occ_agents, occ_deploy, occ_locks, occ_ops, occ_store, occ_sync
+from app.utils import models, occ_agents, occ_deploy, occ_locks, occ_ops, occ_slots, occ_store, occ_sync
 from app.utils import redis as redis_keys
 
 from .fake_occ import FakeOcc
@@ -310,6 +310,13 @@ class FakeRedis:
                 await self.expire(key, ttl)
             await self.set(keys[6], "1", ex=ttl)
             await self.set(keys[7], holder, ex=lease_s)
+        elif script == redis_keys.APPEND:
+            last, _, kind, data = argv
+            self.data[keys[0]] = seq = int(self._live(keys[0]) or 0) + 1
+            if seq <= last:
+                self.data[keys[0]] = seq = seq + last
+            self.data.setdefault(keys[1], []).append({"seq": str(seq), "type": kind, "data": data})
+            return seq
         else:
             raise NotImplementedError("an unknown script")
         return 1
@@ -362,7 +369,7 @@ def occ_env(monkeypatch, conf: dict | None) -> SimpleNamespace:
     `agents.home` → env.homes (a list, an Exception to raise, or None: every registry agent as the store has it).
     """
     fake, store, r = FakeOcc().install(), FakeStore().install(monkeypatch), FakeRedis()
-    for mod in (models, occ_sync, occ_locks):
+    for mod in (models, occ_sync, occ_locks, occ_slots):
         monkeypatch.setattr(mod, "redis", lambda: r)
     for name, value in (
         ("DEBOUNCE_S", 0),

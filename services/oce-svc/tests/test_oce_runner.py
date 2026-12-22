@@ -17,7 +17,7 @@ from app import seeds
 from app.features import execute, registry, tools, web_tools
 from app.runners import approval, oce
 from app.runners.base import Stopped
-from app.utils import occ, occ_locks
+from app.utils import models, occ, occ_agents, occ_locks
 from sqlalchemy.dialects import postgresql
 
 from . import fake_occ_chat as fc
@@ -73,7 +73,7 @@ def asked(monkeypatch):
 def synced(monkeypatch):
     """occ_agents.schedule (the runner imports it lazily): records (ws_key, wait_for)."""
     calls = []
-    monkeypatch.setitem(vars(oce), "occ_agents", NS(schedule=lambda ws, wait_for=(): calls.append((ws, list(wait_for)))))  # fmt: skip
+    monkeypatch.setitem(vars(oce), "occ_agents", NS(away=occ_agents.away, schedule=lambda ws, wait_for=(): calls.append((ws, list(wait_for)))))  # fmt: skip
     return calls
 
 
@@ -177,8 +177,9 @@ def test_a_stream_without_done_is_cut_off(fake):
 
 def test_a_stopped_agent_and_no_occ(fake):
     fake.agents[AGENT]["desiredRuntimeState"] = "stopped"
-    with pytest.raises(RuntimeError, match="stopped or still deploying"):
+    with pytest.raises(models.ModelUnavailable) as e:  # nothing was asked yet: a task then waits (NOT_NOW)
         run(make_ctx())
+    assert str(e.value) == occ_agents.STARTING and str(e.value) in occ_agents.NOT_NOW
     fake.down = True
     with pytest.raises(oce.NotConnected, match="not reachable"):
         run(make_ctx())
@@ -187,10 +188,10 @@ def test_a_stopped_agent_and_no_occ(fake):
 def test_a_stopped_or_missing_agent_asks_for_a_sync_of_its_workspace(fake, synced):
     """NO-RESYNC-ON-404-503: without it every run fails until the next reconcile (up to 10 minutes)."""
     fake.agents[AGENT]["desiredRuntimeState"] = "stopped"
-    with pytest.raises(RuntimeError, match="try again in a minute"):
+    with pytest.raises(models.ModelUnavailable, match=occ_agents.STARTING):
         run(make_ctx())
     gone = "agt_923e4567-e89b-42d3-a456-426614174000"
-    with pytest.raises(RuntimeError, match="try again in a minute"):
+    with pytest.raises(models.ModelUnavailable, match=occ_agents.REMOVED):
         run(make_ctx(agent_id=gone))
     assert synced == [(WS, [AGENT]), (WS, [gone])]
     fake.agents[AGENT]["desiredRuntimeState"] = "running"
@@ -255,7 +256,7 @@ def test_a_session_that_comes_back_gets_only_what_it_missed(fake, env):
 def test_a_first_request_that_fails_sends_the_history_again(fake, env):
     env.turns = TURNS
     fake.agents[AGENT]["desiredRuntimeState"] = "stopped"
-    with pytest.raises(RuntimeError):
+    with pytest.raises(models.ModelUnavailable):
         run(make_ctx(conversation="c"))
     assert env.redis.data == {}, "OCC never answered: the session has no mark"
     fake.agents[AGENT]["desiredRuntimeState"] = "running"

@@ -45,7 +45,8 @@ def scope_of(method: str, path: str) -> str:
         return "admin"
     if method == "GET":
         return "configure" if path.endswith("/audit") else "read"
-    return "run" if any(x in path for x in ("/ask", "/runs/", "/task-groups")) else "configure"
+    acts = ("/ask", "/runs/", "/task-groups", "/deliveries/", "}/control")
+    return "run" if any(x in path for x in acts) else "configure"
 
 
 def code(r: httpx.Response) -> tuple[int, str]:

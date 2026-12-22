@@ -13,10 +13,10 @@ from sqlalchemy import select
 
 from ..db import Session
 from ..features import registry
-from ..models import Agent, Resource, Skill, Space
+from ..models import Agent, Resource, Schedule, Skill, Space
 from ..utils import audit, models, occ, occ_agents, occ_store, occ_sync, spaces
 from .auth import In, within
-from .errors import invalid, not_found
+from .errors import conflict, invalid, not_found
 from .schemas import AgentIn, Key
 
 router = APIRouter(prefix="/namespaces/{namespace}/agents", tags=["agents"])
@@ -57,7 +57,7 @@ async def check_parts(space: Space, body: AgentIn) -> None:
     bad = []
     for t in body.tools:
         service, dot, tool = t.partition(".")
-        if t in ("*", "web_search"):
+        if t in ("*", "web_search", "notify"):
             continue
         if not dot or service not in services or (tool != "*" and tool not in services[service]):
             bad.append(t)
@@ -170,6 +170,11 @@ async def put_agent(agent: Key, body: AgentIn, at: In = Depends(within("configur
 async def delete_agent(agent: str, at: In = Depends(within("configure"))) -> None:
     a = await find(at.space, agent)
     async with Session() as db:
+        q = select(Schedule.key).where(Schedule.space_id == at.space.id, Schedule.agent == agent)
+        if used := (await db.scalars(q.order_by(Schedule.key))).all():
+            raise conflict(
+                f"agent '{agent}' is used by schedules: {', '.join(used)}", {"schedules": list(used)}
+            )
         row = await db.get(Agent, a.key, with_for_update=True)
         row.status = "disabled"
         await db.commit()

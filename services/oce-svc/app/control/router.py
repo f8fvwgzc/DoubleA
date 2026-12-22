@@ -4,7 +4,7 @@ shape and its OpenAPI document (/v1/openapi.json, /v1/docs) hold nothing of the 
 from fastapi import FastAPI, HTTPException, Request
 
 from ..config import settings
-from . import agents, auth, catalog, clients, errors, namespaces, oce, runs, tasks
+from . import agents, auth, catalog, channels, clients, errors, namespaces, oce, runs, schedules, tasks
 
 MAX_BODY = 12 * 1024 * 1024
 ABOUT = """Configure and use OpenClaw Enterprise and Codex from any service. Send your key as `x-api-key`.
@@ -76,7 +76,7 @@ def create() -> FastAPI:
     for route in (*runs.router.routes, *tasks.router.routes):
         if route.name in ALSO_200:
             route.responses = {**route.responses, 200: {"model": dict, "description": ALSO_200[route.name]}}
-    for part in (oce, clients, namespaces, agents, catalog, runs, tasks):
+    for part in (oce, clients, namespaces, agents, catalog, runs, tasks, channels, schedules):
         app.include_router(part.router)
     return app
 

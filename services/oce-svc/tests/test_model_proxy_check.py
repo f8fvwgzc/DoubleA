@@ -28,8 +28,8 @@ def user(**part) -> dict:
 
 
 def test_what_codex_sends_goes_through():
-    check(ask(), "m", False)
-    check(ask(tools=CODEX), "m", False)
+    check(ask(), "m")
+    check(ask(tools=CODEX), "m")
     items = [
         {"type": "additional_tools", "role": "developer", "tools": CODEX},
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "see https://x"}]},
@@ -37,8 +37,7 @@ def test_what_codex_sends_goes_through():
         {"type": "function_call_output", "output": [{"type": "input_image", "image_url": "data:image/png;base64,AA"}]},
         {"type": "tool_search_output", "tools": CODEX},
     ]  # fmt: skip
-    check(ask(input=items), "m", False)
-    check(ask(tools=[{"type": "web_search"}]), "m", True)
+    check(ask(input=items), "m")
 
 
 @pytest.mark.parametrize(
@@ -61,7 +60,7 @@ def test_what_codex_sends_goes_through():
 )  # fmt: skip
 def test_what_would_leave_the_sandbox_is_refused(body, why):
     with pytest.raises(ValueError, match=why):
-        check(body, "m", False)
+        check(body, "m")
 
 
 @pytest.mark.parametrize("raw", [b"", b"{", b"[1]", b"\xff", b"[" * 200_000, b'"x"'])

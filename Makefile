@@ -8,7 +8,7 @@ WORK := cd services/work-svc &&
 .PHONY: env infra-up infra-down infra-ps setup migrate migrate-new seed test test-graph work context oce frontend \
         agentic-on agentic-off oce-db oce-migrate oce-migrate-new sandbox-image ingress-up \
         oce-tools oce-src oce-up oce-key oce-down oce-destroy oce-console oce-pods oce-check \
-        oce-svc-image oce-k8s oce-itest oce-api-doc \
+        oce-svc-image oce-k8s oce-one oce-setup oce-try oce-itest oce-api-doc \
         openapi fmt lint check lines docs docs-build docs-check
 
 env:
@@ -45,8 +45,10 @@ work:
 context:
 	cd services/context-svc && $(SVC_RUN) uvicorn app.main:app --reload --port 8101
 
+# Linux: sandboxes reach the host through Docker's bridge, so `make oce OCE_HOST=172.17.0.1` (or another address).
+OCE_HOST ?= 127.0.0.1
 oce:
-	cd services/oce-svc && $(SVC_RUN) uvicorn app.main:app --reload --port 8102 --timeout-graceful-shutdown 2
+	cd services/oce-svc && $(SVC_RUN) uvicorn app.main:app --reload --host $(OCE_HOST) --port 8102 --timeout-graceful-shutdown 2
 
 # --host 127.0.0.1: the ingress container reaches host ports over IPv4 only (Vite's default is [::1] on macOS).
 frontend:
@@ -130,6 +132,23 @@ CMD ?= help
 oce-k8s:
 	@uv run --no-project --python 3.15.2 python scripts/oce_k8s $(CMD)
 
+# The same on this one computer, in a cluster of its own (k3d): make oce-one CMD=up|upgrade|check|key|ca|stop|start|delete
+oce-one:
+	@CONFIRM="$(CONFIRM)" ./scripts/oce-one.sh $(CMD)
+
+# oce-svc without Kubernetes and without the rest of DoubleA: tasks only, no `ask`. Then `make oce`.
+oce-setup: agentic-on
+	$(COMPOSE) up -d --wait postgres redis
+	uv python install 3.15.2
+	uv sync --inexact --package oce-svc --python 3.15.2
+	$(MAKE) --no-print-directory oce-migrate sandbox-image
+
+# Try an installation through its API: make oce-try URL=http://127.0.0.1:8102/v1 ADMIN=<OCE_ADMIN_KEY>
+# Without ADMIN: the key of `make oce-one`, else the one in .env.
+oce-try:
+	@URL="$(or $(URL),http://127.0.0.1:8102/v1)" ADMIN="$${ADMIN:-$$(cat .data/oce-one/admin-key 2>/dev/null || sed -n 's/^OCE_ADMIN_KEY=//p' .env)}" \
+	  python3 services/oce-svc/scripts/try_api.py
+
 # The /v1 tests against a real service process: their own database and an empty Redis, never the dev ones.
 # make oce-itest OCE_TEST_DATABASE_URL=postgresql://user:password@host/db OCE_TEST_REDIS_URL=redis://host:port
 oce-itest:
@@ -143,10 +162,10 @@ oce-api-doc:
 # The one switch (R39). Restart work-svc, oce-svc and context-svc after changing it (.env is read at start).
 # agentic-off also pauses OpenClaw Enterprise if its cluster exists (R88); agentic-on leaves it to `make oce-up`.
 agentic-on: env
-	sed -i '' 's/^NON_AGENTIC=.*/NON_AGENTIC=FALSE/' .env && grep ^NON_AGENTIC .env
+	@./scripts/agentic.sh FALSE
 
 agentic-off: env
-	sed -i '' 's/^NON_AGENTIC=.*/NON_AGENTIC=TRUE/' .env && grep ^NON_AGENTIC .env
+	@./scripts/agentic.sh TRUE
 	@if [ -f $(OCE_STATE)/state.json ]; then $(MAKE) --no-print-directory oce-down; fi
 
 fmt:

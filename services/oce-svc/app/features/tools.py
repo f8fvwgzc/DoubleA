@@ -15,7 +15,7 @@ from typing import Any
 lazy from doublea_common.jsonrpc import RpcError
 
 from ..utils import clients, spaces
-from . import context_tools, platform_tools, service_tools, web_tools
+from . import context_tools, notices, platform_tools, service_tools, web_tools
 
 log = logging.getLogger("oce.tools")
 LIMIT_TEXT = "tool call limit reached"
@@ -49,6 +49,7 @@ class ToolCtx:
     # every call the model made, also refused ones (unknown tool, over the limit, declined by the person)
     calls: int = 0
     max_calls: int = 20
+    notices: int = 0  # messages sent with `notify` (R92)
     # R91, runs of a control namespace: asked before every tool (features/authz.tool_guard). A dict refuses the call.
     guard: Callable[[str, dict], Awaitable[dict | None]] | None = None
 
@@ -195,13 +196,16 @@ def available(rules: dict, can_propose_agents: bool = False) -> list[ToolSpec]:
 
 
 async def for_run(workspace_id: Any, agent: dict, rules: dict) -> list[ToolSpec]:
-    """The tools of one run. In a control namespace (R91) the agent's own list decides: web search and the
-    namespace's service adapters; DoubleA's workspace tools need a work-svc run token and are never there."""
+    """The tools of one run. In a control namespace (R91) the agent's own list decides: web search, `notify`
+    (R92) and the namespace's service adapters; DoubleA's workspace tools need a work-svc run token and are never there.
+    """
     space = await spaces.get(workspace_id)
     if space is None:
         return available(rules, bool(agent.get("can_propose_agents")))
     patterns = agent.get("tools") or []
     out = [t for t in TOOLS if t.name == "web_search" and spaces.tool_allowed(patterns, t.name)]
+    if spaces.tool_allowed(patterns, "notify") and (spec := await notices.tool(space, agent)):
+        out.append(spec)
     return out + await service_tools.specs(space, patterns)
 
 

@@ -46,7 +46,10 @@ async def evaluation(r: Request):
     """`forbidden` anywhere → no; `needs-person` → a person decides; `slow` → no answer in time; `broken` → 500."""
     text = json.dumps(await note(r, "authz"))
     if "slow" in text:
-        await asyncio.sleep(60)
+        for _ in range(60):  # ends with the caller, so that this server can stop
+            await asyncio.sleep(1)
+            if await r.is_disconnected():
+                break
     if "broken" in text:
         return JSONResponse({}, 500)
     if "forbidden" in text:

@@ -9,6 +9,7 @@ import os
 import sys
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from app.config import settings
@@ -343,6 +344,35 @@ def test_a_pod_that_did_not_start_is_deleted_and_the_run_fails(tmp_path, monkeyp
     with pytest.raises(SandboxError, match="no such image"):
         run_in_pod(tmp_path, monkeypatch, cluster)
     assert [args[0] for args, _ in cluster.calls()][-1] == "delete"
+
+
+@pytest.mark.parametrize(
+    ("driver", "approval", "sent"),
+    [
+        ("kubernetes", "on-request", "untrusted"),  # no inner sandbox to ask to leave: Codex would never ask
+        ("kubernetes", "every-write", "untrusted"),
+        ("kubernetes", "never", "never"),
+        ("docker", "on-request", "on-request"),
+        ("docker", "never", "never"),
+    ],
+)
+@pytest.mark.parametrize("prev", [None, "th_1"])
+def test_what_codex_is_told_to_ask_about(conf, monkeypatch, driver, approval, sent, prev):
+    monkeypatch.setattr(conf, "sandbox_driver", driver)
+    ctx, asked = ctx_for(uuid.uuid4(), None, "m", []), []
+    ctx.harness["approval"] = approval
+
+    async def request(method, params, wait_s=0):
+        asked.append((method, params["approvalPolicy"]))
+        assert params["config"] == {
+            "web_search": "disabled"
+        }, "a repository cannot turn it on: the proxy refuses it"
+        return {"thread": {"id": "th_1"}}
+
+    run = codex.CodexRun(ctx)
+    run.box, run.server = box(approval=approval), SimpleNamespace(request=request)
+    asyncio.run(codex._open_thread(ctx, run, prev, None))
+    assert asked == [("thread/resume" if prev else "thread/start", sent)]
 
 
 def test_the_docker_driver_is_the_default_and_keeps_keys_off_its_command_line(conf, monkeypatch):

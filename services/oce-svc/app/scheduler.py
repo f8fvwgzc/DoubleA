@@ -10,8 +10,9 @@
   run ends, `recover` for a lost run, or `watch` for one that ended while Redis was away) gives the slot back,
   exactly once.
 - Leases: `oce:lease:<id>` (30 s, heartbeat 10 s) names the instance running it, written together with the slot.
-  A run whose lease is gone after a crash is marked failed at the next startup, and once more LEASE_S + BEAT_S
-  later (a quick restart finds the dead process's leases still alive); control messages to it reach nobody.
+  A run without a lease at two looks, LEASE_S + BEAT_S apart, is marked failed. One look is not enough: after Redis
+  was away the leases of an instance that lives are gone too, until its next heartbeat. Control messages to a lost
+  run reach nobody.
 - Workers: OCE_WORKERS, but more than the runs of one workspace, or of one control namespace at the default limit,
   can hold. A run that waits for an OCE Agent slot keeps its worker for up to OCE_DEPLOY_WAIT_S, a paused one for an
   hour, so a control namespace never holds the last worker, whatever its limit is.
@@ -32,6 +33,7 @@ from .utils import redis as queue
 from .utils import spaces
 from .utils.events import emit
 from .utils.redis import k, redis, slot_keys
+lazy from .features import notices
 lazy from .runners import sandbox
 
 log = logging.getLogger("oce.scheduler")
@@ -143,14 +145,14 @@ async def _mark_lost(run_id: uuid.UUID) -> bool:
         if res.rowcount:
             await db.execute(update(Approval).where(Approval.run_id == run_id, Approval.status == "pending")
                              .values(status="expired"))  # fmt: skip
+            await notices.run_ended(db, run_id)
         await db.commit()
         return bool(res.rowcount)
 
 
-async def recover(requeue: bool = True, only: set[uuid.UUID] | None = None) -> None:
-    """After a restart: requeue queued runs (`requeue`); fail active runs nobody holds a lease for, and give back
-    the slot of each one that still holds it (its process was killed before it could). `only`: just these runs.
-    """
+async def recover(requeue: bool = True, fail: bool = True, only: set[uuid.UUID] | None = None) -> None:
+    """Requeue queued runs (`requeue`); fail active runs nobody holds a lease for (`fail`), and give back the slot of
+    each one that still holds it (its process was killed before it could). `only`: just these runs."""
     r = redis()
     async with Session() as db:
         rows = list((await db.execute(select(Run).where(Run.status.in_(ACTIVE)))).scalars())
@@ -159,7 +161,7 @@ async def recover(requeue: bool = True, only: set[uuid.UUID] | None = None) -> N
         if run.status == "queued":
             if requeue:
                 await enqueue(run)
-        elif not await r.exists(k("lease", run.id)):
+        elif fail and not await r.exists(k("lease", run.id)):
             lost.append(run)
     await asyncio.gather(*(_close_box(run) for run in lost))
     failed = 0
@@ -216,14 +218,18 @@ async def watch() -> None:
             before = set()
 
 
-async def _recover_again() -> None:
-    """A process that was killed leaves its leases alive for LEASE_S, so a quick restart finds nothing lost at
-    start. Look once more when those leases are gone (the runs of this process renew theirs meanwhile)."""
-    await asyncio.sleep(LEASE_S + BEAT_S)
-    try:
-        await recover(requeue=False)
-    except Exception as e:  # noqa: BLE001  (Postgres or Redis down: the next start recovers)
-        log.warning("late recover: %s", type(e).__name__)
+async def _recover_again(before: set[uuid.UUID]) -> None:
+    """Fail the runs that had no lease at start (`before`) and have none now. Then once more: a process that was killed
+    leaves its leases alive for LEASE_S, so after a quick restart the look at start finds nothing."""
+    for _ in range(2):
+        await asyncio.sleep(LEASE_S + BEAT_S)
+        try:
+            now = await _odd()
+            await recover(requeue=False, only=now & before)
+            before = now
+        except Exception as e:  # noqa: BLE001  (Postgres or Redis down: `watch` looks again)
+            log.warning("late recover: %s", type(e).__name__)
+            before = set()
 
 
 def workers() -> int:
@@ -236,9 +242,10 @@ def workers() -> int:
 async def start() -> None:
     _stop.clear()
     await _free_slots()
-    await recover()
+    await recover(fail=False)
+    seen = await _odd()
     _tasks.extend(asyncio.create_task(worker(i)) for i in range(workers()))
-    _tasks.append(asyncio.create_task(_recover_again()))
+    _tasks.append(asyncio.create_task(_recover_again(seen)))
     _tasks.append(asyncio.create_task(watch()))
     log.info("scheduler: %d workers (OCE_WORKERS=%d)", workers(), settings().oce_workers)
 

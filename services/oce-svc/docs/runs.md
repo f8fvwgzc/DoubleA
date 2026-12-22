@@ -33,14 +33,14 @@ unchanged.
    ([timeouts](#timeouts)); store output, result, model, effort (the ones used), prompt hash. The Agent lease ends
    when the run ends, however it ends. Errors are redacted before they are logged, stored or sent: the workspace's
    model key is known to the redactor before routing starts.
-4. Restart: queued runs are requeued; running runs whose lease is gone are marked failed and their slot is given
-   back (`recover()`). It looks once more 40 s after the start: a quick restart finds the dead process's leases
-   (30 s) still alive.
+4. Restart: queued runs are requeued. A running run without a lease at two looks, 40 s apart, is marked failed (`oce-svc
+   restarted during the run`) and its slot is given back: 40 s after the start, or 80 s when the dead process's lease (30 s)
+   was still alive then. Two looks, because Redis may have lost the leases of runs that go on in another instance.
 
 <a id="events"></a>
 ## Events
-Every event gets a per-run `seq` (Redis `INCR`), goes to the Redis stream `oce:run:<id>:events` (live, kept 1 hour
-after the end) and to `oce.run_events` (durable). High-volume types are live-only: `delta`, `command.output`,
+Every event gets a per-run `seq` and goes to the Redis stream `oce:run:<id>:events` in one step (a Lua script, so the
+stream has the order of the numbers; no Redis Cluster) (live, kept 1 hour after the end) and to `oce.run_events` (durable). High-volume types are live-only: `delta`, `command.output`,
 `reasoning.delta`, `diff`, `usage`; the full text is stored once in `message`. All payloads are redacted first
 (known secrets + token patterns).
 
@@ -79,7 +79,7 @@ the run). Who: the person who started the run, or someone with `agent.manage`.
 | | `oce` runs (R88) |
 |---|---|
 | stop | cancels the open OCC request (the native turn may still finish in OCE; our tools are client-side, so none runs); the rest of a tool round is skipped. A Stop while the Agent deploys or the run waits for a slot ends the run too |
-| pause | cancels the open request; waits. In a tool round the calls that have not started wait too (the call that is running finishes) |
+| pause | cancels the open request; waits. In a tool round the calls that have not started wait too (the call that is running finishes). A call that waits for an approval is not held open: its approval is closed as `cancel`, and the call goes through its gate again after resume |
 | resume | a pending tool round first, then the queued messages, else "Continue where you stopped." |
 | message | queued (`user.message` with `queued: true`) and sent after the current answer; no steering over HTTP |
 | approval | `approval: ask` runs wait before every tool in `ASK_FIRST`, between two OCC requests (nothing held open) |
@@ -95,7 +95,7 @@ claimed the run in the same moment, the stop goes to that worker instead.
   does not keep its agent busy for good.
 - An approval that nobody answers in `APPROVAL_TIMEOUT_S` (900 s) counts as decline, and the model is told so.
 - A run that ends while an approval is open closes it as `cancel` (`approval.resolved`), so no card stays open on a
-  finished run. A pause does the same for a Codex run: its turn is interrupted, so nobody needs the answer.
+  finished run. A pause does the same for every run: a Codex turn is interrupted, and an `oce` run asks again after resume.
 - Known limit: work-svc run tokens live 30 minutes (60 for code runs). After a longer wait, work-svc refuses the
   run's tool calls as "invalid or expired run token".
 

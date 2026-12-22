@@ -28,13 +28,28 @@ def test_the_answers_in_the_document_are_the_real_ones(service):
     real = {"namespace": service.call("GET", f"/namespaces/{ns}"), "client": made, "task group": done, "task": task,
             "agent": service.call("GET", f"/namespaces/{ns}/agents/coder"),
             "run": service.call("GET", f"/namespaces/{ns}/runs/{task['run_id']}")}  # fmt: skip
-    others = {"status", "console", "bootstrap", "audit item", "authz check", "approval", "decision"}
+    hook = {"kind": "webhook", "url": f"{service.world}/hook", "secret": "s" * 32}
+    real["channel"] = service.call("PUT", f"/namespaces/{ns}/channels/own", hook)
+    timer = {"agent": "coder", "message": "Look", "every_s": 60, "channels": ["own"], "enabled": False}
+    real["schedule"] = service.call("PUT", f"/namespaces/{ns}/schedules/daily", timer)
+    others = {
+        "status",
+        "console",
+        "bootstrap",
+        "audit item",
+        "authz check",
+        "approval",
+        "decision",
+        "delivery",
+        "message",
+    }
     assert set(real) | others == set(SHOWN)
     for name, got in real.items():
         assert set(got) == set(SHOWN[name]), name
     for part in ("limits", "openai"):
         assert set(real["namespace"][part]) == set(SHOWN["namespace"][part]), part
     assert set(real["agent"]["oce"]) == set(SHOWN["agent"]["oce"])
+    assert set(real["schedule"]["last"]) == set(SHOWN["schedule"]["last"])
 
 
 def test_the_small_answers_too(service, policy):  # noqa: F811

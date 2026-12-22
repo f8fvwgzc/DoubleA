@@ -6,6 +6,7 @@ With "ask", every tool in ASK_FIRST waits for Accept / Decline: an `approvals` r
 "acceptForSession" accepts that tool for the rest of the run. With "auto" the call goes ahead, still inside Cedar:
 the run only has the tools Cedar allows the agent (features/tools.available) and work-svc checks every call again
 with the run token. A decline, a stop or the timeout (`APPROVAL_TIMEOUT_S`) refuses the call; the model is told so.
+A pause of an OCE run closes the approval too (`Paused`), but refuses nothing: the call is gated again after resume.
 """
 
 import asyncio
@@ -16,10 +17,10 @@ from datetime import UTC, datetime
 
 from ..config import settings
 from ..db import Session
-from ..features import platform_tools
+from ..features import notices, platform_tools
 from ..models import Approval
 from ..utils import events
-from .base import RunContext, Stopped
+from .base import Paused, RunContext, Stopped
 
 ASK_FIRST = {
     "issues_comment",
@@ -75,11 +76,17 @@ async def ask(ctx: RunContext, kind: str, request: dict, text: str) -> str:
     """Store the approval, wait for a person (or a stop / the timeout), record the decision. A run that ends
     while it waits here (the harness timeout, a shutdown) closes the approval as `cancel` first: a card of a run
     that is over must not stay open."""
+    if ctx.control.pausing:
+        raise Paused
     async with Session() as db:
         row = Approval(run_id=ctx.run_id, kind=kind, request={**request, "summary": text})
         db.add(row)
+        if ctx.space is not None:  # R92: a person can be told in a channel
+            await db.flush()
+            await notices.approval_needed(db, ctx, str(row.id), kind, text)
         await db.commit()
         row_id, aid = row.id, str(row.id)
+    notices.wake()
     waiter = stop = None
     try:
         waiter = asyncio.create_task(ctx.control.wait_approval(aid, settings().approval_timeout_s))
@@ -111,10 +118,14 @@ async def ask(ctx: RunContext, kind: str, request: dict, text: str) -> str:
         if not t.done():
             t.cancel()
     decision = "cancel" if stopped else waiter.result()
-    if decision not in (*ACCEPT, "decline", "cancel"):
+    if paused := decision == "paused":
+        decision = "cancel"
+    elif decision not in (*ACCEPT, "decline", "cancel"):
         decision = "decline"
     await _decided(ctx, row_id, aid, decision)
     if stopped:
         raise Stopped("stopped by user")
+    if paused:
+        raise Paused
     await ctx.set_status("running")
     return decision

@@ -1,5 +1,5 @@
 # What exists after the first start: nobody has to set up anything by hand. The fields are those of the API
-# (services/oce-svc/docs/OCE-API.md#bootstrap). ${NAME} comes from the Secret oce-svc. Change the file and apply it
+# (services/oce-svc/docs/OCE-API.md#bootstrap). A name in ${} comes from the Secret oce-svc. Change the file and apply it
 # again: new and changed items are applied, nothing is deleted.
 version: 1
 namespaces:

@@ -2,11 +2,12 @@
 
 from .control import ApiClient, AuditEvent, BootstrapItem, Resource, Space, Task, TaskGroup
 from .occ import OccAgent, OccNamespace
+from .proactive import Delivery, Schedule
 from .registry import Agent, HarnessProfile, PromptVersion, Skill
 from .runs import ACTIVE, DONE, AgentProposal, Approval, Run, RunCounter, RunEvent
 
 __all__ = [
     "ACTIVE", "DONE", "Agent", "AgentProposal", "ApiClient", "Approval", "AuditEvent", "BootstrapItem",
-    "HarnessProfile", "OccAgent", "OccNamespace", "PromptVersion", "Resource", "Run", "RunCounter", "RunEvent",
-    "Skill", "Space", "Task", "TaskGroup",
+    "Delivery", "HarnessProfile", "OccAgent", "OccNamespace", "PromptVersion", "Resource", "Run", "RunCounter", "RunEvent",
+    "Schedule", "Skill", "Space", "Task", "TaskGroup",
 ]  # fmt: skip

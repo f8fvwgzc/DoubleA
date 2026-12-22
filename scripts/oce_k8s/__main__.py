@@ -1,7 +1,7 @@
 """OpenClaw Enterprise and oce-svc on Kubernetes, ready to use: `make oce-k8s CMD=up` (services/oce-svc/docs/OCE-API.md#deploy).
 
 up       install or repair everything; run it again after a change of a setting or of the bootstrap file
-upgrade  the same with the newest published OCE images of OCE_CHANNEL
+upgrade  the same with the OCE version of this checkout, or the newest images of OCE_CHANNEL
 check    the API, the bootstrap file, the sandboxes' walls and the Console's sign-in
 key      renew oce-svc's OCE service key when it ends within 60 days; needs KUBE_CONTEXT only
 ca       write the Console's own CA certificate to ./oce-ca.crt (only without OCE_TLS_ISSUER)

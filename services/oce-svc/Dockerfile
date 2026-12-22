@@ -32,6 +32,7 @@ WORKDIR /srv
 COPY services/oce-svc/alembic.ini ./
 COPY services/oce-svc/migrations ./migrations
 COPY services/oce-svc/app ./app
+RUN chmod -R go+rX /srv  # a checkout made with a strict umask
 ENV PATH=/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 OCE_RUNS_DIR=/var/lib/oce/runs
 # 1000 is also the user of the sandbox image: both write in the runs folder
 USER 1000

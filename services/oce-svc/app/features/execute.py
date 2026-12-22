@@ -18,6 +18,7 @@ import secrets as pysecrets
 import traceback
 import uuid
 from datetime import UTC, datetime
+from urllib.parse import quote
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select, update
@@ -28,13 +29,13 @@ from ..models import ACTIVE, Agent, HarnessProfile, PromptVersion, Run, Skill, S
 from ..prompts.assemble import assemble
 from ..runners import codex, oce
 from ..runners.base import HOLD_MAX_S, Control, RunContext, Stopped
-from ..utils import clients, models, spaces
+from ..utils import clients, models, occ_agents, spaces
 from ..utils.events import Emitter
 from ..utils.redact import MASK, Redactor
 from ..utils.redis import k, redis
 from . import authz, repositories
 from . import tools as tool_bridge
-lazy from . import task_engine
+lazy from . import notices, task_engine
 
 log = logging.getLogger("oce.execute")
 RUNNERS = {"oce": oce.execute, "codex": codex.execute}
@@ -121,8 +122,12 @@ async def _set(run_id: uuid.UUID, **values) -> bool:
     """Change a run that goes on. False: it has ended, and nothing was written."""
     async with Session() as db:
         res = await db.execute(update(Run).where(Run.id == run_id, Run.status.in_(ACTIVE)).values(**values))
+        if ends := bool(res.rowcount) and "finished_at" in values:
+            await notices.run_ended(db, run_id)
         await db.commit()
-        return bool(res.rowcount)
+    if ends:
+        notices.wake()
+    return bool(res.rowcount)
 
 
 async def _store_end(run_id: uuid.UUID, **values) -> bool:
@@ -212,9 +217,10 @@ def ask_of(run: Run, agent: dict, harness: dict) -> tuple[str | None, str | None
 
 def session_key_of(run: Run) -> str:
     """One session per workspace, agent, person and conversation. The person is part of it: a conversation
-    string that another member sends must never reach this person's OCC session."""
+    string that another member sends must never reach this person's OCC session. It is quoted, because both may hold
+    a ':': the last one of the key is always the one before the conversation."""
     by, conv = run.trigger.get("by") or "-", run.trigger.get("conversation") or run.id
-    return f"ws:{run.workspace_id}:agent:{run.agent_key}:by:{by}:{conv}"
+    return f"ws:{run.workspace_id}:agent:{run.agent_key}:by:{by}:{quote(str(conv), safe='')}"
 
 
 def prompt_tool_names(runner: str, allowed: list[tool_bridge.ToolSpec]) -> list[str]:
@@ -258,7 +264,7 @@ async def execute(run_id: uuid.UUID) -> None:
     mcp_key = pysecrets.token_urlsafe(32)
     ctx = route = None
     claimed: bool | None = None  # None: the claim was not reached (Redis or Postgres failed before it)
-    status, error = "failed", None
+    status, error, refused = "failed", None, False
     try:
         await control.start()  # before the claim: from `running` on, every Stop reaches this process
         claimed = await _claim(run_id)
@@ -333,6 +339,9 @@ async def execute(run_id: uuid.UUID) -> None:
         status, error = "failed", "timed out"
     except REFUSED as e:
         status, error = "failed", redactor.text(str(e))
+        # nothing reached the agent, and it may soon: a task waits then (task_engine.Step.later)
+        soon = isinstance(e, models.TooSoon) or str(e) in occ_agents.NOT_NOW
+        refused = soon and not (ctx and (ctx.text or ctx.tool_ctx.calls))
         log.info("run %s refused: %s", run_id, error)
     except Exception as e:  # noqa: BLE001
         status, error = "failed", redactor.text(str(e))[:2000] or type(e).__name__
@@ -350,7 +359,7 @@ async def execute(run_id: uuid.UUID) -> None:
     if not claimed:
         return
     output, error = storable(redactor.text(ctx.text if ctx else "")), storable(error)
-    result = clean_result(ctx.result if ctx else {}, redactor)
+    result = clean_result(ctx.result if ctx else {}, redactor) | ({"refused": True} if refused else {})
     if not await _store_end(run_id, status=status, error=error, output=output[:100_000], result=result,
                             thread_id=ctx.thread_id if ctx else None, finished_at=datetime.now(UTC)):  # fmt: skip
         log.warning("run %s was marked as lost before its end (%s) could be stored", run_id, status)

@@ -8,6 +8,7 @@ Gateway pod, so at most OCE_MAX_RUNNING_AGENTS run at once, over every workspace
   SLOT_POLL_S. Slot wait and deploy wait together last OCE_DEPLOY_WAIT_S at most, then the run is refused. A run
   never moves to another agent's Agent. An Agent that runs on old values or an old key (a model, effort or key
   change that was not deployed yet) is deployed again before the run uses it, unless another run is on it.
+  The slots are shared fairly between the workspaces: utils/occ_slots.py.
 - Runs in flight: a lease per run on its Agent (utils/occ_locks.py). A stop, an LRU stop or a redeploy never
   starts while an Agent has one (a redeploy waits at most BUSY_WAIT_S). `release` ends the lease.
 - A failed deploy (for example the startup model check: no OpenAI credits) is stopped at once and retried at most
@@ -29,7 +30,7 @@ from collections.abc import Callable, Iterable
 from doublea_common import non_agentic
 
 from ..config import settings
-from . import models, occ
+from . import models, occ, occ_slots
 from . import occ_deploy as deploy
 from . import occ_store as store
 from .occ_locks import Busy, drop_leases, hold, in_flight, lock, unhold
@@ -52,6 +53,17 @@ SLOTS_LOCK = k("occ", "lock", "slots")
 SLOTS_BUSY = "all agent slots are busy: try again"
 STARTING = "the agent is still starting in OpenClaw Enterprise: try again in a minute"
 LOCK_BUSY = "OpenClaw Enterprise is busy with another change: try again"
+NOT_YET = "the agent is not in OpenClaw Enterprise yet: try again"
+REMOVED = "the agent was removed from OpenClaw Enterprise: try again"
+# why a run is refused now, before its agent got anything, and may not be soon: a task then waits (task_engine.py)
+NOT_NOW = {SLOTS_BUSY, STARTING, LOCK_BUSY, NOT_YET, REMOVED, models.UNAVAILABLE, occ.NOT_REACHABLE}
+
+
+def away(status: int) -> models.ModelUnavailable:
+    """What OCE's 404 or 503 for an agent means to its run: it was removed, or it is stopped or starting."""
+    return models.ModelUnavailable(STARTING if status == 503 else REMOVED)
+
+
 ABSENT = "not made yet: OpenClaw Enterprise gets it at the next sync"
 _deploys = deploy._deploys  # agent_id → this process's deploy task (kept in utils/occ_deploy.py)
 _queue: dict[str, set[str]] = {}  # ws_key → agent keys to redeploy in the background
@@ -188,8 +200,7 @@ async def _row(ws_key: str, conf: dict, agent: dict, model: str, effort: str | N
             raise models.ModelUnavailable(why)
         row, ns = await store.get_agent(ws_key, agent["key"]), await store.get_ns(ws_key)
     if not row or not row.get("agent_id") or not ns or not ns.get("key_fp"):
-        name = agent.get("name") or agent["key"]
-        raise models.ModelUnavailable(f"{name} is not in OpenClaw Enterprise yet: try again")
+        raise models.ModelUnavailable(NOT_YET)
     return row, ns
 
 
@@ -220,13 +231,15 @@ async def _use(agent: dict, row: dict, model: str, effort: str | None, lease: st
                on_deploy: Callable | None) -> tuple[str, str, str | None, str | None]:  # fmt: skip
     name, told = agent.get("name") or agent["key"], set()
     deadline, held = time.monotonic() + settings().oce_deploy_wait_s, row["agent_id"]
+    ticket = occ_slots.Ticket(time.time(), row["ws_key"], row["agent_key"], lease)
+    served = False  # it waited for a deploy: that Agent is for this run, whoever waits next
     await hold(held, lease)
     try:
         while True:
             # read after the hold: a stop sees the run
             row = await store.get_agent(row["ws_key"], row["agent_key"])
             if row is None or not row["agent_id"]:
-                raise models.ModelUnavailable(f"{name} was removed from OpenClaw Enterprise: try again")
+                raise models.ModelUnavailable(REMOVED)
             if row["agent_id"] != held:  # a sync made the Agent again: the lease moves with it
                 await hold(row["agent_id"], lease)
                 await unhold(held, lease)
@@ -235,13 +248,27 @@ async def _use(agent: dict, row: dict, model: str, effort: str | None, lease: st
             # read every turn: a sync may change the values or the key while the run waits for a slot
             ns = await store.get_ns(row["ws_key"])
             if ns is None or not ns.get("key_fp"):
-                raise models.ModelUnavailable(f"{name} is not in OpenClaw Enterprise yet: try again")
+                raise models.ModelUnavailable(NOT_YET)
             ns_id, fp = ns["namespace_id"], deploy_fp(row["conf_fp"], ns["key_fp"])
             left = deadline - time.monotonic()
             known = row["state"] == "failed" and row["deployed_fp"] == fp  # it failed on these values and key
+            if (
+                known and (row["error"] or {}).get("code") == "NOT_CONNECTED"
+            ):  # OCE was away: that says nothing of it
+                known = False
+            if row["state"] == "running" and not served and await occ_slots.closed(row):
+                if left <= 0:
+                    raise models.ModelUnavailable(SLOTS_BUSY)
+                await occ_slots.queue(ticket)
+                await unhold(held, lease)  # off the Agent: it has to get empty
+                await _announce(on_deploy, told, model, effort, "waiting")
+                await asyncio.sleep(min(SLOT_POLL_S, left))
+                await hold(held, lease)
+                continue
             if row["state"] == "running":
                 # on today's values and key, or another run is on it (never redeployed under a run)
                 if row["deployed_fp"] == fp or await in_flight(held) > 1:
+                    await occ_slots.leave(ticket)  # here: a cancel in it still ends the lease
                     return held, model, effort, row["deployed_revision_id"]
                 if left <= 0:
                     raise models.ModelUnavailable(STARTING)
@@ -250,11 +277,13 @@ async def _use(agent: dict, row: dict, model: str, effort: str | None, lease: st
                 placed = "deploying"
             else:
                 if known and deploy.age(row["deploy_requested_at"]) < RETRY_FAILED_S:
-                    raise models.ModelUnavailable(reason(row["error"], name, model))
+                    raise models.TooSoon(reason(row["error"], name, model))
                 if left <= 0:
                     raise models.ModelUnavailable(STARTING if deploy.deploying(row) else SLOTS_BUSY)
-                placed = await _place(row, ns_id, fp, evict=not known)
+                first = not await occ_slots.behind(ticket)
+                placed = await _place(row, ns_id, fp, evict=not known) if first else None
             if placed == "deploying":
+                served = True
                 await _announce(on_deploy, told, model, effort, "starting")
                 # the row as it is now: another process may have marked it after this turn read it
                 row = await store.get_agent(row["ws_key"], row["agent_key"])
@@ -269,11 +298,15 @@ async def _use(agent: dict, row: dict, model: str, effort: str | None, lease: st
                     await asyncio.sleep(max(0.0, min(SLOT_POLL_S, deadline - time.monotonic())))
             elif placed is None:
                 if known:  # no free slot, and no other Agent is stopped for a deploy that failed before
-                    raise models.ModelUnavailable(reason(row["error"], name, model))
+                    raise models.TooSoon(reason(row["error"], name, model))
+                await occ_slots.queue(ticket)
                 await _announce(on_deploy, told, model, effort, "waiting")
                 await asyncio.sleep(min(SLOT_POLL_S, left))
     except BaseException:
-        await unhold(held, lease)
+        try:
+            await unhold(held, lease)
+        finally:
+            await occ_slots.leave(ticket)
         raise
 
 

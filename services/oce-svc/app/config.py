@@ -102,7 +102,8 @@ class Settings(BaseSettings):
     oce_max_active_groups: int = 20
     oce_max_queued_runs: int = 200  # runs of a namespace that wait for their start; above it `ask` gets 429
     oce_max_streams: int = 200  # open event streams of this instance; above it a new one gets 429
-    oce_task_tick_s: float = 2.0  # how often the task scheduler looks at the live groups
+    slack_api_url: str = "https://slack.com/api"  # GovSlack: https://slack-gov.com/api
+    oce_task_tick_s: float = 2.0  # how often the loops look at live groups, schedules and messages
     oce_task_keep_days: int = 7  # the checkouts of a finished task group are deleted after this
 
     # Scheduler (R54)

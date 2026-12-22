@@ -1,7 +1,8 @@
-"""Which OpenClaw Enterprise runs: the newest published images of a channel, and the chart of the same commit."""
+"""Which OpenClaw Enterprise runs: its published images of one commit, and the chart of the same commit."""
 
 import io
 import json
+import re
 import tarfile
 import time
 import urllib.request
@@ -14,7 +15,9 @@ IMAGES = {
     "controller": "openclaw/openclaw-enterprise-controller",
     "runtime": "openclaw/openclaw-enterprise-runtime",
 }
-CHART = "deploy/helm/openclaw-enterprise"
+CHART, EXAMPLE = "deploy/helm/openclaw-enterprise", "deploy/examples/production/installation.yaml"
+# The commit this installer was tested with. `latest` changes every day, and with it what OCE's installation may say.
+TESTED = "sha-433db8334ceb6f1c23b4d0ababe67899fcb76112"  # 2026-12-22
 ACCEPT = ", ".join(["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
                     "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"])  # fmt: skip
 
@@ -61,7 +64,7 @@ def resolve(channel: str) -> dict[str, str]:
 def chart(revision: str) -> Path:
     """The chart of that commit. It is not published as an installable artifact, so it comes from the source."""
     into = ROOT / ".data/oce/charts" / revision[:12]
-    if (into / CHART / "Chart.yaml").exists():
+    if (into / CHART / "Chart.yaml").exists() and (into / EXAMPLE).exists():
         return into / CHART
     src = ROOT / ".data/oce/src"
     if not (src / ".git").exists():
@@ -74,8 +77,15 @@ def chart(revision: str) -> Path:
         run(["git", "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", revision], cwd=src)
     into.mkdir(parents=True, exist_ok=True)
     tar = into / "chart.tar"
-    run(["git", "archive", "-o", str(tar), revision, CHART], cwd=src)
+    run(["git", "archive", "-o", str(tar), revision, CHART, EXAMPLE], cwd=src)
     with tarfile.open(fileobj=io.BytesIO(tar.read_bytes())) as t:
         t.extractall(into, filter="data")
     tar.unlink()
     return into / CHART
+
+
+def plugin_catalog(revision: str) -> str:
+    """The Codex plugin catalog that this commit knows, as OCE's own production example names it."""
+    text = (chart(revision).parents[2] / EXAMPLE).read_text()
+    found = re.search(r"^\s*catalogSource:\s*([a-z-]+)", text, re.M)
+    return found.group(1) if found else "hosted"

@@ -26,7 +26,7 @@ from ..utils import audit, events, spaces
 from ..utils.crypto import digest
 from . import agents
 from .auth import Caller, In, within
-from .errors import ApiError, conflict, not_found
+from .errors import ApiError, conflict, invalid, not_found
 from .schemas import ApprovalIn, AskIn, MessageIn, RunControl
 
 router = APIRouter(prefix="/namespaces/{namespace}", tags=["runs"])
@@ -42,6 +42,18 @@ Idem = Header(
     default=None, alias="Idempotency-Key", max_length=200, description="The same key and body: the same run"
 )
 
+Meta = Query(
+    default=[], description="key=value of the metadata, e.g. issue=ENG-12; more than one: all must match"
+)
+
+
+def pairs(items: list[str], what: str) -> list[tuple[str, str]]:
+    """key=value filters of a list."""
+    found = [item.partition("=") for item in items]
+    if not all(sep for _, sep, _ in found):
+        raise invalid(f"{what} must be key=value")
+    return [(name, value) for name, _, value in found]
+
 
 def out(space: Space, r: Run, brief: bool = False) -> dict:
     t, result = r.trigger or {}, dict(r.result or {})
@@ -53,8 +65,8 @@ def out(space: Space, r: Run, brief: bool = False) -> dict:
         "kind": "code" if r.kind == "code" else "ask", "status": r.status, "model": r.model, "effort": r.effort,
         "output": output[:2000] if brief else output, "result": result, "error": r.error,
         "client": t.get("client"), "user": t.get("user"), "conversation": t.get("conversation"),
-        "task_group": t.get("task_group"), "task": t.get("task"), "metadata": t.get("metadata") or {},
-        "created_at": r.created_at, "started_at": r.started_at, "finished_at": r.finished_at,
+        "task_group": t.get("task_group"), "task": t.get("task"), "schedule": t.get("schedule"),
+        "metadata": t.get("metadata") or {}, "created_at": r.created_at, "started_at": r.started_at, "finished_at": r.finished_at,
     }  # fmt: skip
 
 
@@ -97,10 +109,13 @@ async def permit(
     d = await authz.check(space, action, subject, resource, {"user": user, **context}, actor=who.name)
     if d.decision == "ask":
         raise ApiError(
-            403, "approval_required", f"authz-svc wants a person to decide first: {d.reason or action}"
-        )
+            403, "approval_required", f"authz-svc wants a person to decide first: {d.reason or action}",
+            {"answered": d.answered},
+        )  # fmt: skip
     if not d.allowed:
-        raise ApiError(403, "denied_by_authz", d.reason or f"authz-svc refused {action}")
+        raise ApiError(
+            403, "denied_by_authz", d.reason or f"authz-svc refused {action}", {"answered": d.answered}
+        )
 
 
 async def _made_before(run_id: uuid.UUID, same: str) -> bool:
@@ -124,22 +139,32 @@ async def _room(space: Space) -> None:
 
 
 async def start(
-    space: Space, key: str, body: AskIn, who: Caller, idem: str | None = None
+    space: Space,
+    key: str,
+    body: AskIn,
+    who: Caller,
+    idem: str | None = None,
+    schedule: tuple[str, uuid.UUID] | None = None,
 ) -> tuple[uuid.UUID, bool]:
-    """(run id, is it new). The same Idempotency-Key and body give the run that the first call made."""
+    """(run id, is it new). The same Idempotency-Key and body give the run that the first call made. `schedule`: the
+    key of the schedule that asks, and the id that its run gets (timer.py)."""
     agent = await agents.find(space, key)
     same = digest(json.dumps([key, body.model_dump(mode="json", exclude={"wait_s"})], sort_keys=True))
-    run_id = uuid.uuid5(space.id, f"ask:{who.name}:{idem}") if idem else uuid.uuid4()
+    run_id = (
+        uuid.uuid5(space.id, f"ask:{who.name}:{idem}") if idem else schedule[1] if schedule else uuid.uuid4()
+    )
     if idem and await _made_before(run_id, same):
         return run_id, False
     await _room(space)
     context = {"message": body.message, "metadata": body.metadata, "run_id": str(run_id)}
+    context |= {"schedule": schedule[0]} if schedule else {}
     await permit(space, who, "run.start", {"type": "agent", "id": key}, body.user, context)
     trigger = {
         # one session per client, person and conversation: nobody continues another one's conversation
         "by": f"{who.name}/{body.user or ''}", "conversation": body.conversation, "client": who.name,
         "user": body.user, "metadata": body.metadata, "request": same,
     }  # fmt: skip
+    trigger |= {"schedule": schedule[0]} if schedule else {}
     try:
         await run_api.runs_start(run_api.RunStart(
             run_id=run_id, workspace_id=space.id, agent_key=agent.key, agent_user_id=uuid.uuid5(space.id, agent.key),
@@ -171,7 +196,7 @@ async def ask(agent: str, body: AskIn, response: Response, at: In = Depends(run)
 
 @router.get("/runs", summary="List runs, newest first")
 async def list_runs(at: In = Depends(read), status: str | None = None, agent: str | None = None,
-                    task_group: uuid.UUID | None = None, limit: int = Query(default=50, ge=1, le=200),
+                    task_group: uuid.UUID | None = None, schedule: str | None = None, metadata: list[str] = Meta, limit: int = Query(default=50, ge=1, le=200),
                     offset: int = Query(default=0, ge=0)) -> dict:  # fmt: skip
     q = select(Run).where(Run.workspace_id == at.space.id).order_by(Run.created_at.desc(), Run.id)
     if status:
@@ -180,6 +205,10 @@ async def list_runs(at: In = Depends(read), status: str | None = None, agent: st
         q = q.where(Run.agent_key == spaces.stored(at.space.id, agent))
     if task_group:
         q = q.where(Run.trigger["task_group"].as_string() == str(task_group))
+    if schedule:
+        q = q.where(Run.trigger["schedule"].as_string() == schedule)
+    for name, value in pairs(metadata, "metadata"):
+        q = q.where(Run.trigger[("metadata", name)].as_string() == value)
     async with Session() as db:
         rows = (await db.scalars(q.limit(limit).offset(offset))).all()
     return {"items": [out(at.space, r, brief=True) for r in rows]}
@@ -206,9 +235,25 @@ async def control_run(run_id: uuid.UUID, body: RunControl, at: In = Depends(run)
 
 @router.post("/runs/{run_id}/message", summary="Say something to a run that is going on")
 async def message_run(run_id: uuid.UUID, body: MessageIn, at: In = Depends(run)) -> dict:
-    await find(at.space, run_id)
-    await run_api.runs_message(str(run_id), body.text, body.user or at.who.name)
+    await say(at, await find(at.space, run_id), body)
     return await view(at.space, run_id)
+
+
+async def say(at: In, r: Run, body: MessageIn) -> None:
+    """A message makes the agent work, for whoever sends it: it is asked about like a start."""
+    if r.status not in ACTIVE:
+        raise conflict(f"run is {r.status}")
+    t, agent = r.trigger or {}, spaces.shown(at.space.id, r.agent_key)
+    context = {"operation": "message", "run_id": str(r.id), "message": body.text, "task_group": t.get("task_group"),
+               "task": t.get("task"), "metadata": t.get("metadata") or {}}  # fmt: skip
+    if r.kind == "code":
+        what = "task_group.create", {"type": "namespace", "id": at.space.key}
+        context["tasks"] = [{"key": t.get("task"), "agent": agent, "kind": "code"}]
+    else:
+        what = "run.start", {"type": "agent", "id": agent}
+    await permit(at.space, at.who, *what, body.user, context)
+    await run_api.runs_message(str(r.id), body.text, body.user or at.who.name)
+    await audit.record(at.space.id, at.who.name, "run.message", str(r.id), detail={"user": body.user})
 
 
 @router.post("/runs/{run_id}/approvals/{approval_id}", summary="Decide what a run waits for")
@@ -222,8 +267,15 @@ async def approve_run(
         str(run_id), str(approval_id), DECISIONS[body.decision], by[:80], ends=body.decision == "cancel"
     )
     await wait(lambda: _took(run_id, approval_id), 5)
-    await audit.record(at.space.id, at.who.name, "run.approval", str(run_id),
+    async with Session() as db:  # what counts: a pause or the end of the run may have been faster
+        kept = await db.scalar(select(Approval.decision).where(Approval.id == approval_id))
+    late = bool(kept) and kept != DECISIONS[body.decision]
+    await audit.record(at.space.id, at.who.name, "run.approval", str(run_id), "late" if late else "ok",
                        detail={"approval_id": res["approval_id"], "decision": body.decision, "user": body.user})  # fmt: skip
+    if late:
+        raise conflict(
+            "too late: the run was paused, stopped or timed out first, and that closed the approval"
+        )
     return {"approval_id": res["approval_id"], "decision": body.decision}
 
 

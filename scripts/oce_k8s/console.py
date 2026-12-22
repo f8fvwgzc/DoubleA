@@ -1,7 +1,9 @@
 """The public way into OpenClaw Enterprise, as a browser takes it: DNS name, certificate, password sign-in, cookie."""
 
 import contextlib
+import http.client
 import json
+import socket
 import ssl
 import urllib.error
 import urllib.request
@@ -26,15 +28,32 @@ def own_ca(kube: Kube) -> str:
     return kube.secret(cluster.home(kube, cluster.CERTS), "oce-public-ca").get("ca.crt", "")
 
 
+class Here(http.client.HTTPSConnection):
+    """`*.localhost` is this computer (RFC 6761). Browsers know that, not every Linux does."""
+
+    def connect(self) -> None:
+        plain = socket.create_connection(("127.0.0.1", self.port), self.timeout)
+        self.sock = self._context.wrap_socket(plain, server_hostname=self.host)
+
+
+class HereHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request):
+        return self.do_open(Here, req, context=self._context)
+
+
 @contextlib.contextmanager
 def signed_in(kube: Kube) -> Iterator[Callable[..., tuple[int, dict]]]:
     """`call(method, path, body)` as the first administrator; signed out again at the end."""
     ctx = ssl.create_default_context()
     if ca := own_ca(kube):
         ctx.load_verify_locations(cadata=ca)
-    web = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ctx), urllib.request.HTTPCookieProcessor(CookieJar())
+    here = env("OCE_DOMAIN").endswith(".localhost")
+    way = (
+        [HereHandler(context=ctx), urllib.request.ProxyHandler({})]
+        if here
+        else [urllib.request.HTTPSHandler(context=ctx)]
     )
+    web = urllib.request.build_opener(*way, urllib.request.HTTPCookieProcessor(CookieJar()))
 
     def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         req = urllib.request.Request(origin() + path, json.dumps(body).encode() if body is not None else None, method=method,

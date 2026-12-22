@@ -19,7 +19,9 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$BIN"
 
-sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+if command -v sha256sum >/dev/null; then SHA=(sha256sum); else SHA=(shasum -a 256); fi
+command -v "${SHA[0]}" >/dev/null || { echo "neither sha256sum nor shasum is installed" >&2; exit 1; }
+sha() { "${SHA[@]}" "$1" | cut -d' ' -f1; }
 fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
 check() { # file expected-sha name
   [[ -n "$2" && "$(sha "$1")" == "$2" ]] || { echo "$3: checksum mismatch, nothing installed" >&2; exit 1; }

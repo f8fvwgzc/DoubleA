@@ -99,6 +99,8 @@ def _console(kube: Kube, wait_s: int = 60) -> bool:
             if isinstance(e, urllib.error.URLError) and time.monotonic() < end:
                 time.sleep(5)
                 continue
+            if env("OCE_DOMAIN").endswith(".localhost"):
+                return tell(False, f"Console {origin()}/console/: {type(e).__name__}: {str(e)[:300]}")
             to = ", ".join(cluster.entry(kube)) if env("OCE_EDGE", "gateway") == "gateway" else "your ingress"
             return tell(False, f"Console {origin()}/console/: {type(e).__name__}: {str(e)[:300]}\n"
                                f"      DNS: console.{env('OCE_DOMAIN')} and *.agents.{env('OCE_DOMAIN')} must point to {to}; then `CMD=check`")  # fmt: skip

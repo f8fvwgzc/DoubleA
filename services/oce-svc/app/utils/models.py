@@ -51,6 +51,11 @@ class ModelUnavailable(RpcError):
         super().__init__(UNAVAILABLE_CODE, message)
 
 
+class TooSoon(ModelUnavailable):
+    """The agent's last start failed a moment ago (occ_agents.RETRY_FAILED_S), and none was tried for this run:
+    it may wait too."""
+
+
 @dataclass
 class Route:
     model: str  # bare id, e.g. gpt-5.6-terra

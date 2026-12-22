@@ -6,7 +6,7 @@ Keys (all under `oce:`):
   oce:parked:<ws>:<agent>        the same for queued runs that found their agent at its limit
   oce:parked-limits              hash run id → that limit: it is the run's own (its harness), not the agent's
   oce:run:<id>:events            stream of run events (live copy; Postgres keeps the durable one)
-  oce:run:<id>:seq               event counter
+  oce:run:<id>:seq               event counter, raised in one step with the stream (APPEND)
   oce:run:<id>:control           pub/sub: stop | pause | resume | message | approval  (to the owning instance)
   oce:run:<id>:stop              a stop, kept for a run whose listener lost its connection (runners/base.py)
   oce:run:<id>:secrets           hash: run_token (≤ 30 min, TTL), never logged
@@ -22,6 +22,7 @@ Keys (all under `oce:`):
   oce:occ:lock:slots             OCE Agent slots: deploy, LRU stop, idle stop (30 s, renewed; utils/occ_agents.py)
   oce:occ:busy:<agent_id>        zset run lease → expiry: runs in flight on an OCE Agent (no stop or redeploy under
                                  them). A lease lives 90 s and its process renews it every 30 s (utils/occ_locks.py)
+  oce:occ:busy:waiting           the same for the runs that wait for an Agent slot (utils/occ_slots.py)
   oce:occ:seen:<agent_id>:<label>  when the last run this Agent's session holds was made (runners/oce.py)
   oce:occ:seenlock:<agent_id>:<label>  one first request at a time to a session without that mark (runners/oce.py)
 
@@ -137,6 +138,16 @@ for _, run in ipairs(runs) do
 end
 redis.call('DEL', KEYS[2])
 return #runs
+"""
+
+
+# KEYS: a run's or a task group's `seq` and `events`. ARGV: the lowest number is above this one, the stream's length,
+# the event's type, its data. One step, so the stream is always in the order of the numbers.
+APPEND = """
+local seq = redis.call('INCR', KEYS[1])
+if seq <= tonumber(ARGV[1]) then seq = redis.call('INCRBY', KEYS[1], ARGV[1]) end
+redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[2], '*', 'seq', seq, 'type', ARGV[3], 'data', ARGV[4])
+return seq
 """
 
 

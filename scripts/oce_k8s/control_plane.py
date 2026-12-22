@@ -57,7 +57,7 @@ def installation(kube: Kube, images: dict[str, str], cidrs: list[str]) -> dict:
     return {
         "occ": {"cluster": env("OCE_CLUSTER_NAME", "oce")}, "backend": [], "presets": {"includeDefaults": True},
         "drivers": {
-            "plugin": [{"id": "codex-plugin", "configuration": {"catalogSource": "openai-curated"}}, {"id": "occ-plugin", "configuration": {}}],
+            "plugin": [{"id": "codex-plugin", "configuration": {"catalogSource": release.plugin_catalog(images["revision"])}}, {"id": "occ-plugin", "configuration": {}}],
             "configuration": {"id": "config-kubernetes", "configuration": inside},
             "iam": {"id": "native-iam", "configuration": {}},
             "secret": {"id": "secret-kubernetes", "configuration": inside},
@@ -191,7 +191,7 @@ def install(kube: Kube, upgrade: bool) -> None:
         images = {k: saved[k] for k in ("channel", "revision", "controller", "runtime")}
         say(f"  images: {images['channel']} as installed (commit {images['revision'][:12]}; `upgrade` takes newer ones)")  # fmt: skip
     else:
-        images = release.resolve(env("OCE_CHANNEL", "latest"))
+        images = release.resolve(env("OCE_CHANNEL", release.TESTED))
         say(f"  images: {images['channel']} → commit {images['revision'][:12]}\n    {images['controller']}\n    {images['runtime']}")  # fmt: skip
     chart, cidrs = release.chart(images["revision"]), cluster.pod_cidrs(kube)
     remember(kube, OCE_POD_CIDRS=",".join(cidrs))
@@ -227,6 +227,10 @@ def install(kube: Kube, upgrade: bool) -> None:
             kube.helm("upgrade" if state else "install", RELEASE, str(chart), "-n", OCE, "-f", str(file), "--wait", "--timeout", "15m")  # fmt: skip
         except Stop as e:
             why, then = kube.why(OCE), ""
+            check = f"job/{RELEASE}-initialization"  # OCE's own words on what it does not like
+            why += kube.ctl("logs", check, "-n", OCE, "-c", "installation-check", "--tail=5", check=False)[
+                :1500
+            ]
             if moves and (touched or migrated(kube, job)):
                 then = "\nIts API and worker stay stopped: the database may be changed already. Run this again when the reason is gone."
             elif moves:

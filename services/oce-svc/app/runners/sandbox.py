@@ -3,6 +3,7 @@
 docker: the container is the outer wall and Codex's own sandbox (bubblewrap) the inner one.
 Both mount only the parts of the run's folder that Codex needs, with `.git` and the plugins read-only: a command that
 a person approved runs outside Codex's own sandbox, and oce-svc runs git in the checkout afterwards.
+On Linux a mounted folder keeps its owner, so the container runs as the user of oce-svc (Docker Desktop hides owners).
 kubernetes: one Pod per run in SANDBOX_NAMESPACE. The Pod Security level `restricted` allows no user namespaces, so
 Codex's own sandbox cannot start there: the Pod is the wall. It gets no service account token, no OpenAI key (the
 model calls go through features/model_proxy.py with the run's own key), and the NetworkPolicies of manifests/ allow it
@@ -14,12 +15,15 @@ import contextlib
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 
 from ..config import settings
 from .base import HOLD_MAX_S
 
 log = logging.getLogger("oce.sandbox")
+LINUX = sys.platform == "linux"
+AGENT = 1000  # the user of the sandbox image, and its group
 READY_S = 300  # the first Pod on a node pulls the image
 
 
@@ -43,6 +47,20 @@ class Docker:
             out.append((".marketplaces", True))
         return out
 
+    def user(self) -> tuple[int, int]:
+        """(uid, gid) of Codex. Never root: `_give` makes the folder the image's user's then."""
+        own = LINUX and os.getuid() not in (0, AGENT)
+        return (os.getuid(), os.getgid()) if own else (AGENT, AGENT)
+
+    def _give(self) -> None:
+        """The run's folder to the image's user. By folder descriptors and never through a link: an agent wrote it."""
+        for top in {path.partition("/")[0] for path, _ in self.mounts()}:
+            for _, _, files, at in os.fwalk(self.run_dir / top):
+                os.chown(at, AGENT, AGENT)
+                for name in files:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.chown(name, AGENT, AGENT, dir_fd=at, follow_symlinks=False)
+
     def argv(self) -> list[str]:
         s, h = settings(), self.h
         image = h.get("image") or s.sandbox_image
@@ -50,6 +68,9 @@ class Docker:
             return [a.format(run=self.run_id, dir=self.run_dir, image=image) for a in json.loads(s.codex_cmd)]
         volumes = [x for path, ro in self.mounts()
                    for x in ("-v", f"{self.run_dir / path}:/work/{path}{':ro' if ro else ''}")]  # fmt: skip
+        uid, gid = self.user()
+        # an id that the image does not know has no home there
+        who = [] if uid == AGENT else ["--user", f"{uid}:{gid}", "-e", "HOME=/home/agent"]
         return [
             "docker", "run", "-i", "--rm", "--name", f"oce-run-{self.run_id}",
             "--add-host", "host.docker.internal:host-gateway",
@@ -59,12 +80,14 @@ class Docker:
             # network per harness). No capabilities, read-only image, seccomp = Docker default + user namespaces.
             "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
             "--security-opt", f"seccomp={s.seccomp_path}",
-            "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/agent:uid=1000,gid=1000,mode=0755",
+            "--read-only", "--tmpfs", "/tmp", "--tmpfs", f"/home/agent:uid={uid},gid={gid},mode=0755", *who,
             "-e", "CODEX_HOME=/work/.codex", "-e", "DOUBLEA_MCP_KEY",
             *volumes, "-w", "/work/repo", image, "codex", "app-server",
         ]  # fmt: skip
 
     async def open(self) -> list[str]:
+        if LINUX and os.getuid() == 0 and not settings().codex_cmd:
+            await asyncio.to_thread(self._give)
         return self.argv()
 
     async def close(self) -> None:
@@ -73,6 +96,10 @@ class Docker:
 
     def mode(self) -> str:
         return self.h.get("sandbox") or "workspace-write"
+
+    def approval(self, policy: str) -> str:
+        """Codex's approvalPolicy for the one that the harness wants."""
+        return policy
 
     def policy(self) -> dict:
         if self.h.get("sandbox") == "read-only":
@@ -92,6 +119,10 @@ class Kubernetes(Docker):
 
     def mode(self) -> str:
         return "danger-full-access"  # no inner sandbox; `policy` says that this Pod is one
+
+    def approval(self, policy: str) -> str:
+        # `on-request` asks to leave Codex's own sandbox. There is none here, so it would run nearly all unasked
+        return "untrusted" if policy == "on-request" else policy
 
     def policy(self) -> dict:
         return {

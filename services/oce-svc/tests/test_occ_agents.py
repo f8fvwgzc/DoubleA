@@ -211,9 +211,11 @@ def test_a_failed_agent_is_retried_once_a_minute_counted_from_the_failure(env):
     env.occ.fail_next_deploy = BILLING
     with pytest.raises(models.ModelUnavailable, match="no credits left"):
         run(lambda: acquire(env, "planner"))
-    with pytest.raises(models.ModelUnavailable, match="no credits left"):
+    with pytest.raises(models.TooSoon, match="no credits left"):
         run(lambda: acquire(env, "planner"))
-    assert len(deploys(env)) == 1, "inside the minute: the reason, no new deploy"
+    assert (
+        len(deploys(env)) == 1
+    ), "inside the minute: the reason, no new deploy (a task then waits, and counts no failure)"
     row = env.store.row("planner")
     assert occ_deploy.age(row["deploy_requested_at"]) < 5, "the window starts when the deploy failed (SM-5)"
     env.store.agents[row["id"]]["deploy_requested_at"] = datetime.now(UTC) - timedelta(minutes=2)

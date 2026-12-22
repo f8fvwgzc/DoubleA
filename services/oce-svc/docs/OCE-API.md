@@ -9,7 +9,9 @@ OCE itself runs from its published images, unchanged.
 |---|---|
 | **Ask** an agent a question | [Mode 1: ask](#ask) → OCE answers |
 | **Assign tasks** taskA … taskN that depend on each other | [Mode 2: tasks](#tasks) → Codex works in sandboxes |
-| One place per team or project | [Namespaces](#namespaces) |
+| Let agents **reach people first**: Slack, Google Chat, your service | [Mode 3: proactive](#proactive) |
+| One place per team or project; workspace, team, project, issue, task | [Namespaces](#namespaces), [Your structure](#your-structure) |
+| Try everything on one computer | [One computer](#one-computer) |
 | Set the OpenAI key | [OpenAI](#openai) |
 | Create agents, skills, Codex plugins, sandboxes | [Agents](#agents), [Skills](#skills), [Plugins](#plugins), [Sandboxes](#sandboxes) |
 | Let agents call your services | [Services](#services) |
@@ -21,6 +23,7 @@ your services ──x-api-key──▶ oce-svc /v1 ──┬─▶ OpenClaw Ente
                                            ├─▶ Codex in a sandbox Pod (mode 2: tasks)
                                            ├─▶ your authz-svc         (may this agent do that?)
                                            ├─▶ your services          (tools of the agents)
+                                           ├─▶ Slack, Google Chat, your webhook (mode 3: agents tell you)
                                            └─▶ OpenAI
 ```
 
@@ -53,7 +56,16 @@ curl -s $URL/namespaces/demo/task-groups -H "x-api-key: $KEY" -H "content-type: 
     {"key":"task-a","title":"API","instructions":"Write api.py","agent":"coder"},
     {"key":"task-b","title":"Page","instructions":"Write page.html","agent":"coder"},
     {"key":"task-c","title":"Join","instructions":"Connect both","agent":"coder","depends_on":["task-a","task-b"]}]}'
+
+# 6. Mode 3: the agent comes to you. A Slack channel, and a question that is asked every working day
+curl -s -X PUT $URL/namespaces/demo/channels/team -H "x-api-key: $ADMIN" -H "content-type: application/json" \
+  -d '{"kind":"slack","secret":"xoxb-your-bot-token","to":"C0123456789","events":["task.review_needed","group.finished"]}'
+curl -s -X PUT $URL/namespaces/demo/schedules/morning -H "x-api-key: $ADMIN" -H "content-type: application/json" \
+  -d '{"agent":"coder","message":"What needs attention today?","cron":"0 9 * * mon-fri","channels":["team"]}'
 ```
+
+`$KEY` is the `key` from step 3. Tasks without a `sandbox` have no internet; see [Sandboxes](#sandboxes) for one that may
+install packages.
 
 ## Deploy
 
@@ -119,7 +131,7 @@ prints how to read the two passwords. Run it again after any change, or when it 
 | Command | Does |
 |---|---|
 | `make oce-k8s CMD=up` | install, repair, or apply changed settings |
-| `make oce-k8s CMD=upgrade` | the same, with the newest published OCE images |
+| `make oce-k8s CMD=upgrade` | the same, and OCE moves to the version that this repository was tested with now (`git pull` first), or the newest of `OCE_CHANNEL` |
 | `make oce-k8s CMD=check` | API, bootstrap file, sandbox walls and Console sign-in |
 | `make oce-k8s CMD=key` | renew the [service key](#service-key) when it ends within 60 days |
 | `make oce-k8s CMD=ca` | write the Console's own CA certificate (only without `OCE_TLS_ISSUER`) |
@@ -136,7 +148,7 @@ from another computer needs `KUBE_CONTEXT` only, and secrets that change. `NAME=
 | `OCE_DOMAIN` | **required** | the Console is `console.<it>`; agents get `*.agents.<it>` |
 | `OCE_ADMIN_EMAIL` | **required** | the Console's first administrator. Fixed after the first start |
 | `OPENAI_API_KEY` | | for the bootstrap file; or set it later through the API |
-| `OCE_CHANNEL` | `latest` | channel of OCE's images; the exact digests are then pinned in the cluster. `sha-<commit>` takes one version. This oce-svc is tested with `sha-e4d5307a3d03d59ebeac680ba98fb74241112a3c` (2026-12-20); with older ones `ask` can fail |
+| `OCE_CHANNEL` | the version that this repository was tested with | `sha-<commit>` takes another version of OCE's images, `latest` the newest. `latest` changes every day and can need a newer oce-svc. The exact digests are pinned in the cluster |
 | `OCE_SVC_IMAGE`, `SANDBOX_IMAGE` | local names | your two images, with a tag or a digest |
 | `OCE_SVC_PULL_SECRET`, `SANDBOX_PULL_SECRET` | | Secret in `oce-svc` for a private registry. Make it first; `up` prints the command |
 | `OCE_SVC_MEMORY` | `2Gi` | memory limit of one oce-svc instance |
@@ -285,21 +297,64 @@ the ClusterRole, ClusterRoleBinding and admission policies `oce-tenants` and `oc
 `OCE_TLS_ISSUER`** delete the Certificate and the Secret `oce-public-ca` in namespace `cert-manager` too, and take that CA out of
 the browsers: whoever has its key can sign for any host there.
 
-### Without Kubernetes
+### One computer
 
-For development:
+For a first try, on macOS or Linux. You need Docker with about 8 GB of free memory, `git`, `make`, `curl` and
+[`uv`](https://docs.astral.sh/uv/). Everything is installed as on a real cluster, in a small one that lives in Docker (k3d):
+all three modes, sandboxes, Console.
 
 ```bash
-make infra-up setup agentic-on oce-migrate sandbox-image
+echo 'OPENAI_API_KEY=sk-your-key' > oce-one.env
+```
+
+```bash
+make oce-one CMD=up
+```
+
+```bash
+make oce-try
+```
+
+`up` takes some minutes the first time and prints the address of the API, `http://127.0.0.1:8102/v1`, and where the admin key is:
+`.data/oce-one/admin-key`. Run it again after `git pull` or a changed `oce-one.env`, which takes every name of [Inputs](#inputs)
+that is about oce-svc.
+
+| Command | Does |
+|---|---|
+| `make oce-one CMD=stop`, `CMD=start` | pause it and go on; the data stays |
+| `make oce-one CMD=upgrade` | `up`, and a newer OCE when this repository names one |
+| `make oce-one CMD=check` | the check at the end of `up` |
+| `make oce-one CMD=ca` | write `oce-ca.crt`: trust it to open the Console. When your browser does not find it, add `127.0.0.1 console.oce.localhost` to `/etc/hosts` |
+| `make oce-one CMD=key` | renew the [service key](#service-key) |
+| `make oce-one CMD=delete CONFIRM=1` | delete the cluster **with all its data** |
+
+- Other ports: `OCE_ONE_API_PORT=8202 OCE_ONE_HTTPS_PORT=8543 make oce-one CMD=up`, only when it is made. So is `OCE_ADMIN_EMAIL`,
+  who signs in to the Console first: `admin@example.com` when you name nobody.
+- Only this computer can call the API. To open it to your network, put a proxy with TLS in front of it.
+- A container calls it at `http://host.docker.internal:8102/v1` (Docker Desktop).
+
+#### Try it
+
+`make oce-try URL=http://127.0.0.1:8102/v1 ADMIN=<key>` tries any installation as another service would: a namespace, an agent, a
+key, three tasks with an order, a question and a schedule. Then it deletes what it made. With `TRY_SLACK` and `TRY_SLACK_TO`,
+or `TRY_GOOGLE_CHAT`, the agent's message arrives there. It makes a few short calls to OpenAI.
+
+#### Without Kubernetes
+
+For work on oce-svc itself. Tasks run in Docker; there is **no `ask` and no schedule**, because these need OCE. It starts
+Postgres and Redis in Docker, installs Python into this folder and builds the sandbox:
+
+```bash
+make oce-setup
 ```
 
 ```bash
 make oce
 ```
 
-`.env` starts with `NON_AGENTIC=TRUE`, which switches `/v1` off; `agentic-on` changes it (on Linux edit the line by hand).
-`make env` puts `OCE_ADMIN_KEY` into `.env`. Tasks run in Docker. For `ask`, `make oce-up oce-key` starts OCE in a local
-cluster ([oce.md](oce.md)).
+`make env` made `.env` with `OCE_ADMIN_KEY`. On Linux run `make oce OCE_HOST=172.17.0.1` and call that address: sandboxes reach
+the host over Docker's bridge. This way is not tested on a Linux computer yet; [one computer](#one-computer) needs none of it. With the whole of DoubleA, OCE can run beside it: `make oce-tools oce-src oce-up oce-key`
+([oce.md](oce.md)).
 
 ## Settings
 
@@ -315,18 +370,19 @@ those marked ⚙ in `oce-k8s.env` and run `up` again.
 | `OCE_CONSOLE_URL` | `OCC_URL` | where people open the Console |
 | `OCE_BOOTSTRAP_FILE` | | the [bootstrap file](#bootstrap) |
 | `OPENAI_API_KEY` | | **secret**; for namespaces without an own key |
-| `OPENAI_BASE_URL`, `OPENAI_MODELS` ⚙ | OpenAI | its address and models, as `id:effort\|effort,…` |
+| `OPENAI_BASE_URL`, `OPENAI_MODELS` ⚙ | OpenAI | its address and models, as `id:effort\|effort,…`. A namespace's own key without a `base_url` is for this address too |
 | `AUTHZ_URL`, `AUTHZ_TOKEN`, `AUTHZ_ON_ERROR` | `deny` on error | the installation's [authz-svc](#authz-svc); ⚙ without the token |
 | `OCE_MAX_TASKS_PER_GROUP` ⚙ | `20` | tasks in one task group |
 | `OCE_MAX_PARALLEL_TASKS` ⚙ | `4` | tasks of one namespace that run at once |
 | `OCE_MAX_ACTIVE_GROUPS` ⚙ | `20` | unfinished task groups of one namespace |
 | `OCE_MAX_QUEUED_RUNS` ⚙ | `200` | runs of one namespace that wait for their start |
 | `OCE_MAX_STREAMS` ⚙ | `200` | open event streams of one instance |
-| `OCE_TASK_TICK_S` | `2` | how often the scheduler looks |
+| `OCE_TASK_TICK_S` | `2` | how often oce-svc looks at tasks, schedules and messages |
+| `SLACK_API_URL` ⚙ | `https://slack.com/api` | Slack's API; another one for GovSlack |
 | `OCE_TASK_KEEP_DAYS` ⚙ | `7` | how long checkouts of finished groups stay. They go earlier when the volume gets full |
 | `OCE_WORKERS` ⚙ | `4` | runs at once per instance. At least one more than `max_running_runs` by default is started, so 9 |
 | `OCE_EGRESS_ALLOW_HOSTS` ⚙ | | hosts you may name although they are private or plain http, e.g. `*.shop.svc.cluster.local` |
-| `OCE_MAX_RUNNING_AGENTS` ⚙ | `2` | OCE agents that run at once; each needs about 2.5 GiB |
+| `OCE_MAX_RUNNING_AGENTS` ⚙ | `2` | OCE agents that run at once, of all namespaces; each needs about 2.5 GiB. Enough for the agents that are busy or held (paused, waiting for a person) at the same time |
 | `OCE_AGENT_IDLE_S`, `OCE_DEPLOY_WAIT_S`, `OCE_DEPLOY_TIMEOUT_S` ⚙ | `1800`, `300`, `900` | stop an unused agent; how long a question waits for its agent; when a start counts as failed |
 | `SANDBOX_DRIVER` | `docker` | `kubernetes`: one Pod per task run |
 | `SANDBOX_IMAGE`, `SANDBOX_IMAGES` ⚙ | | the sandbox image; others that a namespace may choose |
@@ -358,7 +414,11 @@ namespaces:
     skills:
       - { key: invoice-rules, name: Invoice rules, body: Always show the tax. }
     agents:
-      - { key: coder, name: Coder, instructions: You change code as the task says., skills: [invoice-rules] }
+      - { key: coder, name: Coder, instructions: You change code as the task says., skills: [invoice-rules], tools: [notify] }
+    channels:
+      - { key: team, kind: slack, secret: "${SLACK_BOT_TOKEN}", to: C0123456789, events: [task.review_needed] }
+    schedules:
+      - { key: morning, agent: coder, message: "What needs attention today?", cron: "0 9 * * mon-fri", channels: [team] }
 ```
 
 - Put `SHOP_API_KEY`, `GITHUB_TOKEN`, … into the environment of `make oce-k8s CMD=up`; it stores them in the Secret.
@@ -392,8 +452,8 @@ One key per calling service. The key is shown once; only its hash is stored.
 | Scope | May |
 |---|---|
 | `read` | read everything in its namespaces except the audit log. Every key has it |
-| `run` | ask agents, assign tasks, decide approvals |
-| `configure` | change agents, skills, plugins, sandboxes, services, repositories, the OpenAI key; read the audit log |
+| `run` | ask agents, assign tasks, decide approvals; pause a schedule or run it now |
+| `configure` | change agents, skills, plugins, sandboxes, services, repositories, channels, the OpenAI key; read the audit log. Schedules need `run` too |
 | `admin` | everything, also clients, limits and authz-svc |
 
 `namespaces: ["team-a"]` limits a key to these; any other one answers 404. `null` means all, and only such a key (or
@@ -422,7 +482,9 @@ Always the same shape:
 | 422 | `invalid_request` | `message` says what is wrong |
 | 422 | `openai_key_refused` | OpenAI did not take the key |
 | 422 | `too_many_tasks` | more than `max_tasks_per_group` |
+| 422 | `too_many_schedules` | a namespace holds 200 |
 | 429 | `too_many_groups`, `too_many_runs`, `too_many_streams` | a [limit](#limits): try again later |
+| 502 | `channel_failed` | Slack, Google Chat or your webhook did not take the test message: the reason is in `message` |
 | 502 | `oce_error` | OCE answered with an error; `details.oce_code` |
 | 502 | `openai_unavailable` | the OpenAI address did not answer; `"verify": false` saves without asking |
 | 503 | `oce_unavailable`, `secrets_unavailable`, `unavailable`, `control_api_off` | not connected or not configured: see `GET /v1/status` |
@@ -444,6 +506,21 @@ services, repositories, OpenAI key, limits, authz-svc, runs and audit log, and i
 - **Scale:** raise one namespace's limits with `PATCH`; run more oce-svc instances with `OCE_SVC_REPLICAS`.
 - **Delete:** 409 while something runs; `?force=true` stops it first.
 
+### Your structure
+
+oce-svc knows namespaces, task groups and tasks. Everything above them is yours, and goes into labels and `metadata`:
+
+| Yours | Here | Find it again |
+|---|---|---|
+| workspace, team, project | one **namespace** per project, `labels: {"workspace":"acme","team":"a","project":"shop"}` | `GET /v1/namespaces?label=team=a` |
+| issue | one **task group** with `metadata: {"issue":"ENG-12"}`; its text goes into `context` | `GET …/task-groups?metadata=issue=ENG-12` |
+| task of the issue | one **task** of that group; each is a Codex run in a sandbox of its own | `GET …/task-groups/{id}/tasks/{key}` |
+| question about the issue | an **ask** with the same `metadata` | `GET …/runs?metadata=issue=ENG-12` |
+
+TaskA and TaskB of one issue run at the same time unless one names the other in `depends_on`. Groups never wait for each other,
+and no namespace sees another one's. Choose a namespace per **team** instead when its projects share agents and keys: then put
+the project into `metadata` too. A `metadata` filter compares whole values; several must all fit.
+
 ### Limits
 
 | Limit | Default | Above it |
@@ -452,6 +529,8 @@ services, repositories, OpenAI key, limits, authz-svc, runs and audit log, and i
 | `max_parallel_tasks` | 4 | tasks wait (`ready`) |
 | `max_active_groups` | 20 | 429 `too_many_groups` |
 | `max_running_runs` | `max_parallel_tasks` + 4 | runs wait (`queued`) |
+
+`PATCH` with `limits` replaces all of them: one that you leave out goes back to the default.
 
 Change them for everybody with [Settings](#settings), for one namespace (admin) with:
 
@@ -467,7 +546,8 @@ One namespace never takes every worker: it holds one less than there are. So set
 
 `PUT …/openai` sets the key, the models the namespace may use and, if you like, another `base_url` (Azure, a gateway).
 The key is checked against the endpoint first. Without an own key the installation's is used, with its models and efforts
-only. A stored key is never sent to a new `base_url`: send the key again with it.
+only. An own key without a `base_url` is for the installation's `OPENAI_BASE_URL`; for OpenAI itself behind such a gateway send
+`"base_url": "https://api.openai.com/v1"`. A stored key is never sent to a new `base_url`: send the key again with it.
 
 ## Agents
 
@@ -476,7 +556,7 @@ Calls: [agents](#calls-agents).
 An agent is a name, a prompt, a model and what it may use. The same agent answers questions and does tasks.
 
 - Prompt: `instructions` (text), or `profile` (`role`, `goals`, `do`, `dont`, `output_format`, `examples`).
-- `tools`: `web_search`, `billing.*`, `billing.get_invoice`. Nothing is allowed that is not listed.
+- `tools`: `web_search`, `notify` ([message people](#proactive)), `billing.*`, `billing.get_invoice`. Nothing is allowed that is not listed.
 - `oce.synced: true` means OCE has the agent as it is saved now. `oce.reason` says why not.
 - The first question starts the agent in OCE, which takes a minute or two. A failed start is tried again after a minute.
 
@@ -494,22 +574,37 @@ Codex plugins, for tasks. A git repository with Codex's marketplace file `.agent
 plugin in the same repository. Name a commit or tag in `ref` to pin it. `token` is for a private repository and never
 enters the sandbox. Put the key into the agent's `plugins`; a plugin that cannot be installed fails the task.
 
+An agent may have several plugins of one marketplace: write the same address and `ref` for all of them. Two different sources whose
+`marketplace.json` has the same name do not go together in one agent: its tasks fail and name both plugins.
+
 ### Sandboxes
 
 Calls: [sandboxes](#calls-sandboxes).
 
 Where a task works: a Pod of its own that is deleted afterwards. A task names one with `sandbox`; without a name it gets
-the installation's `code-auto`.
+the installation's `code-auto`: `workspace-write`, `network` `off`, `approval` `never`, one hour. So Codex works in its checkout as it
+likes, and cannot reach the internet. For a task that installs packages make another one and name it in the task:
+
+```bash
+curl -s -X PUT $URL/namespaces/demo/sandboxes/online -H "x-api-key: $ADMIN" -H "content-type: application/json" \
+  -d '{"network":"on","approval":"never","timeout_s":3600}'
+```
 
 | Field | Effect |
 |---|---|
 | `network` `off` | no internet, no cluster. Only the agent's tools and the model, through oce-svc |
 | `network` `on` | the internet too, for packages. Never private addresses of the cluster |
 | `mode` | `read-only` or `workspace-write` |
-| `approval` | `on-request`: your authz-svc or a person decides about commands that Codex asks for; `never`; `every-write` |
+| `approval` | `never`: nobody is asked. `every-write`: before each file change and each command that does more than read. `on-request`: when Codex asks; in Kubernetes the same as `every-write`, because Codex asks for nothing by itself there |
 | `cpus`, `memory`, `timeout_s`, `max_tool_calls` | hard limits. At least 0.1 and `256m`, at most what the [settings](#settings) allow |
 
 `PUT` replaces everything: a field that you leave out gets its default. Tasks that have not started yet use the new values.
+
+With `on-request` or `every-write` and no authz-svc that answers for `codex.command` and `codex.file_change`, a person must decide each
+one. For tasks that nobody watches take `never`.
+
+Codex does what the repository's own `.codex` folder says without asking. So a task whose sandbox asks fails at the start when the
+repository has `.codex/rules`, `config.toml`, `hooks` or `hooks.json`. Remove them, or take `never`.
 
 A git token or a service's secret is never in the sandbox. In Kubernetes the OpenAI key is not either: the sandbox calls the
 model through oce-svc. With `SANDBOX_DRIVER=docker` (development) Codex holds the key in memory: allow only images you
@@ -585,7 +680,7 @@ Your service decides what agents may do. oce-svc asks before anything happens, w
 |---|---|---|---|
 | `run.start` | `client` | `agent` | before an `ask`, and for each task of `kind: "ask"` before it is created, added, retried or reworked |
 | `task_group.create` | `client` | `namespace` | before tasks are created, added, retried or reworked: `context.operation` is `create`, `add`, `retry` or `rework` |
-| `tool.call` | `agent` | `tool`, e.g. `billing.create_invoice` | before each tool |
+| `tool.call` | `agent` | `tool`, e.g. `billing.create_invoice`, `notify` | before each tool |
 | `codex.command`, `codex.file_change` | `agent` | `command`, `file_change` | when the sandbox's `approval` makes Codex ask |
 
 For the first two the caller is the **subject**; for the others the agent is, and the caller is `context.client`. The context
@@ -596,6 +691,10 @@ of `run.start` holds the question, so your authz-svc reads what people ask:
   "action": { "name": "run.start" }, "resource": { "type": "agent", "id": "assistant" },
   "context": { "user": "kim@example.com", "message": "Is invoice 42 paid?", "metadata": {}, "run_id": "…" } }
 ```
+
+A schedule asks the same with `context.schedule`, in the name of the client that saved it. A message to a live run or task is asked
+about too, with `context.operation` `message` and the text in `context.message`: as `run.start` for a question, as
+`task_group.create` for a task of Codex.
 
 For a task of `kind: "ask"` it has no `run_id`. It holds all that the caller makes the agent read: `message` (the instructions),
 `title`, `context` (of the group) and `feedback`; and `task`, `task_group` and `operation` as below.
@@ -678,6 +777,12 @@ prerequisites, no order, no parallel limit. So **oce-svc has its own**, for any 
 hold git's conflict markers and the task is told to solve them first. It fails when markers are left, so nothing is built on
 them. A task in a `read-only` sandbox cannot solve them: `result.git.conflicts` names the files.
 
+**Reviewers may push too.** Commits that people add to a task's branch are kept: oce-svc never forces a push, and a rework, a retry
+and the tasks that build on it start from them. When both changed the same lines, the next attempt solves it first. A push in the
+last moment can fail an attempt; the next one takes it in. After a change of the repository's address, create a new group for what
+must run again. Submodules are never fetched: the agent sees empty folders. Two prerequisites that set the same submodule to
+different commits cannot be joined: make them agree first.
+
 **Task states:** `pending` (waits for others) → `ready` (waits for a place) → `running` → `in_review` (waits for you) →
 `succeeded`, `failed`, `canceled` or `skipped`. `waiting_for` names what is missing.
 **Group states:** `running`, `paused`, `canceling`, then `succeeded`, `failed` or `canceled`. One task that failed, was canceled
@@ -702,14 +807,147 @@ repository a token, or create a new group.
 **A task that asks a person** stays `running` with `run_status: "waiting"`, and the group sends `task.approval_needed`. Decide
 it with the run's [approvals](#approvals): `POST …/runs/{run_id}/approvals/{approval_id}`.
 
-**A task that stays `ready` with an `error`** could not start; it is tried again every 30 seconds.
+**A task that stays `ready` with an `error`** could not start. That is no failure: `failures` stays, the group sends
+`task.retrying`, and `not_before` says when it is tried again.
 
-**The result** of a task: `output` (its last answer), `result.git` (branch, commit, `changed`, and `stat`: the changed files),
+- Its agent had no free slot, was still starting, or OCE was away: after 30 seconds, later every 5 minutes at most. After an hour
+  of waiting in all (`result.waited_s`) it ends `failed`: `gave up after 60 minutes: …`.
+- No OpenAI key, or the authz-svc does not answer: every 30 seconds, for as long as it takes.
+
+`attempt` counts each start, also these, so it can be above `max_attempts`; `failures` is what `max_attempts` limits. When a proxy
+in front of OCE answers 502 or 504, or a connection breaks in the middle of an answer, that is a failure: give `ask` tasks
+`max_attempts: 2`.
+
+**The result** of a task: `output` (its last answer), `result.git` (branch, commit, `changed`, and `stat`: the files that differ on the task's branch),
 `result.pull_request`, or `result.patch` when nothing was pushed: the output of `git format-patch` with the commits of this task
 only. For the whole work give the repository a token: then the branch of the last task holds everything before it. Without one,
 apply the patches of all tasks in order with `git am --3way`; that works when no task had `conflicts` to solve (event
 `workspace.ready`). A patch above 1 MB, with a file above 32 MB or with a secret
 in it is left out, and `result.git.patch_error` says why: give the repository a token, then the branch is pushed instead.
+
+## Proactive
+
+Calls: [channels and messages](#calls-channels-and-messages), [schedules](#calls-schedules).
+
+Mode 3. Agents reach people before these ask. OCE cannot do it for a service, so oce-svc does. Three things send messages, all to
+[channels](#channels):
+
+| Who starts it | How |
+|---|---|
+| **The clock** | a [schedule](#schedules) asks an agent, and its answer goes to the channels |
+| **The agent** | it has the tool `notify` and uses it while it works, in all modes: at most 10 messages per run |
+| **What happens** | a channel lists `events`, e.g. a task waits for your review |
+
+```
+clock ──▶ schedule ──▶ agent looks (tools, your services) ──▶ something to tell? ──▶ Slack, Google Chat, your service
+                                                                                            │
+person ──▶ your app ──▶ POST …/agents/{agent}/ask with the same conversation ◀──────────────┘
+```
+
+Give the agent [services](#services) as tools, so it has something to look at: your issues, invoices, monitoring.
+
+### Channels
+
+Where messages go. One per Slack channel, Google Chat space or service.
+
+| `kind` | `secret` | Also | How to get it |
+|---|---|---|---|
+| `slack` | bot token `xoxb-…` | `to`: channel id `C…`, or a person's `U…` for a direct message | [api.slack.com/apps](https://api.slack.com/apps) → Create → OAuth & Permissions → scope `chat:write` → Install. Then `/invite` the app into the channel |
+| `slack` | `https://hooks.slack.com/services/…` | | the same app → Incoming Webhooks → Add. It writes to one channel |
+| `google_chat` | `https://chat.googleapis.com/v1/spaces/…` | | in the space: Apps & integrations → Webhooks → Add. Needs Google Workspace |
+| `webhook` | your own, 32 or more random characters | `url`: your service | see [your own service](#your-own-service) |
+
+```bash
+curl -s -X PUT $URL/namespaces/team-a/channels/team -H "x-api-key: $ADMIN" -H "content-type: application/json" -d '{
+  "kind":"slack","secret":"xoxb-your-bot-token","to":"C0123456789",
+  "events":["task.review_needed","approval.needed"],"link":"https://app.example.com/issues/{metadata.issue}"}'
+curl -s -X POST $URL/namespaces/team-a/channels/team/test -H "x-api-key: $ADMIN"
+```
+
+- `link` is put under each message. It may use `{namespace}` and what the message's `data` holds, e.g. `{run_id}`, `{task_group}`,
+  `{task}`, `{metadata.issue}`. When a value is missing, the message has no link.
+- **Messages go one way.** Who writes back in Slack or Google Chat is not heard: let `link` lead to your app, and
+  [answer the agent](#answer-the-agent) there.
+- Agents cannot mention everybody: `@channel` and `<users/all>` are written as plain text.
+- The secret is stored encrypted, is never shown, and never goes to another host than the one it came with.
+
+| `events` | When | `data` has also |
+|---|---|---|
+| `approval.needed` | a run waits for a person's yes | `run_id`, `approval_id`, `kind`, `summary`, `agent` |
+| `task.review_needed` | a task with `review: "person"` is done | `task_group`, `name`, `task`, `run_id`, `output` |
+| `task.finished` | a task has ended | `task_group`, `name`, `task`, `run_id`, `status`, `error` |
+| `group.finished` | the issue is done, or failed | `task_group`, `name`, `status`, `counts` |
+| `run.finished` | a question was answered; not for tasks and schedules | `run_id`, `agent`, `status`, `output`, `error` |
+
+All have `user` and `metadata`. Two more types come without being listed: `message`, an agent's own words, and `schedule.failed`.
+
+### Schedules
+
+Exactly one time: `cron` with `timezone` (five fields; `0 9 * * mon-fri`), `every_s` (60 or more), or `at` (once).
+
+```bash
+curl -s -X PUT $URL/namespaces/team-a/schedules/late-invoices -H "x-api-key: $ADMIN" -H "content-type: application/json" -d '{
+  "agent":"assistant","message":"Look for invoices that are more than 14 days late. List them with their customer.",
+  "cron":"0 9 * * mon-fri","timezone":"Europe/Berlin","channels":["team"],"send":"when_needed"}'
+curl -s -X POST $URL/namespaces/team-a/schedules/late-invoices/control -H "x-api-key: $KEY" \
+  -H "content-type: application/json" -d '{"action":"run_now"}'
+```
+
+- **`send: "when_needed"`**: the agent is told to be silent when there is nothing people must know. Then nothing is sent.
+- **`remember: true`**: one conversation for all times, so it can tell what is new. Else each time stands alone.
+- **`user`, `metadata`** go to your authz-svc, your services and into the message, as with `ask`.
+- No time runs twice, and none at the same time as the one before: that one is left out. Times missed while oce-svc was down
+  become one run.
+- When its agent has no free slot or OCE is away, it is asked again every minute, for an hour. That is no failure. The same
+  when the authz-svc does not answer, for as long as it takes.
+- When a run fails, the channels get `schedule.failed`, once until it works again. `last` and `failures` show it at any time.
+- It asks in the name of the client that saved it last, also after that client was revoked: delete the schedule to stop it.
+- `GET …/runs?schedule=late-invoices` lists its runs. `pause` and `resume` change nothing else. A schedule for
+  one time that is over cannot be resumed (422): send a new `at`.
+
+### Answer the agent
+
+A message names its `conversation`, `agent` and `user`. An `ask` with the same three goes on where the agent stopped, so it knows
+what it told you:
+
+```bash
+curl -s $URL/namespaces/team-a/agents/assistant/ask -H "x-api-key: $ADMIN" -H "content-type: application/json" \
+  -d '{"message":"Send a reminder to the first two.","conversation":"schedule:late-invoices:20270104T080000","wait_s":60}'
+```
+
+Use the key of the client that saved the schedule, or asked first: a conversation belongs to its client. When `user` is `null`, leave it
+out. A task's message has no `conversation`: use its [review](#tasks) or [message](#calls-mode-2-assign-tasks).
+
+### Your own service
+
+A `webhook` channel gets a `POST` with the [message](#message) as JSON and these headers:
+
+| Header | Value |
+|---|---|
+| `X-OCE-Delivery` | id of the message: the same when it is sent again, so take each id once |
+| `X-OCE-Event` | its `type` |
+| `X-OCE-Timestamp` | seconds since 1970; refuse what is older than 5 minutes |
+| `X-OCE-Signature` | `v1=` and the HMAC-SHA256 of `<timestamp>.<body>` with your secret, in hex |
+
+```python
+import hashlib, hmac, time
+
+def genuine(secret: str, headers, body: bytes) -> bool:
+    at = headers["X-OCE-Timestamp"]
+    want = "v1=" + hmac.new(secret.encode(), at.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, headers["X-OCE-Signature"]) and abs(time.time() - int(at)) < 300
+```
+
+Answer 2xx within 10 seconds and work afterwards. A private address needs `OCE_EGRESS_ALLOW_HOSTS`.
+
+### When a message does not arrive
+
+`GET …/deliveries?status=failed` lists them with the reason. No answer, 429 and 5xx are tried again for a day, with
+longer and longer pauses, one hour at most, and the channel's other messages wait with it. Anything else fails at once.
+After you mended the channel: `POST …/deliveries/{id}/retry`. A message can arrive twice when the connection breaks after it was taken. The list is kept for 30 days.
+
+Slack and Google Chat take about one message a second per channel, so many at once arrive one after the other. Long texts are
+cut there; a webhook gets up to 20,000 characters.
 
 ## Runs
 
@@ -717,24 +955,29 @@ Calls: [runs](#calls-runs).
 
 Every question and every attempt of a task is a run: `queued` → `running` ⇄ `waiting` (a person must decide) or `paused` →
 `succeeded`, `failed` or `canceled`. Stop, pause, resume it, or say something to it while it works. A pause closes the open
-approvals; after `resume` the agent asks again when it still needs one. Control calls answer at once: read the run again to see the
+approvals; after `resume` your authz-svc is asked again, and there is a new approval, with a new id, when it still wants
+one. Control calls answer at once: read the run again to see the
 change.
 
 ### Wait for the end
 
-There are no webhooks. Two ways, for runs and for task groups:
+Three ways, for runs and for task groups:
 
 - **`?wait_s=60`** on `GET …/runs/{id}` or `GET …/task-groups/{id}` answers when it has ended, at the latest after `wait_s`
   (600 at most). Call it again in a loop. It answers at once while something waits for a person, a review or an approval: handle that
   first, or pause between two calls.
 - **[Events](#events)**: one open connection for each run or group, with everything that happens.
+- **[A webhook](#proactive)**: a channel of kind `webhook` with `events`. oce-svc calls you when a task, a group or a question has
+  ended, or a person must decide.
 
 ### Approvals
 
 `waiting` means the run needs a decision. `GET …/runs/{id}` lists it in `approvals`; answer with
 `POST …/runs/{id}/approvals/{approval_id}`: `accept`, `accept_for_run` (the same command, or the same tool with the same
 arguments, again without asking), `decline`, or `cancel` (ends the run). `summary` says in one line what it is about. After 15
-minutes it counts as declined.
+minutes it counts as declined. A 409 means you were too late: the run was paused, stopped or timed out first.
+
+A failed run with `result.refused: true` never reached its agent: ask again soon.
 
 ### Events
 
@@ -759,7 +1002,7 @@ backend.
 | `task.approval_needed` | a person must decide: `task`, `run_id`, `approval_id`, `kind`, `summary` |
 | `task.review_needed` | it waits for your review: `task`, `run_id`, `output` (4,000 characters) |
 | `task.reviewed` | `task`, `decision`, `user` |
-| `task.retrying` | it failed and runs again by itself: `task`, `error`, `failures`, `in_s` |
+| `task.retrying` | it failed, or its agent could not be reached (then `failures` is the same as before), and runs again by itself: `task`, `error`, `failures`, `in_s` |
 | `task.retry` | you let it run again: `task`, `user` |
 | `task.canceling` | `task` |
 | `task.finished` | `task`, `status`, `error`, `run_id` |
@@ -815,12 +1058,11 @@ curl -s $URL/occ/installation -H "x-api-key: $ADMIN"
 ```
 
 Method, query, payload and answer are OCE's own: `{"data": …, "meta": …}`. What people do with their own session
-(accounts, sign-in, audit, automations) refuses service keys: use the Console.
+(accounts, sign-in, audit, automations) refuses service keys: use the Console. For work at set times use [Schedules](#schedules):
+OCE's automations send their results nowhere.
 
-The published `latest` images (commit `e4d5307a3d03`, 2026-12-10) have fewer calls than OCE's current documentation. Not
-there yet: everything under `/plugin-releases`, `/installation/sandbox-network-policy-ceiling`,
-`/agents/configuration-schema`, `/access-display-names` and `PUT /installation/audit-retention-policy`. Codex plugins
-work without them, through [Plugins](#plugins).
+The tested version (commit `433db8334ceb`, 2026-12-22) has fewer calls than OCE's current documentation: `/agents/configuration-schema`
+and `/access-display-names` answer 404, and `/installation/audit-retention-policy` wants a person's session. `/plugin-releases` is there.
 
 ## Answers
 
@@ -880,7 +1122,7 @@ In a list: the first 2,000 characters of `output`, no `patch` and no `approvals`
   "result": { "git": { "changed": true, "pushed": false, "branch": "agent/coder/792063cb-join", "base": "main", "commit": "ec956e0311c2f0d1a7b3e8f94c5d6a7b8c9d0e1f", "stat": " c.txt | 1 +" },
               "patch": "From ec956e0311c2f0d1a7b3e8f94c5d6a7b8c9d0e1f Mon Sep 17 00:00:00 2001\n…" },
   "error": null, "client": "shop", "user": null, "conversation": "task:01a29260-3a9c-7d10-9f7e-5f1c2f1f0c11", "task_group": "01a29260-3a9b-779b-88b6-6516792063cb",
-  "task": "join", "metadata": {}, "approvals": [],
+  "task": "join", "schedule": null, "metadata": {}, "approvals": [],
   "created_at": "2026-12-20T07:35:28Z", "started_at": "2026-12-20T07:35:28Z", "finished_at": "2026-12-20T07:35:37Z"
 }
 ```
@@ -918,6 +1160,57 @@ In a group: the first 2,000 characters of `output`, no `patch`. Alone: everythin
 
 A skill, sandbox, plugin, service or repository: the fields you sent, plus `key`, `updated_at`, `scope` (skills,
 sandboxes) or `secret_set` and `secret_hint` (the others).
+
+### Channel
+
+Never with its secret.
+
+<!-- answer: channel -->
+```json
+{ "key": "team", "kind": "slack", "description": "", "to": "C0123456789", "url": null, "events": ["task.review_needed"],
+  "link": "https://app.example.com/issues/{metadata.issue}", "secret_set": true, "secret_hint": "…9f2c",
+  "created_at": "2026-12-22T09:00:00Z", "updated_at": "2026-12-22T09:00:00Z" }
+```
+
+### Schedule
+
+`next_at` is null when it is paused or was for one time only. `running` is the id of a run that goes on. `conversation` is null
+when each run has its own.
+
+<!-- answer: schedule -->
+```json
+{
+  "key": "late-invoices", "agent": "assistant", "message": "Look for invoices that are more than 14 days late.", "cron": "0 9 * * mon-fri",
+  "timezone": "Europe/Berlin", "every_s": null, "at": null, "channels": ["team"], "send": "when_needed", "remember": false, "enabled": true,
+  "user": null, "metadata": {}, "client": "admin", "conversation": null, "next_at": "2027-01-05T08:00:00Z", "running": null,
+  "last": { "run_id": "0d6c5a52-1f0b-5e0a-8a3e-0d6f7a1c2b3d", "at": "2027-01-04T08:00:01Z", "status": "succeeded", "error": null },
+  "failures": 0, "created_at": "2026-12-22T09:00:00Z", "updated_at": "2027-01-04T08:00:09Z"
+}
+```
+
+### Message
+
+What a `webhook` channel gets. `data` depends on `type`; this is a schedule's answer:
+
+<!-- answer: message -->
+```json
+{
+  "id": "01a2a0f4-6f0e-7c55-a2b1-7f1d2c3b4a59", "type": "message", "at": "2027-01-04T08:00:09Z", "namespace": "team-a", "link": null,
+  "data": { "agent": "assistant", "name": "late-invoices", "text": "Two invoices are late: 42 and 57.", "run_id": "0d6c5a52-1f0b-5e0a-8a3e-0d6f7a1c2b3d",
+            "user": null, "conversation": "schedule:late-invoices:20270104T080000", "schedule": "late-invoices", "task_group": null, "task": null,
+            "metadata": {} }
+}
+```
+
+### Delivery
+
+One message to one channel. `status` is `pending`, `sent` or `failed`; `data` is that of the message.
+
+<!-- answer: delivery -->
+```json
+{ "id": "01a2a0f4-6f0e-7c55-a2b1-7f1d2c3b4a59", "channel": "team", "type": "message", "status": "failed", "attempts": 1,
+  "error": "Slack: not_in_channel", "data": {}, "created_at": "2027-01-04T08:00:09Z", "sent_at": null, "next_attempt_at": null }
+```
 
 ### Approval
 
@@ -1110,7 +1403,7 @@ Headers: `x-api-key` (required), `content-type: application/json`.
 | `limits.max_running_runs` | whole number | no | 1–400 |
 | `openai` | object | no |  |
 | `openai.api_key` | string | no | not sent: the stored key is kept |
-| `openai.base_url` | string | no | needs an own api_key; default https://api.openai.com/v1; at most 500 characters |
+| `openai.base_url` | string | no | needs an own api_key; default: the installation's OPENAI_BASE_URL, else https://api.openai.com/v1; at most 500 characters |
 | `openai.models` | list of objects | no | at most 50 |
 | `openai.models[].id` | string | **yes** | pattern `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,118}$` |
 | `openai.models[].efforts` | list of `none` `minimal` `low` `medium` `high` `xhigh` `max` | no |  |
@@ -1148,7 +1441,7 @@ Headers: `x-api-key` (required), `content-type: application/json`.
 |---|---|---|---|
 | `name` | string | no | at most 200 characters |
 | `labels` | object | no | e.g. team, project; at most 30 |
-| `limits` | object | no |  |
+| `limits` | object | no | admin only. Send all limits: one that is not sent goes back to the installation's |
 | `limits.max_tasks_per_group` | whole number | no | 1–1000 |
 | `limits.max_parallel_tasks` | whole number | no | 1–200 |
 | `limits.max_active_groups` | whole number | no | 1–1000 |
@@ -1179,7 +1472,7 @@ Headers: `x-api-key` (required), `content-type: application/json`.
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `api_key` | string | no | not sent: the stored key is kept |
-| `base_url` | string | no | needs an own api_key; default https://api.openai.com/v1; at most 500 characters |
+| `base_url` | string | no | needs an own api_key; default: the installation's OPENAI_BASE_URL, else https://api.openai.com/v1; at most 500 characters |
 | `models` | list of objects | no | at most 50 |
 | `models[].id` | string | **yes** | pattern `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,118}$` |
 | `models[].efforts` | list of `none` `minimal` `low` `medium` `high` `xhigh` `max` | no |  |
@@ -1611,7 +1904,7 @@ List runs, newest first. Scope: `read`.
 
 Headers: `x-api-key` (required).
 
-Query: `status` (string), `agent` (string), `task_group` (string), `limit` (whole number; 1–200; default `50`), `offset` (whole number; at least 0; default `0`).
+Query: `status` (string), `agent` (string), `task_group` (string), `schedule` (string), `metadata` (list of string; key=value of the metadata, e.g. issue=ENG-12; more than one: all must match), `limit` (whole number; 1–200; default `50`), `offset` (whole number; at least 0; default `0`).
 
 Answer: `200`: a list of [runs](#run).
 
@@ -1760,7 +2053,7 @@ List task groups, newest first. Scope: `read`.
 
 Headers: `x-api-key` (required).
 
-Query: `status` (string), `limit` (whole number; 1–200; default `50`), `offset` (whole number; at least 0; default `0`).
+Query: `status` (string), `metadata` (list of string; key=value of the metadata, e.g. issue=ENG-12; more than one: all must match), `limit` (whole number; 1–200; default `50`), `offset` (whole number; at least 0; default `0`).
 
 Answer: `200`: a list of [task groups](#task-group).
 
@@ -1916,6 +2209,172 @@ Headers: `x-api-key` (required), `content-type: application/json`.
 ```
 
 Answer: `200`: the [task](#task).
+
+### Calls: Channels and messages
+
+#### `GET /v1/namespaces/{namespace}/channels`
+
+List channels. Scope: `read`.
+
+Headers: `x-api-key` (required).
+
+Answer: `200`: a list of [channels](#channel).
+
+#### `GET /v1/namespaces/{namespace}/channels/{channel}`
+
+One channel. Scope: `read`.
+
+Headers: `x-api-key` (required).
+
+Answer: `200`: the [channel](#channel).
+
+#### `PUT /v1/namespaces/{namespace}/channels/{channel}`
+
+Connect Slack, Google Chat or a webhook, or replace it. Scope: `configure`.
+
+Headers: `x-api-key` (required), `content-type: application/json`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `kind` | `slack` `google_chat` `webhook` | **yes** |  |
+| `description` | string | no | at most 2,000 characters |
+| `secret` | string | no | slack: xoxb-… or https://hooks.slack.com/…; google_chat: the webhook URL; webhook: the signing secret. Not sent: kept |
+| `to` | string | no | slack with a bot token: channel id C…, or a member id U… for a direct message; pattern `^[A-Za-z0-9_#.-]{1,100}$` |
+| `url` | string | no | webhook: the POST target; at most 500 characters |
+| `events` | list of `approval.needed` `task.review_needed` `task.finished` `group.finished` `run.finished` | no | what this channel is told by itself; at most 20 |
+| `link` | string | no | your page about it, e.g. https://app.example.com/issues/{metadata.issue}; pattern `^https?://[^\s<>\|]+$` |
+
+```json
+{
+  "kind": "slack",
+  "secret": "xoxb-your-bot-token",
+  "to": "C0123456789",
+  "events": ["task.review_needed", "approval.needed"],
+  "link": "https://app.example.com/issues/{metadata.issue}"
+}
+```
+
+Answer: `200`: the [channel](#channel).
+
+#### `DELETE /v1/namespaces/{namespace}/channels/{channel}`
+
+Remove a channel. Scope: `configure`.
+
+Headers: `x-api-key` (required).
+
+Answer: `204` without a body.
+
+#### `POST /v1/namespaces/{namespace}/channels/{channel}/test`
+
+Send a test message now. Scope: `configure`.
+
+200 when the channel took it; 502 `channel_failed` with the reason when it did not.
+
+Headers: `x-api-key` (required).
+
+Payload: none.
+
+Answer: `200`: `{"ok": true}`; 502 `channel_failed` with the reason when it did not arrive.
+
+#### `GET /v1/namespaces/{namespace}/deliveries`
+
+List messages to channels, newest first. Scope: `read`.
+
+Headers: `x-api-key` (required).
+
+Query: `status` (`pending` `sent` `failed`), `channel` (string), `limit` (whole number; 1–200; default `50`), `offset` (whole number; at least 0; default `0`).
+
+Answer: `200`: a list of [deliveries](#delivery).
+
+#### `POST /v1/namespaces/{namespace}/deliveries/{delivery_id}/retry`
+
+Send a failed message again. Scope: `run`.
+
+Headers: `x-api-key` (required).
+
+Payload: none.
+
+Answer: `200`: the [delivery](#delivery).
+
+### Calls: Schedules
+
+#### `GET /v1/namespaces/{namespace}/schedules`
+
+List schedules. Scope: `read`.
+
+Headers: `x-api-key` (required).
+
+Answer: `200`: a list of [schedules](#schedule).
+
+#### `GET /v1/namespaces/{namespace}/schedules/{schedule}`
+
+One schedule: when it runs next, and how it went last time. Scope: `read`.
+
+Headers: `x-api-key` (required).
+
+Answer: `200`: the [schedule](#schedule).
+
+#### `PUT /v1/namespaces/{namespace}/schedules/{schedule}`
+
+Create or replace a schedule; needs the scope run too. Scope: `configure`.
+
+It asks the agent in the name of the client that saved it last, so that client must be allowed to ask.
+
+Headers: `x-api-key` (required), `content-type: application/json`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `agent` | string | **yes** | pattern `^[a-z][a-z0-9-]{0,58}[a-z0-9]$` |
+| `message` | string | **yes** | what the agent does each time; at most 50,000 characters |
+| `cron` | string | no | minute hour day month weekday: 0 9 * * mon-fri; at most 200 characters |
+| `timezone` | string | no | for cron, e.g. Europe/Berlin; at most 60 characters; default `"UTC"` |
+| `every_s` | whole number | no | 60–3.1536e+07 |
+| `at` | string | no | once, with an offset: 2027-01-31T09:00:00+01:00 |
+| `channels` | list of string | no | who gets the answer; at most 10; pattern `^[a-z][a-z0-9-]{0,58}[a-z0-9]$` |
+| `send` | `always` `when_needed` | no | when_needed: nothing is sent when the agent has nothing to tell; default `"always"` |
+| `remember` | boolean | no | true: one conversation, the agent knows its earlier answers; default `false` |
+| `enabled` | boolean | no | default `true` |
+| `user` | string | no | the person it is for; at most 200 characters |
+| `metadata` | object | no |  |
+
+```json
+{
+  "agent": "assistant",
+  "message": "Look for invoices that are more than 14 days late. List them.",
+  "cron": "0 9 * * mon-fri",
+  "timezone": "Europe/Berlin",
+  "channels": ["team-slack"],
+  "send": "when_needed"
+}
+```
+
+Answer: `200`: the [schedule](#schedule).
+
+#### `DELETE /v1/namespaces/{namespace}/schedules/{schedule}`
+
+Delete a schedule; a run that goes on is not sent any more. Scope: `configure`.
+
+Headers: `x-api-key` (required).
+
+Answer: `204` without a body.
+
+#### `POST /v1/namespaces/{namespace}/schedules/{schedule}/control`
+
+Pause or resume a schedule, or run it now. Scope: `run`.
+
+run_now asks the agent at once, also while the schedule is paused, and changes none of its times.
+
+Headers: `x-api-key` (required), `content-type: application/json`.
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `action` | `pause` `resume` `run_now` | **yes** |  |
+
+```json
+{"action": "run_now"}
+```
+
+Answer: `200`: the [schedule](#schedule).
 
 ### Calls: Audit
 

@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 
 from doublea_common.jsonrpc import RpcError
 from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..config import settings
@@ -28,12 +29,13 @@ from ..models import ACTIVE, Agent, HarnessProfile, Resource, Run, Space, Task, 
 from ..models.control import GROUP_DONE, GROUP_LIVE, TASK_WAITING
 from ..runners import disk
 from ..utils import events, spaces
-from . import runs, task_rules, task_work
+from . import notices, runs, task_rules, task_work
 
 log = logging.getLogger("oce.tasks")
 DEFAULT_SANDBOX = "code-auto"  # app/seeds.py
 # a start that could not happen now (OpenAI not configured, database busy) is tried again after this
 LATER_S = 30
+GIVE_UP_S = 3600  # a task whose runs never reach its agent waits this long in all
 TRY_AGAIN = (-32009, -32012, -32013)  # thread busy, OpenAI not configured, settings not readable
 CLEAN_EVERY_S = 600
 _wake = asyncio.Event()
@@ -60,9 +62,13 @@ def door(space_id: uuid.UUID) -> asyncio.Lock:
 async def alone(space_id: uuid.UUID) -> AsyncIterator[AsyncSession]:
     """A session with the namespace's lock, until its commit. Do not open another session before that: when many
     namespaces did so at once, all would wait for a connection that none gives back."""
-    async with door(space_id), Session() as db:
-        await db.execute(select(func.pg_advisory_xact_lock(lock_key(space_id))))
-        yield db
+    try:
+        async with door(space_id), Session() as db:
+            await db.execute(select(func.pg_advisory_xact_lock(lock_key(space_id))))
+            db.info["space"] = space_id
+            yield db
+    finally:
+        wake()  # the scheduler left this namespace out meanwhile (`advance`)
 
 
 def run_id_of(task_id: uuid.UUID, attempt: int) -> uuid.UUID:
@@ -118,7 +124,23 @@ class Step:
             elif run.status not in ACTIVE:
                 self.settle(t, run)
 
+    def later(self, t: Task, run: Run) -> None:
+        """After a run that was refused before its agent got anything (no free slot, OpenClaw Enterprise away): that is
+        no failure, so the task waits and tries again, until it has waited GIVE_UP_S in all."""
+        took = run.finished_at - (run.started_at or run.created_at)
+        waited = (t.result or {}).get("waited_s", 0) + int(took.total_seconds())
+        if waited >= GIVE_UP_S:
+            self.end(t, "failed", f"gave up after {waited // 60} minutes: {run.error}")
+            return
+        wait_s = min(max(LATER_S, waited // 4), task_rules.BACKOFF_MAX_S)
+        t.status, t.error, t.not_before = "ready", run.error, self.now + timedelta(seconds=wait_s)
+        t.result = {**(t.result or {}), "waited_s": waited + wait_s}  # the last attempt's stays with it
+        self.say("task.retrying", task=t.key, error=run.error, failures=t.failures, in_s=wait_s)
+
     def settle(self, t: Task, run: Run) -> None:
+        if (run.result or {}).get("refused") and self.group.status != "canceling":
+            self.later(t, run)
+            return
         t.output, t.result = run.output or "", run.result or {}
         if run.status == "succeeded":
             t.error = None
@@ -177,6 +199,8 @@ class Step:
 
     async def start(self, t: Task) -> bool:
         run_id = run_id_of(t.id, t.attempt + 1)
+        if t.not_before is None:  # new, or a person started it again: it has not waited yet
+            t.result = {key: v for key, v in (t.result or {}).items() if key != "waited_s"}
         try:
             await runs.runs_start(await self.request(t, run_id))
         except RpcError as e:
@@ -235,8 +259,18 @@ class Step:
 
 
 async def load(db: AsyncSession, group_id: uuid.UUID) -> tuple[TaskGroup | None, list[Task]]:
-    """The group and its tasks, locked until the transaction ends."""
-    g = await db.get(TaskGroup, group_id, with_for_update=True)
+    """The group and its tasks, locked until the transaction ends. The caller has the namespace's lock (`info`), so only
+    `_clean` can have the group: that can take minutes, and nobody waits for it. A group of another namespace is not
+    found, and not locked: its own scheduler may be at it."""
+    q = select(TaskGroup).where(TaskGroup.id == group_id, TaskGroup.space_id == db.info["space"])
+    try:
+        g = await db.scalar(q.with_for_update(nowait=True))
+    except DBAPIError as e:
+        if getattr(e.orig, "sqlstate", None) != "55P03":  # lock_not_available
+            raise
+        raise RpcError(
+            -32009, "the task group's checkouts are being cleaned up: try again in a minute"
+        ) from None
     if g is None:
         return None, []
     q = select(Task).where(Task.group_id == group_id).order_by(Task.position).with_for_update()
@@ -244,17 +278,22 @@ async def load(db: AsyncSession, group_id: uuid.UUID) -> tuple[TaskGroup | None,
 
 
 async def advance(group_id: uuid.UUID, space_id: uuid.UUID) -> None:
+    if door(space_id).locked():
+        return  # a call is at it, and wakes the loop when it is done: the other namespaces do not wait for it
     async with door(space_id):
         async with Session() as db:
             if not await db.scalar(select(func.pg_try_advisory_xact_lock(lock_key(space_id)))):
                 return  # another instance is at it
+            db.info["space"] = space_id
             space = await db.get(Space, space_id)
             group, tasks = await load(db, group_id)
             if space is None or group is None or group.status not in GROUP_LIVE:
                 return
             step = Step(db, space, group, tasks)
             await step.run()
+            await notices.group_events(db, group, step.events)
             await db.commit()
+        notices.wake()
         for type_, data in step.events:
             await events.emit(group_id, type_, data)
     for run_id in step.stop:
@@ -284,8 +323,8 @@ async def clean() -> None:
 
 
 async def _clean(old: datetime, most: int) -> int:
-    """How many groups were cleaned: first those that nobody will open again for a retry. One at a time: who opens a
-    group again waits for that one only."""
+    """How many groups were cleaned: first those that nobody will open again for a retry. One at a time: who opens
+    that one again meanwhile gets 409 (`load`)."""
     q = select(TaskGroup).where(TaskGroup.status.in_(GROUP_DONE), TaskGroup.finished_at < old, TaskGroup.cleaned_at.is_(None))  # fmt: skip
     for done in range(most):
         async with Session() as db:

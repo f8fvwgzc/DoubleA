@@ -2,8 +2,10 @@
 
 **Built (R91):** oce-svc with OpenClaw Enterprise on any Kubernetes, completely configured by one command:
 `make oce-k8s CMD=up`. Manifests: `services/oce-svc/manifests/`, installer: `scripts/oce_k8s/`, guide:
-[OCE-API.md](../services/oce-svc/docs/OCE-API.md#deploy). It takes OCE's published images (channel `latest`, pinned by
-digest), not the commit of the local development cluster. Checked on 2026-12-20 on a new k3d cluster.
+[OCE-API.md](../services/oce-svc/docs/OCE-API.md#deploy). It takes OCE's published images (of the
+commit that was tested, `TESTED` in `scripts/oce_k8s/release.py`, pinned by digest), not the commit of the local
+development cluster. `make oce-one CMD=up` does it on one computer, with a k3d cluster of its own (R92). Checked on
+2026-12-22 on a new k3d cluster.
 
 | Namespace | Holds |
 |---|---|

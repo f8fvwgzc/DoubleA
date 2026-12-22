@@ -20,13 +20,16 @@ from doublea_common import non_agentic
 from fastapi import FastAPI, Response
 
 from . import scheduler  # importing .features registers their RPC methods
-from .control import bootstrap, oce
+from .control import bootstrap, oce, timer
 from .control import router as control
-from .features import mcp, model_proxy, model_sync, proposals, registry, runs, stream, task_engine  # noqa: F401  # fmt: skip
+from .features import delivery, mcp, model_proxy, model_sync, proposals, registry, runs, stream, task_engine  # noqa: F401  # fmt: skip
 from .features.rpc import router as rpc_router
 from .utils import occ, occ_agents, occ_deploy, occ_sync
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.getLogger("httpx").setLevel(
+    logging.WARNING
+)  # it logs whole URLs: a Slack or Google Chat webhook is a secret
 log = logging.getLogger("oce-svc")
 
 
@@ -56,8 +59,9 @@ async def lifespan(_: FastAPI):
                 asyncio.create_task(occ_sync.reconcile_loop()),
                 asyncio.create_task(occ_agents.idle_loop()),
             ]
-        if control.on():  # R91: the task scheduler and the bootstrap file belong to the control API
-            loops += [asyncio.create_task(task_engine.loop()), asyncio.create_task(bootstrap.loop())]
+        if control.on():  # R91, R92: these belong to the control API
+            parts = (task_engine, bootstrap, timer, delivery)
+            loops += [asyncio.create_task(part.loop()) for part in parts]
     log.info("oce-svc ready (NON_AGENTIC=%s, background loops: %d)", not agentic, len(loops))
     yield
     if agentic:

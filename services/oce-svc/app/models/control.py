@@ -15,7 +15,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from ..db import Base
 from .registry import Stamped
 
-KINDS = ("service", "repository", "plugin")  # Resource.kind
+KINDS = ("service", "repository", "plugin", "channel")  # Resource.kind
 GROUP_LIVE = ("running", "paused", "canceling")
 GROUP_DONE = ("succeeded", "failed", "canceled")
 TASK_WAITING = ("pending", "ready")
@@ -53,7 +53,8 @@ class Space(Base, Stamped):
 
 
 class Resource(Base, Stamped):
-    """What a namespace configures besides agents, skills and sandboxes: service adapters, repositories, plugins."""
+    """What a namespace configures besides agents, skills and sandboxes: service adapters, repositories, plugins,
+    channels (R92)."""
 
     __tablename__ = "resources"
     space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"), primary_key=True)

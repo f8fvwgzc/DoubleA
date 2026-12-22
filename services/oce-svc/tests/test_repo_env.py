@@ -70,3 +70,36 @@ def test_a_nested_repository_that_stays_is_refused(tmp_path, monkeypatch):
             with pytest.raises(repo.RepoError, match="cannot be committed: sub"):
                 t.finish()
     assert t.finish()["changed"] and "sub/f" in t.files() and not marker.exists()
+
+
+def test_a_commit_whose_push_failed_comes_with_the_next_run(tmp_path, monkeypatch):
+    """Codex finds its work done and changes nothing: it must still reach the pull request."""
+    t, told = Thread(tmp_path), []
+    t.prepare()
+    (t.repo / "a.txt").write_text("A\n")
+
+    async def no(*a):
+        raise repo.RepoError("GitHub PR failed (500)")
+
+    async def yes(*a):
+        told.append(a)
+        return "https://github.com/acme/shop/pull/1"
+
+    async def main():
+        gh = {"repo": "acme/shop", "token": "t"}
+        await repo.git("init", "-q", "--bare", str(tmp_path / "bare"), cwd=tmp_path)
+        await repo.git("remote", "add", "origin", str(tmp_path / "bare"), cwd=t.repo)
+
+        async def end():
+            return await repo.finish(t.dir, gh, t.info, "Work", "", ("Coder", "c@x"), Redactor())
+
+        monkeypatch.setattr(repo, "open_pr", no)
+        with pytest.raises(repo.RepoError):
+            await end()
+        monkeypatch.setattr(repo, "open_pr", yes)
+        return await end(), await end()
+
+    monkeypatch.setattr(repo, "auth_env", lambda *a: repo.environment({}))
+    again, idle = asyncio.run(main())
+    assert again["changed"] and again["pull_request"].endswith("/1") and idle == {"changed": False}
+    assert len(told) == 1

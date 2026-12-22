@@ -8,7 +8,7 @@ harness's. Table `oce.harness_profiles`; RPC `harness.list` / `harness.upsert`; 
 | `runner` | `oce` (chat, propose, plan on an OpenClaw Enterprise Agent, R88: [oce.md](oce.md)) or `codex` (code in a sandbox). R88 renamed `openclaw` → `oce` (Alembic data migration) |
 | `model`, `reasoning_effort` | Codex runs only: used when neither the run nor the agent names a model, and only if the workspace admin enabled it, else the default model and its default effort (R59). On runner `oce` the model and effort belong to the agent (R90, [oce.md](oce.md#models)) |
 | `sandbox` | Codex: `read-only` or `workspace-write` (writes only under `/work/repo`) |
-| `approval` | Codex: `every-write` → `untrusted` (ask before commands and file changes), `on-request`, `never` |
+| `approval` | Codex: `every-write` → `untrusted` (ask before commands and file changes), `on-request`, `never`. In a sandbox Pod `on-request` is sent as `untrusted` too (R92): the Pod is the wall there, so Codex would ask for nothing |
 | `network` | Codex sandbox commands: `off` / `on` |
 | `output` | `text` or `json` (the output contract asks for JSON) |
 | `max_output_tokens`, `timeout_s`, `max_tool_calls` | limits. The timeout ends the run as `failed`; it counts only while the run is `running`, not while it waits for a person ([runs.md](runs.md#timeouts)). Past `max_tool_calls` the model gets one more answer, then the run fails ([runs.md](runs.md#tools)) |

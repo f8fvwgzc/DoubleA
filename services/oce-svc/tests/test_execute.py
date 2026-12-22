@@ -14,7 +14,7 @@ from app import seeds
 from app.features import execute, runs, tools
 from app.runners import oce
 from app.runners.base import Control
-from app.utils import models, occ
+from app.utils import models, occ, occ_agents
 from doublea_common.jsonrpc import RpcError
 
 from .fake_run import AGENT, MODEL_KEY, WS, Events
@@ -181,12 +181,57 @@ def test_the_session_key_names_the_person():
     conv = "alice:chat:1"
     alice = execute.session_key_of(row(trigger={"by": "alice", "conversation": conv}))
     bob = execute.session_key_of(row(trigger={"by": "bob", "conversation": conv}))
-    assert alice == f"ws:{WS}:agent:planner:by:alice:{conv}" and alice != bob
+    assert alice == f"ws:{WS}:agent:planner:by:alice:alice%3Achat%3A1" and alice != bob
     assert oce.label(alice, "rev_1") != oce.label(bob, "rev_1")
     r = row(trigger={})
     assert (
         execute.session_key_of(r) == f"ws:{WS}:agent:planner:by:-:{r.id}"
     ), "no conversation: the run itself"
+
+
+def test_a_colon_in_a_name_opens_nobody_elses_session():
+    """SEC-4: both keys were `…:by:shop/acme:kim:1`."""
+    keys = [
+        execute.session_key_of(row(trigger={"by": by, "conversation": conv}))
+        for by, conv in (("shop/acme", "kim:1"), ("shop/acme:kim", "1"), ("shop/acme", "kim%3A1"))
+    ]
+    assert len({oce.label(key, "rev_1") for key in keys}) == 3
+
+
+# ---------- refused before the agent got anything (C1) ----------
+def test_a_run_says_that_its_agent_got_nothing(env):
+    async def said(ctx):
+        ctx.output.append("Let me see.")
+        raise oce.NotConnected()
+
+    async def called(ctx):
+        ctx.tool_ctx.calls = 1
+        raise oce.NotConnected()
+
+    async def not_set_up(_ctx):
+        raise oce.NotConnected(occ.NOT_CONFIGURED)
+
+    async def away(_ctx):
+        raise oce.NotConnected()
+
+    route = env.route
+    for refusal, marked in (
+        (models.ModelUnavailable(occ_agents.SLOTS_BUSY), True),
+        (models.ModelUnavailable(occ_agents.STARTING), True),
+        (models.ModelUnavailable(occ.NOT_REACHABLE), True),  # a sync told it (occ_agents._row)
+        (models.ModelUnavailable(), True),
+        (models.ModelUnavailable("OpenAI says the account has no credits left"), False),
+        (models.ModelError("no model is enabled"), False),
+    ):
+        env.route = refusal
+        env.go()
+        assert (env.sets[-1]["status"], env.sets[-1]["error"]) == ("failed", str(refusal))
+        assert env.sets[-1]["result"] == ({"refused": True} if marked else {}), refusal
+    env.route = route
+    for runner, marked in ((away, True), (said, False), (called, False), (not_set_up, False)):
+        env.runner = runner
+        env.go()
+        assert ("refused" in env.sets[-1]["result"]) is marked, runner.__name__
 
 
 # ---------- PROPOSE-TASKS-LOST ----------

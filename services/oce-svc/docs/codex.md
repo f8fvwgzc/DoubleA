@@ -23,6 +23,10 @@ Regenerate the schema after an upgrade:
 - Image `doublea-sandbox` (`infra/local/sandbox/Dockerfile`, `make sandbox-image`): Codex from npm
   `@openai/codex@$(CODEX_VERSION)` (R88) **plus the bubblewrap it ships** (`/usr/local/bin/codex-resources/bwrap`;
   Codex looks for it next to its own binary), Debian toolchains, user `agent` (uid 1000).
+- On Linux a mounted folder keeps its owner. When oce-svc runs as another user than 1000, the container gets
+  `--user <uid>:<gid>` of oce-svc, `HOME=/home/agent` and a home of that user. When oce-svc runs as root, it gives the
+  mounted parts of the run's folder to uid 1000 before each start; the sandbox never runs as root. Tested by unit tests
+  only, not on a Linux host.
 
 ### Two walls (R87)
 | Wall | What |
@@ -59,9 +63,22 @@ starts. All sandboxes of a node together may have 16,384 processes.
 ### The model proxy (sandbox Pods)
 A Pod calls `/sandbox/openai/v1` with its run's key (`features/model_proxy.py`). oce-svc lets through the run's own model
 only, tools of the types `function`, `custom`, `local_shell`, `namespace` (of these) and `tool_search` with
-`execution: client`, `web_search` only for an agent that has that tool, and images and files as `data:` URLs only;
-anything else is 400. Codex 0.177.4 puts tools in `tools`, or for `gpt-5.6-terra` in an `additional_tools` item of `input`:
-both are checked (recorded from the image, 2026-12-20).
+`execution: client`, and images and files as `data:` URLs only; anything else is 400. The hosted `web_search` is refused
+for every agent: an agent's own `web_search` goes through `/mcp`, where the authz-svc is asked and the call is counted.
+Codex 0.177.4 puts tools in `tools`, or for `gpt-5.6-terra` in an `additional_tools` item of `input`: both are checked
+(recorded from the image, 2026-12-20).
+
+`approval: on-request` is sent as `untrusted` from a Pod. Checked with the app-server of 0.160.0 and a fake model on
+2026-12-22, with `danger-full-access` and `externalSandbox`: with `on-request` a `touch` and a patch ran unasked, with
+`untrusted` both asked first.
+
+`thread/start` and `thread/resume` also carry `config: {"web_search": "disabled"}`: Codex trusts the repository's own
+`.codex/config.toml` and would else let it turn the hosted search on, and the proxy then refuses every model call.
+Rules (`.codex/rules/*.rules`) can let a command run unasked. oce-svc deletes those of `CODEX_HOME` before each start.
+Codex also follows what stands in the repository's own `.codex`, with every `approval` (both checked with 0.160.0,
+2026-12-22), and has no switch for that alone. So a control namespace's task whose sandbox asks (`on-request`,
+`every-write`) ends before Codex starts when the checkout has `.codex/rules`, `config.toml`, `hooks` or `hooks.json`
+(`codex.own_rules`). With `never` nobody would be asked anyway.
 
 ### Per-run `config.toml`
 ```toml
@@ -72,6 +89,11 @@ openai_base_url = "https://…/v1"           # only for a non-default base URL: 
 url = "http://host.docker.internal:8102/mcp"
 bearer_token_env_var = "DOUBLEA_MCP_KEY"
 ```
+
+### Plugins (R91)
+oce-svc clones a marketplace once per run for each address and ref, and calls `marketplace/add` once for it, then
+`plugin/install` for each plugin. Codex refuses a second folder with the same marketplace name (checked with the
+app-server of 0.160.0, 2026-12-22), so two sources with one name fail the run with both plugin keys in the error.
 
 ### Task threads (R87)
 A run with `trigger.thread` (a task id, or an issue id) works in `.data/oce-runs/threads/<ws>/<thread>/`, which
@@ -130,7 +152,7 @@ agent identity come from the run, not from the caller ([runs.md](runs.md#tools))
 |---|---|
 | `sandbox` `read-only` / `workspace-write` | `sandbox` + turn `sandboxPolicy` (`readOnly` / `workspaceWrite`, writable root = the run's repo dir) |
 | `network` `off` / `on` | `sandboxPolicy.networkAccess` |
-| `approval` `every-write` / `on-request` / `never` | `approvalPolicy` `untrusted` / `on-request` / `never` |
+| `approval` `every-write` / `on-request` / `never` | `approvalPolicy` `untrusted` / `on-request` / `never`; in a sandbox Pod `on-request` is `untrusted` too (above) |
 | `model`, `reasoning_effort` | `thread/start.model` (provider prefix `openai/` stripped), `turn/start.effort` |
 | `timeout_s` | oce-svc interrupts the turn, then kills the process |
 

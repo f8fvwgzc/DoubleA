@@ -25,7 +25,7 @@
 | [specs/work-svc-api.md](specs/work-svc-api.md) | work-svc REST route table, operationIds, IssueCard and shared models, Cedar changes. |
 | [specs/context-svc.md](specs/context-svc.md) | Knowledge graph: typed ontology, work sync, repository code graph + analysis, search, agent context. |
 | [specs/oce-svc.md](specs/oce-svc.md) | Agent runtime: OpenClaw Enterprise (R88; one OCE Agent per DoubleA agent, R90) + Codex, ownership, database decision, NON_AGENTIC. |
-| [specs/oce-control-api.md](specs/oce-control-api.md) | oce-svc's `/v1` for any project (R91): what it must do and how it is built. |
+| [specs/oce-control-api.md](specs/oce-control-api.md) | oce-svc's `/v1` for any project (R91), agents that reach people first (R92): what it must do and how it is built. |
 | [services/oce-svc/docs/OCE-API.md](services/oce-svc/docs/OCE-API.md) | **The one API document for other projects**: deploy on Kubernetes, configure, ask agents, assign dependent tasks, every call with headers and payload. |
 | [specs/agent-runs.md](specs/agent-runs.md) | Agent create / edit / disable flow (no built-in agents, R89; in OpenClaw Enterprise too, R90), proposals, runs, tools + Cedar, harness, prompts. |
 | [specs/github-app.md](specs/github-app.md) | GitHub App per workspace: UI → work-svc, installation tokens. |

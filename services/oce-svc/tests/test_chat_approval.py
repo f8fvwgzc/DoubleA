@@ -19,6 +19,7 @@ class Ctx:
         self.input, self.trigger = {"approval": mode} if mode else {}, {}
         self.approved_tools: set[str] = set()
         self.redactor = NS(value=lambda v: v)
+        self.space = None  # a DoubleA workspace
         self.tools = tools.available({"actions": list(actions), "tools_allow": ["context_read"]})
         self.tool_ctx = tools.ToolCtx(uuid.uuid4(), str(uuid.uuid4()), "assistant", str(uuid.uuid4()), "tok",
                                       "chat", {})  # fmt: skip

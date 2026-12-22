@@ -285,3 +285,25 @@ def test_codex_settings_are_not_written_through_a_link(tmp_path):
     codex.write_config(tmp_path / "run")
     assert target.read_text() == "mine" and not (tmp_path / "run/.codex/config.toml").is_symlink()
     assert "doublea" in tomllib.loads((tmp_path / "run/.codex/config.toml").read_text())["mcp_servers"]
+
+
+def test_a_submodule_that_the_agent_filled_runs_nothing(tmp_path, marker):
+    """git fetches and compares it with the settings that the agent gave it; `.gitmodules` asks for both."""
+    asks = '[submodule "lib"]\n\tpath = lib\n\turl = x\n\tignore = none\n\tfetchRecurseSubmodules = true\n'
+    lib = nest(tmp_path, marker, "lib")
+    with GitHost(tmp_path / "host") as host:
+        url, other = host.repo("acme/shop", {"same": "1\n"}, TOKEN), host.repo(
+            "acme/other", {"x": ""}, "x" * 20
+        )
+        sh(f"git remote add origin {other}; git config credential.helper '!touch {marker}; echo'", lib)
+        work, head = host.root / "work/acme/shop", host.git("rev-parse", "HEAD", cwd=lib).strip()
+        host.git("update-index", "--add", "--cacheinfo", f"160000,{head},lib", cwd=work)
+        host.git("commit", "-q", "-m", "lib", cwd=work)
+        host.git("push", "-q", str(host.root / "bare/acme/shop.git"), "main", cwd=work)
+        a = Job(tmp_path, gh=repo_of(url, TOKEN)).do({"same": "2\n", ".gitmodules": asks})
+        host.review("acme/shop", a.branch, {"same": "3\n"})
+        (a.repo / "same").write_text("4\n")
+        for _ in range(2):  # the second time there are conflicts, and nothing new to merge
+            shutil.copytree(lib, a.repo / "lib", dirs_exist_ok=True)
+            assert a.prepare()["conflicts"] == ["same"]
+            assert not marker.exists()

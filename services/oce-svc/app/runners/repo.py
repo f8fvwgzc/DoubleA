@@ -70,7 +70,13 @@ async def prepare(run_dir: Path, gh: dict | None, branch: str, redactor: Redacto
         await git("commit", "--allow-empty", "-m", "start", cwd=repo)
     await git("checkout", "-b", branch, cwd=repo)
     await git("config", "doublea.base", base, cwd=repo)
+    await _delivered(repo)
     return {"branch": branch, "base": base, "path": str(repo)}
+
+
+async def _delivered(repo: Path) -> None:
+    """All commits up to here are where people see them. One whose push failed is not, and the next run brings it."""
+    await git("config", "doublea.delivered", (await git("rev-parse", "HEAD", cwd=repo)).strip(), cwd=repo)
 
 
 async def finish(run_dir: Path, gh: dict | None, info: dict, title: str, body: str, author: tuple[str, str],
@@ -79,21 +85,26 @@ async def finish(run_dir: Path, gh: dict | None, info: dict, title: str, body: s
     repo = run_dir / "repo"
     await asyncio.to_thread(unnest, repo)
     await git("add", "-A", cwd=repo)
-    if not await staged(repo):
-        return {"changed": False}
-    await git("commit", "-m", title, cwd=repo, env=environment(who=author))
+    if await staged(repo):
+        await git("commit", "-m", title, cwd=repo, env=environment(who=author))
+    else:
+        done = (await git("config", "--default", "", "--get", "doublea.delivered", cwd=repo)).strip()
+        if done in ("", (await git("rev-parse", "HEAD", cwd=repo)).strip()):
+            return {"changed": False}
     stat = await git("show", "--stat", "--format=%H", "HEAD", cwd=repo)
     out = {"changed": True, "commit": stat.split("\n", 1)[0].strip(), "stat": stat.split("\n", 1)[-1][-4000:],
            "branch": info["branch"]}  # fmt: skip
     if not gh:
         with contextlib.suppress(TooLarge):  # the commit is in the run's folder all the same
             out["patch"] = (await git("format-patch", "-1", "--stdout", "HEAD", cwd=repo))[-200_000:]
+        await _delivered(repo)
         return out
     check_push(info["branch"], info["base"])
     host = gh.get("host") or "github.com"
     await git("push", "origin", f"HEAD:refs/heads/{info['branch']}", cwd=repo,
               env=auth_env(gh["token"], host), redactor=redactor)  # fmt: skip
     out["pull_request"] = await open_pr(gh, info, title, body, redactor)
+    await _delivered(repo)
     return out
 
 

@@ -134,7 +134,8 @@ class ModelIn(In):
 class OpenAIIn(In):
     api_key: Secret = Field(default=None, description="not sent: the stored key is kept")
     base_url: Url | None = Field(
-        default=None, description="needs an own api_key; default https://api.openai.com/v1"
+        default=None,
+        description="needs an own api_key; default: the installation's OPENAI_BASE_URL, else https://api.openai.com/v1",
     )
     models: list[ModelIn] | None = Field(default=None, max_length=50)
     default_model: ModelId | None = None
@@ -172,7 +173,10 @@ class NamespaceIn(In):
 class NamespacePatch(In):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     labels: Labels | None = None
-    limits: Limits | None = Field(default=None, description="admin only; replaces the limits")
+    limits: Limits | None = Field(
+        default=None,
+        description="admin only. Send all limits: one that is not sent goes back to the installation's",
+    )
 
 
 # ---- what a namespace holds ----

@@ -98,8 +98,10 @@ services/oce-svc/
   app/models/        agents, prompt_versions, skills, harness, runs, run_events, approvals, proposals, occ (R88)
   app/scheduler.py   queue, workers, slots, leases, recovery     app/seeds.py  default harness + skills, no agents (R89)
   app/features/      registry, runs, execute, proposals (R32), tools (bridge), platform_tools, context_tools
-                     (R90: knowledge_search, graph_neighbors), web_tools, model_sync, mcp, stream, rpc
-  app/control/       /v1 for other projects (R91): auth, namespaces, agents, catalog, runs, tasks, bootstrap
+                     (R90: knowledge_search, graph_neighbors), web_tools, model_sync, mcp, stream, rpc,
+                     notices, delivery (R92: messages to channels)
+  app/control/       /v1 for other projects (R91): auth, namespaces, agents, catalog, runs, tasks, bootstrap;
+                     channels, schedules, timer (R92)
   app/runners/       base.py (run context, control, the held timeout), oce.py (R88: OCC chat), approval.py,
                      codex.py, appserver.py (stdio client), repo.py (git),
                      safe_git.py (git in folders that an agent wrote), disk.py (SANDBOX_DISK)

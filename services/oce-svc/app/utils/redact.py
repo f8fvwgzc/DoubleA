@@ -12,6 +12,9 @@ MIN_SECRET = 8  # a shorter value is not cut out: it would also hide ordinary wo
 PATTERNS = [
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),  # GitHub classic + installation tokens
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bx(?:ox[a-z]|app)-[A-Za-z0-9-]{10,}"),  # Slack tokens, and its webhooks
+    re.compile(r"https://hooks\.slack(?:-gov)?\.com/\S+"),
+    re.compile(r"https://chat\.googleapis\.com/v1/spaces/\S+[?&]key=\S+"),
     re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b"),  # OpenAI keys
     re.compile(r"\bsk-[A-Za-z0-9_-]*\*{3,}[A-Za-z0-9_-]*"),  # OpenAI's own masked echo: "sk-proj-****abcd"
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),  # JWTs (run tokens)
